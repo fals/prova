@@ -77,6 +77,14 @@ What follows from the rules above, so it is not a surprise:
   `docker run`) is found in the process tree for liveness, but `prova adopt`
   cannot propose its wrapper and a cancel can stop its container only when
   the script names it.
+- **A container is stopped only when its name is known and so is the
+  client's connection.** On Linux prova reads the client's own environment
+  (`DOCKER_HOST`, `DOCKER_CONTEXT`, ...) and global options (`--context`,
+  `-H`) and kills through them. On macOS it stops a container only when the
+  run's own command names it; a client found only through `ps` gets the
+  "may still run, stop it yourself" warning, since `ps` joins its words. A
+  container name in a shell line is read before the shell expands it:
+  `--name "$NAME"` is not resolved, and that container is not stopped.
 - **What prova sees depends on the runner's verbosity.** Quiet output shows
   failures, not passes; with no place printed, which of two same-named tests
   a result belongs to can depend on what was printed. Verbose output or the
