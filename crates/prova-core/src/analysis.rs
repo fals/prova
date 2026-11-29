@@ -689,10 +689,12 @@ fn stats_with(
     let mut stmt = store.conn().prepare(
         "SELECT DISTINCT a.run_id FROM attempts a JOIN events e ON e.run_id = a.run_id
           WHERE a.test_id = ?1 AND e.kind = 'run_note'
-            AND json_extract(e.payload, '$.message') LIKE '%passing tests are not recorded%'",
+            AND json_extract(e.payload, '$.message') LIKE '%' || ?2 || '%'",
     )?;
     let quiet: BTreeSet<String> = stmt
-        .query_map(params![test_id], |r| r.get(0))?
+        .query_map(params![test_id, crate::model::PASSES_NOT_RECORDED], |r| {
+            r.get(0)
+        })?
         .filter_map(|r| r.ok())
         .collect();
     let passes_unseen = counted.iter().filter(|r| quiet.contains(&r.run)).count();
@@ -1503,7 +1505,10 @@ mod tests {
             ),
         ];
         let note = crate::model::EventKind::RunNote {
-            message: "the framework reported 2 tests but prova saw 1 individually (condensed or quiet output): passing tests are not recorded, so flaky detection and durations are incomplete.".into(),
+            message: format!(
+                "the framework reported 2 tests but prova saw 1 individually (condensed or quiet output): {}, so flaky detection and durations are incomplete.",
+                crate::model::PASSES_NOT_RECORDED
+            ),
         };
         let s = store_in_envs(&runs, |_| 5, vec![(1, note)]);
         let id = crate::store::test_id("s", &k);

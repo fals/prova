@@ -11,7 +11,7 @@ use std::path::Path;
 
 use prova_core::config::RunSpec;
 use prova_core::engine::{ExitReport, Observer};
-use prova_core::model::{EventKind, Level, TestKey};
+use prova_core::model::{EventKind, Level, PASSES_NOT_RECORDED, TestKey};
 
 /// How long output stays quiet before a held pytest pass is reported.
 const HELD_PASS_MS: u64 = 1000;
@@ -393,7 +393,7 @@ impl Observer for Ladder {
         if self.live.gotestsum_seen && !self.live.gotestsum_stream && hid_passes {
             quiet_explained = true;
             report.events.push(EventKind::RunNote {
-                message: "gotestsum's default output prints only failures: passing tests are not recorded, so flaky detection is blind; add `inject = [\"gotestsum-json\"]` to the suite in prova.toml (prova reads gotestsum's own event stream) or run it with `--format testname`".into(),
+                message: format!("gotestsum's default output prints only failures: {PASSES_NOT_RECORDED}, so flaky detection is blind; add `inject = [\"gotestsum-json\"]` to the suite in prova.toml (prova reads gotestsum's own event stream) or run it with `--format testname`"),
             });
         } else if self.live.go_package_lines > 0
             && self.live.go_run_lines == 0
@@ -406,7 +406,7 @@ impl Observer for Ladder {
         {
             quiet_explained = true;
             report.events.push(EventKind::RunNote {
-                message: "`go test` without -v or -json prints only failures: passing tests are not recorded, so flaky detection is blind; run `go test -json` (prova adopt proposes it; if prova.toml has such a suite, run that suite)".into(),
+                message: format!("`go test` without -v or -json prints only failures: {PASSES_NOT_RECORDED}, so flaky detection is blind; run `go test -json` (prova adopt proposes it; if prova.toml has such a suite, run that suite)"),
             });
         }
         // Say plainly when the output hid tests (e.g. `cargo test --quiet`).
@@ -619,7 +619,7 @@ impl Observer for Ladder {
             report.events.push(EventKind::RunNote {
                 message: format!(
                     "the framework reported {} tests but prova saw {seen} individually (condensed or quiet output): \
-                     passing tests are not recorded, so flaky detection and durations are incomplete. \
+                     {PASSES_NOT_RECORDED}, so flaky detection and durations are incomplete. \
                      Run the framework with verbose output or a JUnit report (`prova adopt` proposes a suite that does).",
                     self.live.total()
                 ),
