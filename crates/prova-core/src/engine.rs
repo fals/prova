@@ -261,7 +261,7 @@ struct Supervisor<'a> {
     /// Processes that run a single test (`--exact`), with what their
     /// subtree was seen to use: matched to the test when it finishes, so a
     /// runner that reports starts late (nextest) still gets sizes.
-    one_test_procs: BTreeMap<u32, (String, crate::resources::Seen)>,
+    one_test_procs: BTreeMap<u32, (Vec<String>, crate::resources::Seen)>,
     /// The suite's declared size, checked against what tests use.
     declared: Option<crate::config::Size>,
     /// When the line being handled arrived (None for stream files).
@@ -272,7 +272,7 @@ struct Supervisor<'a> {
     container: Option<&'static str>,
     /// The client's command line, to find its container when the run is
     /// stopped (round 15).
-    container_cmd: Option<String>,
+    container_cmd: Option<Vec<String>>,
     /// The note that the tests run through a container client was emitted
     /// (once, as soon as the client is known: a wait reads it to give a
     /// stall the time it needs, ADR 0031 §4).
@@ -316,15 +316,7 @@ fn sample_phase(
             .filter(|(pid, (_, cmd))| {
                 !p.base_pids.contains(pid) && !crate::resources::runner_process(cmd)
             })
-            .map(|(_, (_, cmd))| {
-                cmd.split(' ')
-                    .next()
-                    .unwrap_or("")
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("")
-                    .to_owned()
-            })
+            .map(|(_, (_, cmd))| crate::resources::command_name(cmd))
             .filter(|n| !n.is_empty())
             .collect();
     }
@@ -886,8 +878,8 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
         first_line_ms: None,
         // The command itself may be the client (`docker run ... go test`):
         // known before any sample, however short the run (round 14 CI).
-        container: crate::resources::container_client(&spec.command.raw()),
-        container_cmd: Some(spec.command.raw()),
+        container: crate::resources::container_client(&spec.command.words()),
+        container_cmd: Some(spec.command.words()),
         container_noted: false,
         superseded: Default::default(),
         phase: None,

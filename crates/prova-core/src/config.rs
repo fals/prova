@@ -1203,7 +1203,7 @@ mod tests {
         ]);
         assert_eq!(it.raw(), "docker exec it's a ctr pytest");
         assert_eq!(
-            crate::resources::container_client(&it.raw()),
+            crate::resources::container_client(&it.words()),
             Some("docker")
         );
     }

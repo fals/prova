@@ -1385,6 +1385,46 @@ fn kill_after_stops_the_named_container_and_only_that() {
     assert!(k.is_empty(), "killed {k:?} the command never named: {s}");
 }
 
+/// Issue 119: the client's words keep their boundaries. A word holding a
+/// space (`-e "X=a --name b"`) names no container; a mount path with a space
+/// does not hide the `--name` after it. Why medium: a real supervisor and a
+/// fake client, started with argv words.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_word_with_spaces_is_one_word_for_the_container_name() {
+    let d = workspace("killafter-container-words");
+    let (path, killed) = fake_docker(&d);
+    let run = |args: &[&str]| {
+        let _ = std::fs::remove_file(&killed);
+        let mut a = vec![
+            "run",
+            "--kill-after",
+            "2s",
+            "--json",
+            "--",
+            "docker",
+            "run",
+            "--rm",
+        ];
+        a.extend_from_slice(args);
+        let o = Command::new(PROVA)
+            .args(a)
+            .current_dir(&d)
+            .env("PROVA_HOME", home_of(&d))
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        (
+            json(&o),
+            std::fs::read_to_string(&killed).unwrap_or_default(),
+        )
+    };
+    let (s, k) = run(&["-e", "X=a --name b", "img", "t"]);
+    assert!(k.is_empty(), "killed {k:?} named inside a -e value: {s}");
+    let (s, k) = run(&["-v", "/my dir:/w", "--name", "box", "img", "t"]);
+    assert_eq!(k.trim(), "kill box", "{s}");
+}
+
 /// Without a name or cidfile the container is not known: prova does not
 /// guess, it says it may still run and how to stop it.
 #[cfg(target_os = "linux")]
