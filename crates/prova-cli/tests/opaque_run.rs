@@ -1679,3 +1679,132 @@ fn output_tail_says_which_lines_were_not_kept() {
         "21"
     );
 }
+
+/// A fake `docker` that logs its connection (`DOCKER_HOST`) and arguments;
+/// `run` stays up until the run is stopped. Medium: a cancel is real.
+#[cfg(target_os = "linux")]
+fn logging_docker(d: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = d.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = d.join("docker.log");
+    let fake = bin.join("docker");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\n{{ printf 'CALL host=%s' \"$DOCKER_HOST\"; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; printf '\\n'; }} >> {}\ncase \" $* \" in *\" run \"*) sleep 30;; esac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        log,
+    )
+}
+
+/// Starts `argv` detached with the fake docker first on PATH, waits
+/// (bounded) until prova knows the container client, cancels, and returns
+/// the fake's log and the run's events.
+#[cfg(target_os = "linux")]
+fn cancel_through_logging_docker(name: &str, argv: &[&str]) -> (String, String) {
+    let d = workspace(name);
+    let (path, log) = logging_docker(&d);
+    let mut args = vec!["run", "--detach", "--json", "--"];
+    args.extend_from_slice(argv);
+    let o = Command::new(PROVA)
+        .args(&args)
+        .current_dir(&d)
+        .env("PROVA_HOME", home_of(&d))
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let id = json(&o)["run"].as_str().unwrap().to_owned();
+    let mut known = false;
+    for _ in 0..200 {
+        known = stdout(&prova(&d, &["events", &id])).contains("ran through `docker`");
+        if known {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(known, "prova never saw the container client");
+    assert!(prova(&d, &["cancel", &id]).status.success());
+    prova(
+        &d,
+        &[
+            "wait",
+            &id,
+            "--until",
+            "done",
+            "--max-wait",
+            "20s",
+            "--json",
+        ],
+    );
+    let events = stdout(&prova(&d, &["events", &id]));
+    (std::fs::read_to_string(log).unwrap_or_default(), events)
+}
+
+/// A client started with its own connection (`DOCKER_HOST=... docker run`,
+/// in a shell line or through `env`) is stopped through that connection: a
+/// `docker kill` with prova's own environment would reach another daemon
+/// and a container of the same name that the run never started.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_stops_the_container_through_the_clients_own_connection() {
+    for (name, argv) in [
+        (
+            "conn-sh",
+            vec![
+                "sh",
+                "-c",
+                "DOCKER_HOST=tcp://127.0.0.1:1 docker run --name n img t",
+            ],
+        ),
+        (
+            "conn-env",
+            vec![
+                "env",
+                "DOCKER_HOST=tcp://127.0.0.1:1",
+                "docker",
+                "run",
+                "--name",
+                "n",
+                "img",
+                "t",
+            ],
+        ),
+    ] {
+        let (log, events) = cancel_through_logging_docker(name, &argv);
+        assert!(
+            log.contains("CALL host=tcp://127.0.0.1:1 [kill] [n]"),
+            "{name}: {log}\n{events}"
+        );
+    }
+}
+
+/// Global options before `run` (`--context`, `-H`) are the client's own
+/// connection: the run is still a container run, and its kill carries them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_client_with_global_options_is_a_container_run_stopped_with_them() {
+    let (log, events) = cancel_through_logging_docker(
+        "conn-opts",
+        &[
+            "docker",
+            "--context",
+            "ci",
+            "run",
+            "--name",
+            "n",
+            "img",
+            "t",
+        ],
+    );
+    assert!(
+        log.contains("CALL host= [--context] [ci] [kill] [n]"),
+        "{log}\n{events}"
+    );
+}

@@ -105,30 +105,123 @@ pub fn names_test(argv: &[String], test: &str) -> bool {
         })
 }
 
+const CLIENTS: &[&str] = &["docker", "podman", "nerdctl", "kubectl"];
+
+/// Variables that say which daemon a container client talks to.
+pub const CONNECTION_VARS: &[&str] = &[
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+];
+
+/// Options of the client itself (before its subcommand) that take a value
+/// in the next word: the connection (`-H`, `--context`, `--url`,
+/// `--connection`, `--config`, `--tls*`) and a few others. Any other option
+/// before the subcommand is taken for a switch.
+const GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "-H",
+    "--host",
+    "-c",
+    "--context",
+    "--config",
+    "-l",
+    "--log-level",
+    "--tlscacert",
+    "--tlscert",
+    "--tlskey",
+    "--url",
+    "--connection",
+    "--identity",
+    "--root",
+    "--runroot",
+    "--storage-driver",
+    "--cgroup-manager",
+    "--conmon",
+    "--runtime",
+    "--network-cmd-path",
+    "-n",
+    "--namespace",
+    "--kubeconfig",
+    "-s",
+    "--server",
+    "--cluster",
+    "--user",
+    "--token",
+    "--as",
+];
+
+/// Where the client is in a command's words, and which: the executable, or
+/// the script an interpreter runs (`sh docker ...`), after variable
+/// assignments and `env` (`env DOCKER_HOST=x docker run`).
+fn client_at(words: &[&str]) -> Option<(usize, &'static str)> {
+    let (mut others, mut after_env) = (0, false);
+    for (i, w) in words.iter().enumerate() {
+        if crate::config::is_assignment(w) || (after_env && w.starts_with('-')) {
+            continue;
+        }
+        let exe = w.rsplit('/').next().unwrap_or(w);
+        if exe == "env" {
+            after_env = true;
+        } else if let Some(c) = CLIENTS.iter().find(|c| exe == **c) {
+            return Some((i, c));
+        } else {
+            others += 1;
+            if others > 1 {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// The index of the subcommand in the words after the client: the first
+/// word that is not one of the client's own options (with their values).
+fn subcommand_index(rest: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if !w.starts_with('-') {
+            return Some(i);
+        }
+        i += if w.contains('=') || !GLOBAL_VALUE_FLAGS.contains(w) {
+            1
+        } else {
+            2
+        };
+    }
+    None
+}
+
+/// The subcommand (`run`, `exec`, ...) and its index in `rest`, skipping
+/// `compose` and `container`.
+fn subcommand<'a>(rest: &[&'a str]) -> Option<(usize, &'a str)> {
+    let mut base = 0;
+    loop {
+        let at = base + subcommand_index(&rest[base..])?;
+        if matches!(rest[at], "compose" | "container") {
+            base = at + 1;
+        } else {
+            return Some((at, rest[at]));
+        }
+    }
+}
+
 /// The container client a command runs its tests through (`docker run`,
 /// `podman exec`, `kubectl exec`, ...): the tests' own processes and
 /// sockets are then out of sight (round 14: sizes claimed "small" for
 /// tests run by `docker run`).
 pub fn container_client(argv: &[String]) -> Option<&'static str> {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    // The executable, or the script an interpreter runs (`sh docker ...`).
-    let (at, client) = words.iter().take(2).enumerate().find_map(|(i, w)| {
-        let exe = w.rsplit('/').next()?;
-        ["docker", "podman", "nerdctl", "kubectl"]
-            .into_iter()
-            .find(|c| exe == *c)
-            .map(|c| (i, c))
-    })?;
+    let (at, client) = client_at(&words)?;
     let rest = &words[at + 1..];
     // The subcommand: `docker compose run|exec`, `docker run|exec`,
     // `kubectl exec|run|debug`; `logs`, `attach`, `cp` replay or copy
     // output, they run nothing (round 15: `docker compose logs` passed as a
     // container run, skipping the no-CPU check).
-    let sub = rest
-        .iter()
-        .copied()
-        .filter(|w| !w.starts_with('-'))
-        .find(|w| *w != "compose" && *w != "container")?;
+    let (_, sub) = subcommand(rest)?;
     // `docker start -a` runs a created container attached (round 16:
     // treated as a replay).
     let attached_start = sub == "start"
@@ -155,30 +248,21 @@ pub fn container_client_execs(argv: &[String]) -> bool {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     // The subcommand follows the client, as in `container_client`: an
     // `exec` further on is the container's own command (`docker run img exec`).
-    let Some(at) = words.iter().take(2).position(|w| {
-        matches!(
-            w.rsplit('/').next(),
-            Some("docker" | "podman" | "nerdctl" | "kubectl")
-        )
-    }) else {
+    let Some((at, _)) = client_at(&words) else {
         return false;
     };
-    words[at + 1..]
-        .iter()
-        .copied()
-        .filter(|w| !w.starts_with('-'))
-        .find(|w| *w != "compose" && *w != "container")
-        == Some("exec")
+    subcommand(&words[at + 1..]).map(|(_, s)| s) == Some("exec")
 }
 
 /// Whether the client's command line starts a container (`docker run`),
 /// the only kind whose container this run can name.
 pub fn container_client_runs(argv: &[String]) -> bool {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    words.iter().take(2).enumerate().any(|(i, w)| {
-        matches!(w.rsplit('/').next(), Some("docker" | "podman" | "nerdctl"))
-            && words.get(i + 1) == Some(&"run")
-    })
+    let Some((at, client)) = client_at(&words) else {
+        return false;
+    };
+    client != "kubectl"
+        && subcommand_index(&words[at + 1..]).is_some_and(|k| words[at + 1 + k] == "run")
 }
 
 /// The container a `docker run` command line names: `--name X`, or the id
@@ -187,7 +271,11 @@ pub fn container_client_runs(argv: &[String]) -> bool {
 /// after it belongs to the container's command (`pytest --name foo`).
 pub fn container_of(argv: &[String]) -> Option<String> {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let run = words.iter().position(|w| *w == "run")?;
+    let (at, _) = client_at(&words)?;
+    let run = at + 1 + subcommand_index(&words[at + 1..])?;
+    if words[run] != "run" {
+        return None;
+    }
     // Options that take no value; any other option without `=` takes the
     // next word. An unknown flag then swallows at most the image, which
     // only ends the scan early: it never reads the container's command.
@@ -244,22 +332,107 @@ pub fn container_of(argv: &[String]) -> Option<String> {
     (!id.is_empty()).then(|| id.to_owned())
 }
 
-/// The container to kill when a run is stopped. `words_known` says the words
-/// are the run's own command words; a client found through `ps` on macOS has
-/// them joined, with no word boundary (`-e "X=a --name b"` reads as
-/// `--name b`), so its container is never read from them.
-pub fn container_to_stop(argv: &[String], words_known: bool) -> Option<String> {
-    if !words_known {
+/// The daemon a container client talks to: its own global options (the
+/// words between the client and `run`: `--context X`, `-H tcp://...`) and
+/// the connection variables it was started with. A kill reaches the run's
+/// container only through the same connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Connection {
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+fn global_args(argv: &[String]) -> Vec<String> {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let Some((at, _)) = client_at(&words) else {
+        return Vec::new();
+    };
+    let rest = &words[at + 1..];
+    let end = subcommand_index(rest).unwrap_or(rest.len());
+    rest[..end].iter().map(|w| (*w).to_owned()).collect()
+}
+
+/// The connection of a client the run's own command words start: its
+/// global options, the connection variables of `inherited` (prova's own
+/// environment, which the client inherits) and the `VAR=value` words before
+/// the client (a shell line, `env`).
+pub fn connection_from_words(
+    argv: &[String],
+    inherited: &dyn Fn(&str) -> Option<String>,
+) -> Connection {
+    let mut env: BTreeMap<String, String> = CONNECTION_VARS
+        .iter()
+        .filter_map(|v| inherited(v).map(|x| ((*v).to_owned(), x)))
+        .collect();
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let before = client_at(&words).map_or(0, |(at, _)| at);
+    for w in &words[..before] {
+        if let Some((k, v)) = w.split_once('=')
+            && CONNECTION_VARS.contains(&k)
+            && crate::config::is_assignment(w)
+        {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    Connection {
+        args: global_args(argv),
+        env,
+    }
+}
+
+/// The connection of a client process: its global options and the
+/// connection variables in its `/proc/<pid>/environ` text (NUL-separated
+/// `NAME=value`).
+pub fn connection_from_environ(argv: &[String], environ: &[u8]) -> Connection {
+    let env = environ
+        .split(|c| *c == 0)
+        .filter_map(|e| {
+            let e = String::from_utf8_lossy(e);
+            let (k, v) = e.split_once('=')?;
+            CONNECTION_VARS
+                .contains(&k)
+                .then(|| (k.to_owned(), v.to_owned()))
+        })
+        .collect();
+    Connection {
+        args: global_args(argv),
+        env,
+    }
+}
+
+/// The connection of the client process `pid` (Linux): None when its
+/// environment cannot be read, so its connection is not known.
+pub fn connection_of_process(pid: u32, argv: &[String]) -> Option<Connection> {
+    if !cfg!(target_os = "linux") {
         return None;
     }
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(connection_from_environ(argv, &environ))
+}
+
+/// The container to kill when a run is stopped, when it can be killed
+/// through the client's own connection. `connection` is None when it is not
+/// known (a client found through `ps` on macOS, whose words are joined with
+/// no word boundary: `-e "X=a --name b"` reads as `--name b`; or an
+/// unreadable environment); nothing is killed then.
+pub fn container_to_stop(argv: &[String], connection: Option<&Connection>) -> Option<String> {
+    connection?;
     container_of(argv)
 }
 
-/// Kills a container by name or id with its client; true when it did.
-/// Bounded: a client that hangs is abandoned.
-pub fn kill_container(client: &str, target: &str) -> bool {
+/// Kills a container by name or id with its client, through the client's
+/// own connection; true when it did. Bounded: a client that hangs is
+/// abandoned.
+pub fn kill_container(client: &str, target: &str, connection: &Connection) -> bool {
     use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new(client)
+    let mut cmd = Command::new(client);
+    // Prova's own connection variables are not the client's.
+    for v in CONNECTION_VARS {
+        cmd.env_remove(v);
+    }
+    let Ok(mut child) = cmd
+        .envs(&connection.env)
+        .args(&connection.args)
         .args(["kill", target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -794,9 +967,12 @@ mod container_tests {
     #[test]
     fn a_container_is_stopped_only_from_words_with_boundaries() {
         let ps = super::words("docker run -e \"X=a --name b\" img");
-        assert_eq!(super::container_to_stop(&ps, false), None);
+        assert_eq!(super::container_to_stop(&ps, None), None);
         let own = super::words("docker run --name box img");
-        assert_eq!(super::container_to_stop(&own, true).as_deref(), Some("box"));
+        assert_eq!(
+            super::container_to_stop(&own, Some(&super::Connection::default())).as_deref(),
+            Some("box")
+        );
     }
 
     #[test]
@@ -866,6 +1042,47 @@ mod container_name_tests {
         assert!(!super::container_client_execs(&argv(&[
             "docker", "run", "-e", "a exec", "img"
         ])));
+    }
+
+    /// The client's global options (`--context X`, `-H host`) come before
+    /// the subcommand: the command is still a container run, and they are
+    /// part of its connection, with the variables it was started with.
+    #[test]
+    fn global_options_are_skipped_and_kept_as_the_connection() {
+        let w = |s: &str| super::words(s);
+        let a = w("docker --context ci run --name box img t");
+        assert_eq!(super::container_client(&a), Some("docker"));
+        assert!(super::container_client_runs(&a));
+        assert_eq!(super::container_of(&a).as_deref(), Some("box"));
+        assert_eq!(super::global_args(&a), ["--context", "ci"]);
+        let b = w("podman --remote --url ssh://h run --name=box img t");
+        assert!(super::container_client_runs(&b));
+        assert_eq!(super::global_args(&b), ["--remote", "--url", "ssh://h"]);
+        assert!(super::container_client_execs(&w(
+            "docker -H tcp://h exec box t"
+        )));
+        assert!(!super::container_client_runs(&w("kubectl -n ns run x")));
+        assert_eq!(
+            super::container_client(&w("kubectl -n ns exec pod -- t")),
+            Some("kubectl")
+        );
+        // A variable before the client, or after `env`, is its connection;
+        // the inherited one is overridden.
+        let inherited = |v: &str| (v == "DOCKER_HOST").then(|| "unix:///own".to_owned());
+        for line in [
+            "DOCKER_HOST=tcp://h:1 docker run --name n img",
+            "env -i DOCKER_HOST=tcp://h:1 docker run --name n img",
+        ] {
+            let c = super::connection_from_words(&w(line), &inherited);
+            assert_eq!(c.env["DOCKER_HOST"], "tcp://h:1", "{line}");
+            assert_eq!(super::container_of(&w(line)).as_deref(), Some("n"));
+        }
+        let own = super::connection_from_words(&w("docker run img"), &inherited);
+        assert_eq!(own.env["DOCKER_HOST"], "unix:///own");
+        let p = super::connection_from_environ(&a, b"PATH=/bin\0DOCKER_HOST=tcp://x\0A=1\0");
+        assert_eq!(p.env.len(), 1);
+        assert_eq!(p.env["DOCKER_HOST"], "tcp://x");
+        assert_eq!(p.args, ["--context", "ci"]);
     }
 
     #[test]

@@ -539,7 +539,7 @@ pub fn shell_single_quote(s: &str) -> String {
 }
 
 /// A shell word of the form `NAME=value`.
-fn is_assignment(word: &str) -> bool {
+pub(crate) fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()
             && !name.starts_with(|c: char| c.is_ascii_digit())
