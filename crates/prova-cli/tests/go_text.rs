@@ -264,7 +264,7 @@ fn go_failure_messages_that_follow_the_fail_line_are_shown() {
         ],
     );
     assert!(
-        text(&o).contains("TestX [first time seen: no history yet]: x_test.go:9: boom"),
+        text(&o).contains("TestX [first time seen: no history yet, passes are not visible in this suite's output]: x_test.go:9: boom"),
         "{}",
         text(&o)
     );
