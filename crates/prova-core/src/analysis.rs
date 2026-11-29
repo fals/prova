@@ -916,6 +916,23 @@ pub fn observed_size(store: &Store, test_id: &str) -> Result<Option<SizeView>> {
         }));
     }
     if small > 0 {
+        // Runs that ran it but left no sample (a `--select` run of one fast
+        // test is shorter than one) are no evidence either way (ADR 0026 §4):
+        // say so instead of leaving them out of the count unexplained.
+        let unsampled: i64 = store.conn().query_row(
+            "SELECT COUNT(DISTINCT a.run_id) FROM attempts a JOIN runs r ON r.id = a.run_id
+              WHERE a.test_id = ?1 AND a.outcome <> 'skipped' AND r.status = 'finished'
+                AND a.run_id NOT IN (SELECT run_id FROM forgotten)
+                AND a.run_id NOT IN (SELECT run_id FROM test_sizes WHERE test_id = ?1)
+                AND a.run_id NOT IN (SELECT run_id FROM events WHERE kind = 'run_size')",
+            params![test_id],
+            |r| r.get(0),
+        )?;
+        let unsampled = if unsampled > 0 {
+            format!("; {unsampled} other run(s) ran it too briefly to be sampled")
+        } else {
+            String::new()
+        };
         return Ok(Some(SizeView {
             size: None,
             at_most: None,
@@ -923,7 +940,7 @@ pub fn observed_size(store: &Store, test_id: &str) -> Result<Option<SizeView>> {
             // miscount (round 14): it is the evidence so far, of what is
             // needed.
             label: format!(
-                "small? (nothing more seen in {small} run(s) that could show it; {SMALL_AFTER} needed)"
+                "small? (nothing more seen in {small} run(s) that could show it{unsampled}; {SMALL_AFTER} needed)"
             ),
         }));
     }
@@ -1301,6 +1318,19 @@ mod tests {
 
     /// `store_with`, the test of run `i` taking `ms(i)`.
     fn store_with_ms(runs: &[(&str, Vec<(TestKey, Outcome)>)], ms: impl Fn(usize) -> u64) -> Store {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|(c, r)| (*c, serde_json::json!({}), r.clone()))
+            .collect();
+        store_in_envs(&runs, ms, Vec::new())
+    }
+
+    /// `store_with_ms`, run `i` recorded with its own environment fingerprint.
+    fn store_in_envs(
+        runs: &[(&str, serde_json::Value, Vec<(TestKey, Outcome)>)],
+        ms: impl Fn(usize) -> u64,
+        extra: Vec<(usize, crate::model::EventKind)>,
+    ) -> Store {
         use crate::model::{EVENT_VERSION, Event, EventKind, Status};
         let d = std::env::temp_dir().join(format!(
             "prova-analysis-{}-{}",
@@ -1310,7 +1340,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let s = Store::open_dir(&d, &d.join(".prova")).unwrap();
         let v = serde_json::json!({});
-        for (i, (code, results)) in runs.iter().enumerate() {
+        for (i, (code, env, results)) in runs.iter().enumerate() {
             let id = format!("r{i}");
             let ts = 10 + i as u64 * 10;
             s.create_run(&crate::store::NewRun {
@@ -1319,7 +1349,7 @@ mod tests {
                 spec: &v,
                 cwd: "/",
                 code,
-                env: &v,
+                env,
                 machine: &v,
                 origin: &v,
                 created_ms: ts,
@@ -1353,6 +1383,15 @@ mod tests {
                     },
                 });
             }
+            for (n, (_, kind)) in extra.iter().enumerate().filter(|(_, (r, _))| *r == i) {
+                events.push(Event {
+                    v: EVENT_VERSION,
+                    run: id.clone(),
+                    seq: 50 + n as u64,
+                    ts_ms: ts + 3,
+                    kind: kind.clone(),
+                });
+            }
             s.append_events(&events).unwrap();
             s.finish_run(
                 &id,
@@ -1373,6 +1412,35 @@ mod tests {
             .unwrap();
         }
         s
+    }
+
+    /// Release-candidate acceptance: a test run alone in 10 `--select` runs
+    /// read "nothing more seen in 2 run(s)": the runs too short to sample
+    /// were not told apart from runs that could have shown more (ADR 0026 §4).
+    #[test]
+    fn size_says_how_many_runs_were_too_short_to_sample() {
+        let k = TestKey::new(vec![], "TestClock");
+        let runs: Vec<_> = (0..4)
+            .map(|_| ("tree:a", vec![(k.clone(), Outcome::Passed)]))
+            .collect();
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|(c, r)| (*c, serde_json::json!({}), r.clone()))
+            .collect();
+        let sized = crate::model::EventKind::TestSize {
+            test: k.clone(),
+            attempt: 1,
+            size: crate::config::Size::Small,
+            evidence: "no other process or socket seen".into(),
+        };
+        let s = store_in_envs(&runs, |_| 5, vec![(0, sized)]);
+        let id = crate::store::test_id("s", &k);
+        let label = observed_size(&s, &id).unwrap().unwrap().label;
+        assert!(label.contains("nothing more seen in 1 run(s)"), "{label}");
+        assert!(
+            label.contains("3 other run(s) ran it too briefly to be sampled"),
+            "{label}"
+        );
     }
 
     /// Issue 91: the slow budget read the whole `stats` of each test as it
