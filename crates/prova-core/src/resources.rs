@@ -499,8 +499,14 @@ pub fn sample(pgid: u32) -> Usage {
     for pid in &pids {
         let cmd = std::fs::read(format!("/proc/{pid}/cmdline"))
             .map(|b| {
-                b.split(|c| *c == 0)
-                    .filter(|a| !a.is_empty())
+                // The arguments end in a NUL: strip only that one, an empty
+                // argument in the middle is a word.
+                if b.is_empty() {
+                    return Vec::new();
+                }
+                b.strip_suffix(&[0])
+                    .unwrap_or(&b)
+                    .split(|c| *c == 0)
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect::<Vec<_>>()
             })

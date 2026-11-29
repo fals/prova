@@ -965,7 +965,7 @@ pub fn observed_size(store: &Store, test_id: &str) -> Result<Option<SizeView>> {
             |r| r.get(0),
         )?;
         let unsampled = if unsampled > 0 {
-            format!("; {unsampled} other run(s) ran it too briefly to be sampled")
+            format!("; {unsampled} other run(s) left no size sample")
         } else {
             String::new()
         };
@@ -1482,7 +1482,7 @@ mod tests {
         let label = observed_size(&s, &id).unwrap().unwrap().label;
         assert!(label.contains("nothing more seen in 1 run(s)"), "{label}");
         assert!(
-            label.contains("3 other run(s) ran it too briefly to be sampled"),
+            label.contains("3 other run(s) left no size sample"),
             "{label}"
         );
     }

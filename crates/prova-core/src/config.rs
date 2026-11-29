@@ -141,9 +141,10 @@ pub enum CommandSpec {
 }
 
 impl CommandSpec {
-    /// The command's words joined by spaces, unquoted: what code that reads
-    /// the command line (container clients, `cd` targets, filter syntax)
-    /// parses. `display` is for printing.
+    /// The command as one line: an argv joined by spaces, unquoted, or the
+    /// shell line as written. For matching text (filter syntax such as
+    /// `-run=`); word boundaries are lost, so code that reads the command's
+    /// words uses `words()`. `display` is for printing.
     pub fn raw(&self) -> String {
         match self {
             CommandSpec::Argv(a) => a.join(" "),
