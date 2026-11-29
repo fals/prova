@@ -414,6 +414,9 @@ fn context(f: &prova_core::engine::Failure) -> String {
             0 | 1 => "one earlier pass: too little history to call this new or flaky".to_owned(),
             _ => "new failure".to_owned(),
         });
+    } else if c.passes_unseen && !c.flaky {
+        // Quiet output shows failures only: no pass here is not "never passed".
+        parts.push("passes are not visible in this suite's output".to_owned());
     } else if !c.flaky {
         parts.push("has not passed yet".to_owned());
     }
@@ -459,6 +462,12 @@ pub fn test_stats(s: &prova_core::analysis::TestStats) {
         s.flips_on_same_code,
         if s.flaky { "  => FLAKY" } else { "" }
     );
+    if s.passes_unseen > 0 {
+        println!(
+            "passes are not visible in {} of these {} run(s) (quiet output records failures only): the failure rate counts failures, not passes",
+            s.passes_unseen, s.runs
+        );
+    }
     if s.failing_now {
         println!("failing now: more failures in a row than its flakiness explains");
     }
@@ -1194,6 +1203,7 @@ mod label_tests {
                 suite_passed_on_same_code: false,
                 failing_now: false,
                 env_dependent: vec![],
+                passes_unseen: false,
             }),
         })
     }
@@ -1242,6 +1252,7 @@ mod label_tests {
                 suite_passed_on_same_code: false,
                 failing_now: false,
                 env_dependent: vec![],
+                passes_unseen: false,
             }),
         });
         assert_eq!(first, " [first time seen: no history yet]");
@@ -1264,6 +1275,7 @@ mod label_tests {
                 suite_passed_on_same_code: false,
                 failing_now: false,
                 env_dependent: vec![],
+                passes_unseen: false,
             }),
         });
         assert_eq!(never, " [has not passed yet]", "never passed: not new");

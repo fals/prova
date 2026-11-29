@@ -63,6 +63,10 @@ pub struct TestStats {
     /// Failed its last 3 runs in a row: failing now, whatever its past.
     #[serde(default)]
     pub failing_now: bool,
+    /// Runs of those counted whose output hid passing tests (quiet output):
+    /// the failure rate counts failures only.
+    #[serde(default)]
+    pub passes_unseen: usize,
     /// Passed and failed on the same code only with different environment
     /// variables: these names differ.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -663,6 +667,18 @@ fn stats_with(
         .iter()
         .find(|r| r.outcome == Outcome::Passed)
         .map(|r| (r.run.clone(), r.code.clone()));
+    // Runs whose output hid passing tests (quiet output): the run notes say
+    // so, and their failure rate counts failures only.
+    let mut stmt = store.conn().prepare(
+        "SELECT DISTINCT a.run_id FROM attempts a JOIN events e ON e.run_id = a.run_id
+          WHERE a.test_id = ?1 AND e.kind = 'run_note'
+            AND json_extract(e.payload, '$.message') LIKE '%passing tests are not recorded%'",
+    )?;
+    let quiet: BTreeSet<String> = stmt
+        .query_map(params![test_id], |r| r.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    let passes_unseen = counted.iter().filter(|r| quiet.contains(&r.run)).count();
     let suite_command = suite_command(store, &suite)?;
     Ok(Some(TestStats {
         test_id: test_id.to_owned(),
@@ -684,6 +700,7 @@ fn stats_with(
         flaky: (retry > 0 || flips > 0 || mixed > 0) && !failing_now,
         env_dependent: env_dependent.into_iter().take(5).collect(),
         failing_now,
+        passes_unseen,
         size: observed_size(store, test_id)?,
         p50_ms: percentile(&durations, 50.0),
         p95_ms: percentile(&durations, 95.0),
@@ -1239,6 +1256,10 @@ pub struct FailureContext {
     /// Failed its last 3 runs in a row (this one included): no flaky hint.
     #[serde(default)]
     pub failing_now: bool,
+    /// Its suite's output hides passing tests (quiet output): "has not
+    /// passed yet" would only mean none was shown.
+    #[serde(default)]
+    pub passes_unseen: bool,
     /// Passed with a different environment on this code: these variables.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub env_dependent: Vec<String>,
@@ -1299,6 +1320,7 @@ pub fn failure_context(store: &Store, test_id: &str, run: &str) -> Result<Option
         passes_before,
         run_cut_short,
         failing_now: s.failing_now,
+        passes_unseen: s.passes_unseen > 0,
         env_dependent: s.env_dependent.clone(),
         flaky,
         last_passed_code,
@@ -1441,6 +1463,34 @@ mod tests {
             label.contains("3 other run(s) ran it too briefly to be sampled"),
             "{label}"
         );
+    }
+
+    /// Release-candidate acceptance: with quiet output only failures are
+    /// recorded, and "1 runs with a result, 1 failed (100%)" read as a rate.
+    #[test]
+    fn runs_whose_passes_are_not_recorded_are_counted() {
+        let k = TestKey::new(vec![], "TestClock");
+        let runs = [
+            (
+                "tree:a",
+                serde_json::json!({}),
+                vec![(k.clone(), Outcome::Failed)],
+            ),
+            (
+                "tree:b",
+                serde_json::json!({}),
+                vec![(k.clone(), Outcome::Failed)],
+            ),
+        ];
+        let note = crate::model::EventKind::RunNote {
+            message: "the framework reported 2 tests but prova saw 1 individually (condensed or quiet output): passing tests are not recorded, so flaky detection and durations are incomplete.".into(),
+        };
+        let s = store_in_envs(&runs, |_| 5, vec![(1, note)]);
+        let id = crate::store::test_id("s", &k);
+        let st = stats(&s, &id, 20).unwrap().unwrap();
+        assert_eq!(st.passes_unseen, 1);
+        let c = failure_context(&s, &id, "r1").unwrap().unwrap();
+        assert!(c.passes_unseen);
     }
 
     /// Issue 91: the slow budget read the whole `stats` of each test as it
