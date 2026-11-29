@@ -857,17 +857,25 @@ fn a_failure_that_depends_on_the_environment_is_not_flaky() {
         format!("[suite.t]\nrun = \"{WORK_SH}if [ -n \\\"$BADENV\\\" ]; then echo 'test calc::e ... FAILED'; exit 1; else echo 'test calc::e ... ok'; fi\"\n"),
     )
     .unwrap();
-    // Two passes: one is too little history to call a failure
+    // Two passes and two failures: less is too little to call a failure
     // environment-dependent (ADR 0035 section 2).
     prova(&d, &["run", "t"]);
     prova(&d, &["run", "t"]);
-    let o = Command::new(PROVA)
-        .args(["run", "t"])
-        .current_dir(&d)
-        .env("PROVA_HOME", format!("{}.home", d.display()))
-        .env("BADENV", "1")
-        .output()
-        .unwrap();
+    let bad = || {
+        Command::new(PROVA)
+            .args(["run", "t"])
+            .current_dir(&d)
+            .env("PROVA_HOME", format!("{}.home", d.display()))
+            .env("BADENV", "1")
+            .output()
+            .unwrap()
+    };
+    let first = text(&bad());
+    assert!(
+        !first.contains("environment-dependent"),
+        "one failure is chance: {first}"
+    );
+    let o = bad();
     let out = text(&o);
     assert!(
         out.contains("environment-dependent") && out.contains("BADENV") && !out.contains("FLAKY"),

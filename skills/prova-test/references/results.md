@@ -38,7 +38,8 @@ Contents: [Failure history](#failure-history) ·
 - `note: N known flaky test(s) passed this time`: the run is green, but
   those passes prove little. Say so when you report the suite green.
 - `environment-dependent, not flaky`: the test passed on this code only
-  with different environment variables (named); find which one matters.
+  with different environment variables (named), in at least two passes and
+  two failures; find which one matters.
 - `warning: N known flaky test(s) did not run: ...`: the command left a
   known flaky test out (an exclude filter, a narrower suite). That is not a
   pass of it, and the run is unverified. To mark a known flaky test in the
