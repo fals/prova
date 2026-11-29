@@ -1351,9 +1351,12 @@ mod tests {
         store_in_envs(&runs, ms, Vec::new())
     }
 
+    /// A run: its code, its environment fingerprint, and its results.
+    type EnvRun<'a> = (&'a str, serde_json::Value, Vec<(TestKey, Outcome)>);
+
     /// `store_with_ms`, run `i` recorded with its own environment fingerprint.
     fn store_in_envs(
-        runs: &[(&str, serde_json::Value, Vec<(TestKey, Outcome)>)],
+        runs: &[EnvRun<'_>],
         ms: impl Fn(usize) -> u64,
         extra: Vec<(usize, crate::model::EventKind)>,
     ) -> Store {
