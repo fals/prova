@@ -602,10 +602,11 @@ fn stats_with(
         .len();
     // Same code, opposite results, different environments: name the
     // variables that differ between a pass and a failure.
-    let mut env_dependent: BTreeSet<String> = BTreeSet::new();
-    // One earlier pass is too little to call a failure environment-
-    // dependent (ADR 0035 section 2): the pass may be anything else.
-    let mut env_passes: BTreeSet<&str> = BTreeSet::new();
+    // Evidence on both sides (ADR 0035 section 2): a variable differs between
+    // at least two passes and at least two failures on the same code. One
+    // failure that happened to coincide with a variable is chance (the test
+    // may fail at random), and one pass may be anything else.
+    let mut sides: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
     if flips == 0 {
         for p in counted.iter().filter(|r| r.outcome == Outcome::Passed) {
             for f in counted
@@ -614,16 +615,19 @@ fn stats_with(
             {
                 for k in p.env.keys().chain(f.env.keys()) {
                     if p.env.get(k) != f.env.get(k) {
-                        env_dependent.insert(k.clone());
-                        env_passes.insert(p.run.as_str());
+                        let e = sides.entry(k.as_str()).or_default();
+                        e.0.insert(p.run.as_str());
+                        e.1.insert(f.run.as_str());
                     }
                 }
             }
         }
     }
-    if env_passes.len() < 2 {
-        env_dependent.clear();
-    }
+    let env_dependent: BTreeSet<String> = sides
+        .into_iter()
+        .filter(|(_, (passes, fails))| passes.len() >= 2 && fails.len() >= 2)
+        .map(|(k, _)| k.to_owned())
+        .collect();
     let retry = recent.iter().filter(|r| r.passed_on_retry).count();
     let mixed = recent.iter().filter(|r| r.passed_and_failed).count();
     // A test that failed its last 3 runs in a row is failing now, whatever
@@ -1491,6 +1495,40 @@ mod tests {
         assert_eq!(st.passes_unseen, 1);
         let c = failure_context(&s, &id, "r1").unwrap().unwrap();
         assert!(c.passes_unseen);
+    }
+
+    /// Release-candidate acceptance: one failure and two passes, the failure
+    /// by chance with HANG=1, was called environment-dependent.
+    #[test]
+    fn environment_dependent_needs_two_results_on_each_side() {
+        let k = TestKey::new(vec![], "TestClock");
+        let run = |env: serde_json::Value, o: Outcome| ("tree:a", env, vec![(k.clone(), o)]);
+        let hang = serde_json::json!({"__fingerprint": {"HANG": "h1"}});
+        let none = serde_json::json!({});
+        let id = crate::store::test_id("s", &k);
+        let thin = store_in_envs(
+            &[
+                run(hang.clone(), Outcome::Failed),
+                run(none.clone(), Outcome::Passed),
+                run(none.clone(), Outcome::Passed),
+            ],
+            |_| 5,
+            Vec::new(),
+        );
+        let st = stats(&thin, &id, 20).unwrap().unwrap();
+        assert!(st.env_dependent.is_empty(), "{:?}", st.env_dependent);
+        let enough = store_in_envs(
+            &[
+                run(hang.clone(), Outcome::Failed),
+                run(hang, Outcome::Failed),
+                run(none.clone(), Outcome::Passed),
+                run(none, Outcome::Passed),
+            ],
+            |_| 5,
+            Vec::new(),
+        );
+        let st = stats(&enough, &id, 20).unwrap().unwrap();
+        assert_eq!(st.env_dependent, ["HANG"]);
     }
 
     /// Issue 91: the slow budget read the whole `stats` of each test as it
