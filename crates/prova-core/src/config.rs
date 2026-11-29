@@ -151,17 +151,26 @@ impl CommandSpec {
         }
     }
 
+    /// The command's words, boundaries kept: the argv as given, or a shell
+    /// line cut as the shell cuts it. Code that reads the command (container
+    /// clients, the program) parses these, never `raw()`.
+    pub fn words(&self) -> Vec<String> {
+        match self {
+            CommandSpec::Argv(a) => a.clone(),
+            CommandSpec::Shell(s) => shell_words(s),
+        }
+    }
+
     /// The program the command runs: the first argv word, whole (a path
     /// may hold a space), or the first word of a shell line that is not a
-    /// variable assignment. Joined text cannot say where a word ends.
+    /// variable assignment (`FOO="a b" make test` runs `make`).
     pub fn program(&self) -> String {
         match self {
             CommandSpec::Argv(a) => a.first().cloned().unwrap_or_default(),
-            CommandSpec::Shell(s) => s
-                .split_whitespace()
-                .find(|w| !w.contains('='))
-                .unwrap_or_default()
-                .to_owned(),
+            CommandSpec::Shell(s) => shell_words(s)
+                .into_iter()
+                .find(|w| !is_assignment(w))
+                .unwrap_or_default(),
         }
     }
 
@@ -526,6 +535,80 @@ fn go_run_pattern(name: &str) -> String {
 /// `s` as one single-quoted shell word: nothing in it expands.
 pub fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A shell word of the form `NAME=value`.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// A shell line's words as the shell would cut them, without expanding
+/// anything: single quotes keep everything; double quotes keep everything
+/// but `\"`, `\\`, `\$` and ``\` ``; a backslash outside quotes keeps the
+/// next character; unquoted whitespace ends a word. An unclosed quote runs
+/// to the end of the line. Joined text cannot say where a word ends
+/// (`-e "X=a --name b"` is one word); this can.
+pub fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            '"' => {
+                started = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some(n @ ('"' | '\\' | '$' | '`')) => cur.push(n),
+                            Some(n) => {
+                                cur.push('\\');
+                                cur.push(n);
+                            }
+                            None => cur.push('\\'),
+                        },
+                        _ => cur.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                match chars.next() {
+                    Some('\n') => {}
+                    Some(n) => cur.push(n),
+                    None => cur.push('\\'),
+                }
+            }
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                cur.push(c);
+            }
+        }
+    }
+    if started {
+        words.push(cur);
+    }
+    words
 }
 
 /// A select template with `{filter}` filled in as a variable. Unquoted it
@@ -1063,6 +1146,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Issue 119: words keep their boundaries, as the shell cuts them.
+    #[test]
+    fn shell_words_cut_a_line_as_the_shell_does() {
+        let w = shell_words;
+        assert_eq!(
+            w("docker run  -e \"X=a --name b\" img"),
+            ["docker", "run", "-e", "X=a --name b", "img"]
+        );
+        assert_eq!(w(r#"a 'b c'd "e\" f" g\ h"#), ["a", "b cd", "e\" f", "g h"]);
+        assert_eq!(w("x '' y"), ["x", "", "y"]);
+        assert_eq!(w("-v \"/my dir\":/w"), ["-v", "/my dir:/w"]);
+        assert_eq!(w("unclosed \"a b"), ["unclosed", "a b"]);
+        assert!(w("   ").is_empty());
+        let spec = CommandSpec::Shell("docker run --name box img".into());
+        assert_eq!(spec.words(), ["docker", "run", "--name", "box", "img"]);
+        assert_eq!(CommandSpec::Argv(vec!["a b".into()]).words(), ["a b"]);
+    }
+
     /// The program is a whole word: a path with a space stays one (review
     /// of PR 118); a shell line skips its variable assignments.
     #[test]
@@ -1071,6 +1172,11 @@ mod tests {
         assert_eq!(argv.program(), "./my tools/make");
         let shell = CommandSpec::Shell("CI=1 make test".into());
         assert_eq!(shell.program(), "make");
+        // A quoted assignment value holds a space (issue 119).
+        let quoted = CommandSpec::Shell("FOO=\"a b\" make test".into());
+        assert_eq!(quoted.program(), "make");
+        let single = CommandSpec::Shell("A='x y' B=2 'my tool' go".into());
+        assert_eq!(single.program(), "my tool");
     }
 
     #[test]
