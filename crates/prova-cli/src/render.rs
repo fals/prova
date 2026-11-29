@@ -403,10 +403,18 @@ fn context(f: &prova_core::engine::Failure) -> String {
     // "New" needs an earlier pass. Earlier failures are counted whatever
     // their message: the same failure is often captured with more or less
     // detail by different runners (round 6).
+    // Quiet output shows failures only: no pass here is not "never passed".
+    const QUIET: &str = "passes are not visible in this suite's output";
     if c.first_seen {
         parts.push("first time seen: no history yet".to_owned());
+        if c.passes_unseen {
+            parts.push(QUIET.to_owned());
+        }
     } else if c.failed_before > 0 {
         parts.push(format!("failed {}x before", c.failed_before));
+        if c.passes_unseen && !c.passed_before {
+            parts.push(QUIET.to_owned());
+        }
     } else if c.passed_before && !c.flaky {
         // Thin evidence is said (round 12: "new failure" after one pass
         // sent the agent after its own fix).
@@ -415,8 +423,7 @@ fn context(f: &prova_core::engine::Failure) -> String {
             _ => "new failure".to_owned(),
         });
     } else if c.passes_unseen && !c.flaky {
-        // Quiet output shows failures only: no pass here is not "never passed".
-        parts.push("passes are not visible in this suite's output".to_owned());
+        parts.push(QUIET.to_owned());
     } else if !c.flaky {
         parts.push("has not passed yet".to_owned());
     }
@@ -1206,6 +1213,43 @@ mod label_tests {
                 passes_unseen: false,
             }),
         })
+    }
+
+    /// A quiet suite shows failures only: "failed 3x before" and "first time
+    /// seen" say passes are not visible, not only "has not passed yet"
+    /// (review of PR 128).
+    #[test]
+    fn a_quiet_suite_says_its_passes_are_not_visible() {
+        let quiet = |failed_before: usize, first_seen: bool| {
+            super::context(&Failure {
+                quarantined: false,
+                test: "t".into(),
+                place: None,
+                outcome: prova_core::model::Outcome::Failed,
+                message: None,
+                context: Some(FailureContext {
+                    first_seen,
+                    seen_before: failed_before,
+                    failed_before,
+                    passed_before: false,
+                    passes_before: 0,
+                    run_cut_short: false,
+                    flaky: false,
+                    last_passed_code: None,
+                    suite_passed_on_same_code: false,
+                    failing_now: false,
+                    env_dependent: vec![],
+                    passes_unseen: true,
+                }),
+            })
+        };
+        let note = "passes are not visible in this suite's output";
+        assert_eq!(quiet(3, false), format!(" [failed 3x before, {note}]"));
+        assert_eq!(
+            quiet(0, true),
+            format!(" [first time seen: no history yet, {note}]")
+        );
+        assert_eq!(quiet(0, false), format!(" [{note}]"));
     }
 
     /// Round 17: the live line of an errored test (a setup error) says ERROR.
