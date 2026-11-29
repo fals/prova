@@ -244,6 +244,17 @@ pub fn container_of(argv: &[String]) -> Option<String> {
     (!id.is_empty()).then(|| id.to_owned())
 }
 
+/// The container to kill when a run is stopped. `words_known` says the words
+/// are the run's own command words; a client found through `ps` on macOS has
+/// them joined, with no word boundary (`-e "X=a --name b"` reads as
+/// `--name b`), so its container is never read from them.
+pub fn container_to_stop(argv: &[String], words_known: bool) -> Option<String> {
+    if !words_known {
+        return None;
+    }
+    container_of(argv)
+}
+
 /// Kills a container by name or id with its client; true when it did.
 /// Bounded: a client that hangs is abandoned.
 pub fn kill_container(client: &str, target: &str) -> bool {
@@ -772,6 +783,16 @@ mod tests {
 
 #[cfg(test)]
 mod container_tests {
+    /// A client seen only through `ps` has joined words: no container is
+    /// read from them (review of PR 128).
+    #[test]
+    fn a_container_is_stopped_only_from_words_with_boundaries() {
+        let ps = super::words("docker run -e \"X=a --name b\" img");
+        assert_eq!(super::container_to_stop(&ps, false), None);
+        let own = super::words("docker run --name box img");
+        assert_eq!(super::container_to_stop(&own, true).as_deref(), Some("box"));
+    }
+
     #[test]
     fn container_clients_are_recognized_by_what_they_do() {
         let c = |s: &str| super::container_client(&super::words(s));

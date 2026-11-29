@@ -273,6 +273,9 @@ struct Supervisor<'a> {
     /// The client's command line, to find its container when the run is
     /// stopped (round 15).
     container_cmd: Option<Vec<String>>,
+    /// The words are the run's own, or a real argv (Linux): `ps` on macOS
+    /// joins them, so a container is never read from those.
+    container_words_known: bool,
     /// The note that the tests run through a container client was emitted
     /// (once, as soon as the client is known: a wait reads it to give a
     /// stall the time it needs, ADR 0031 §4).
@@ -670,7 +673,7 @@ impl Supervisor<'_> {
             return;
         };
         let cmd = self.container_cmd.clone().unwrap_or_default();
-        match crate::resources::container_of(&cmd) {
+        match crate::resources::container_to_stop(&cmd, self.container_words_known) {
             Some(target) if crate::resources::container_client_runs(&cmd) => {
                 let ok = crate::resources::kill_container(client, &target);
                 let message = if ok {
@@ -722,6 +725,7 @@ impl Supervisor<'_> {
             if let Some((client, cmd)) = found {
                 self.container = Some(client);
                 self.container_cmd = Some(cmd);
+                self.container_words_known = cfg!(target_os = "linux");
                 self.note_container();
             }
         }
@@ -880,6 +884,7 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
         // known before any sample, however short the run (round 14 CI).
         container: crate::resources::container_client(&spec.command.words()),
         container_cmd: Some(spec.command.words()),
+        container_words_known: true,
         container_noted: false,
         superseded: Default::default(),
         phase: None,
