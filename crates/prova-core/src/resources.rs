@@ -18,8 +18,8 @@ pub enum Peer {
 /// One sample of a process group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// pid -> (parent pid, command line, arguments joined by spaces).
-    pub procs: BTreeMap<u32, (u32, String)>,
+    /// pid -> (parent pid, command line words: argv, word boundaries kept).
+    pub procs: BTreeMap<u32, (u32, Vec<String>)>,
     /// socket key (inode on Linux) -> (holding pid, peer).
     pub sockets: BTreeMap<u64, (u32, Peer)>,
     /// pid -> when it started, in ms since boot (Linux; ADR 0026).
@@ -85,17 +85,17 @@ impl Seen {
 }
 
 /// The command name of a command line: its first word, without the path.
-fn command_name(cmdline: &str) -> String {
-    let first = cmdline.split(' ').next().unwrap_or("");
+pub fn command_name(argv: &[String]) -> String {
+    let first = argv.first().map_or("", String::as_str);
     first.rsplit('/').next().unwrap_or(first).to_owned()
 }
 
 /// Whether a process is the test's own: its arguments name the test (a
 /// runner that starts one process per test, such as nextest, passes the
 /// test's full name).
-pub fn names_test(cmdline: &str, test: &str) -> bool {
+pub fn names_test(argv: &[String], test: &str) -> bool {
     !test.is_empty()
-        && cmdline.split(' ').skip(1).any(|a| {
+        && argv.iter().skip(1).any(|a| {
             !a.is_empty()
                 && !a.starts_with('-')
                 && (a == test
@@ -109,8 +109,8 @@ pub fn names_test(cmdline: &str, test: &str) -> bool {
 /// `podman exec`, `kubectl exec`, ...): the tests' own processes and
 /// sockets are then out of sight (round 14: sizes claimed "small" for
 /// tests run by `docker run`).
-pub fn container_client(cmdline: &str) -> Option<&'static str> {
-    let words: Vec<&str> = cmdline.split(' ').collect();
+pub fn container_client(argv: &[String]) -> Option<&'static str> {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     // The executable, or the script an interpreter runs (`sh docker ...`).
     let (at, client) = words.iter().take(2).enumerate().find_map(|(i, w)| {
         let exe = w.rsplit('/').next()?;
@@ -151,8 +151,8 @@ pub fn container_client(cmdline: &str) -> Option<&'static str> {
 /// Whether the client's command runs a process inside a container that
 /// is already there (`docker exec`, `kubectl exec`): that container is not
 /// the run's, only the process is.
-pub fn container_client_execs(cmdline: &str) -> bool {
-    let words: Vec<&str> = cmdline.split(' ').collect();
+pub fn container_client_execs(argv: &[String]) -> bool {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     // The subcommand follows the client, as in `container_client`: an
     // `exec` further on is the container's own command (`docker run img exec`).
     let Some(at) = words.iter().take(2).position(|w| {
@@ -173,8 +173,8 @@ pub fn container_client_execs(cmdline: &str) -> bool {
 
 /// Whether the client's command line starts a container (`docker run`),
 /// the only kind whose container this run can name.
-pub fn container_client_runs(cmdline: &str) -> bool {
-    let words: Vec<&str> = cmdline.split(' ').collect();
+pub fn container_client_runs(argv: &[String]) -> bool {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     words.iter().take(2).enumerate().any(|(i, w)| {
         matches!(w.rsplit('/').next(), Some("docker" | "podman" | "nerdctl"))
             && words.get(i + 1) == Some(&"run")
@@ -185,8 +185,8 @@ pub fn container_client_runs(cmdline: &str) -> bool {
 /// in its `--cidfile`. None when it names neither (not attributable). Only
 /// the client's own options count, the ones before the image: a `--name`
 /// after it belongs to the container's command (`pytest --name foo`).
-pub fn container_of(cmdline: &str) -> Option<String> {
-    let words: Vec<&str> = cmdline.split(' ').filter(|w| !w.is_empty()).collect();
+pub fn container_of(argv: &[String]) -> Option<String> {
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     let run = words.iter().position(|w| *w == "run")?;
     // Options that take no value; any other option without `=` takes the
     // next word. An unknown flag then swallows at most the image, which
@@ -276,14 +276,14 @@ pub fn kill_container(client: &str, target: &str) -> bool {
 
 /// Whether a process is a test runner's process for a single test
 /// (libtest's `--exact <name>`, as nextest starts each test).
-pub fn runs_one_test(cmdline: &str) -> bool {
-    cmdline.split(' ').skip(1).any(|a| a == "--exact")
+pub fn runs_one_test(argv: &[String]) -> bool {
+    argv.iter().skip(1).any(|a| a == "--exact")
 }
 
 /// Whether a process is the test runner's own rather than something a
 /// test started: one test's process (`--exact`), a Go test binary
 /// (`-test.` flags) or a cargo test binary (`target/…/deps/`).
-pub fn runner_process(cmdline: &str) -> bool {
+pub fn runner_process(argv: &[String]) -> bool {
     // Build and test tooling a framework starts on its own: MSBuild nodes,
     // the C# compiler server, VSTest's test host, Surefire's forked JVM,
     // Gradle's workers. Their children still count (round 13: every Java
@@ -298,12 +298,11 @@ pub fn runner_process(cmdline: &str) -> bool {
         "GradleWorkerMain",
         "GradleDaemon",
     ];
-    TOOLING.iter().any(|t| cmdline.contains(t))
-        || runs_one_test(cmdline)
-        || cmdline.split(' ').any(|a| a.starts_with("-test."))
-        || cmdline
-            .split(' ')
-            .next()
+    TOOLING.iter().any(|t| argv.iter().any(|a| a.contains(t)))
+        || runs_one_test(argv)
+        || argv.iter().any(|a| a.starts_with("-test."))
+        || argv
+            .first()
             .is_some_and(|exe| exe.contains("/target/") && exe.contains("/deps/"))
 }
 
@@ -362,7 +361,7 @@ pub fn seen_in_subtree(now: &Usage, own: u32) -> Seen {
 /// `sockets` are everything seen up to its start.
 pub fn seen_new(pids: &BTreeSet<u32>, sockets: &BTreeSet<u64>, now: &Usage) -> Seen {
     let base = Usage {
-        procs: pids.iter().map(|p| (*p, (0, String::new()))).collect(),
+        procs: pids.iter().map(|p| (*p, (0, Vec::new()))).collect(),
         sockets: sockets.iter().map(|k| (*k, (0, Peer::Local))).collect(),
         starts: BTreeMap::new(),
     };
@@ -493,13 +492,12 @@ pub fn sample(pgid: u32) -> Usage {
                     .filter(|a| !a.is_empty())
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect::<Vec<_>>()
-                    .join(" ")
             })
             .unwrap_or_default();
         // A process caught while starting or exiting has no command line yet.
         let cmd = if cmd.is_empty() {
             std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .map(|c| c.trim().to_owned())
+                .map(|c| vec![c.trim().to_owned()])
                 .unwrap_or_default()
         } else {
             cmd
@@ -576,7 +574,8 @@ pub fn sample(pgid: u32) -> Usage {
             continue;
         };
         let _ = group;
-        u.procs.insert(pid, (ppid, f.collect::<Vec<_>>().join(" ")));
+        // `ps` prints the arguments joined: its words are all there is.
+        u.procs.insert(pid, (ppid, f.map(str::to_owned).collect()));
     }
     let tree = crate::process::sample_tree(pgid).pids;
     u.procs.retain(|pid, _| tree.contains(pid));
@@ -643,6 +642,12 @@ fn parse_lsof(out: &str) -> BTreeMap<u64, (u32, Peer)> {
     map
 }
 
+/// A command line of plain words, for tests.
+#[cfg(test)]
+fn words(line: &str) -> Vec<String> {
+    line.split(' ').map(str::to_owned).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,7 +687,7 @@ mod tests {
         Usage {
             procs: procs
                 .iter()
-                .map(|(p, pp, c)| (*p, (*pp, (*c).to_owned())))
+                .map(|(p, pp, c)| (*p, (*pp, words(c))))
                 .collect(),
             sockets: sockets
                 .iter()
@@ -745,15 +750,19 @@ mod tests {
                 (8, 30, Peer::Remote("1.2.3.4:80".into())),
             ],
         );
-        assert!(names_test("t --exact m::a", "m::a"));
-        assert!(!names_test("t --exact m::ab", "m::a"));
-        assert!(names_test("t --exact m::a --nocapture", "core::bin$m::a"));
-        assert!(names_test("t --exact top_level", "cli::sizes$top_level"));
+        let names = |c: &str, t: &str| names_test(&words(c), t);
+        assert!(names("t --exact m::a", "m::a"));
+        assert!(!names("t --exact m::ab", "m::a"));
+        assert!(names("t --exact m::a --nocapture", "core::bin$m::a"));
+        assert!(names("t --exact top_level", "cli::sizes$top_level"));
         assert!(
-            !names_test("t --exact a", "core::bin$m::a"),
+            !names("t --exact a", "core::bin$m::a"),
             "a bare leaf is ambiguous"
         );
-        assert!(runs_one_test("t --exact m::a --nocapture") && !runs_one_test("cargo test"));
+        assert!(
+            runs_one_test(&words("t --exact m::a --nocapture"))
+                && !runs_one_test(&words("cargo test"))
+        );
         let a = seen_in_subtree(&now, 20);
         assert_eq!(a.size(), Size::Medium);
         assert!(a.processes.contains("sh") && a.local_sockets == 1 && a.remote.is_empty());
@@ -765,7 +774,7 @@ mod tests {
 mod container_tests {
     #[test]
     fn container_clients_are_recognized_by_what_they_do() {
-        use super::container_client as c;
+        let c = |s: &str| super::container_client(&super::words(s));
         assert_eq!(
             c("/usr/bin/docker run --rm -v /w:/w img dotnet test"),
             Some("docker")
@@ -787,7 +796,7 @@ mod container_tests {
 mod container_exec_tests {
     #[test]
     fn an_exec_is_found_at_the_subcommand_not_anywhere() {
-        use super::container_client_execs as e;
+        let e = |s: &str| super::container_client_execs(&super::words(s));
         assert!(e("docker exec box pytest"));
         assert!(e("kubectl exec pod -- pytest"));
         assert!(!e("docker run --rm img exec ./tests"));
@@ -797,7 +806,40 @@ mod container_exec_tests {
 
 #[cfg(test)]
 mod container_name_tests {
-    use super::container_of as of;
+    fn of(s: &str) -> Option<String> {
+        super::container_of(&super::words(s))
+    }
+
+    /// Issue 119: the argv words as given, not text cut on spaces: a value
+    /// holding `--name b` names nothing; a mount path with a space does not
+    /// hide the name after it.
+    #[test]
+    fn a_word_with_spaces_stays_one_word() {
+        let argv = |a: &[&str]| -> Vec<String> { a.iter().map(|s| (*s).to_owned()).collect() };
+        let of = |a: &[&str]| super::container_of(&argv(a));
+        assert_eq!(
+            of(&["docker", "run", "-e", "X=a --name b", "img", "t"]),
+            None
+        );
+        assert_eq!(
+            of(&["docker", "run", "-v", "/my dir:/w", "--name", "box", "img"]),
+            Some("box".into())
+        );
+        assert_eq!(
+            of(&["docker", "run", "--name", "my box", "img"]),
+            Some("my box".into())
+        );
+        assert_eq!(
+            super::container_client(&argv(&["/my tools/docker", "run", "img"])),
+            Some("docker")
+        );
+        assert!(super::container_client_runs(&argv(&[
+            "docker", "run", "-e", "exec", "img"
+        ])));
+        assert!(!super::container_client_execs(&argv(&[
+            "docker", "run", "-e", "a exec", "img"
+        ])));
+    }
 
     #[test]
     fn the_client_names_its_container() {
