@@ -574,6 +574,7 @@ pub fn shell_words(line: &str) -> Vec<String> {
                     match q {
                         '"' => break,
                         '\\' => match chars.next() {
+                            Some('\n') => {}
                             Some(n @ ('"' | '\\' | '$' | '`')) => cur.push(n),
                             Some(n) => {
                                 cur.push('\\');
@@ -585,14 +586,17 @@ pub fn shell_words(line: &str) -> Vec<String> {
                     }
                 }
             }
-            '\\' => {
-                started = true;
-                match chars.next() {
-                    Some('\n') => {}
-                    Some(n) => cur.push(n),
-                    None => cur.push('\\'),
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some(n) => {
+                    started = true;
+                    cur.push(n);
                 }
-            }
+                None => {
+                    started = true;
+                    cur.push('\\');
+                }
+            },
             c if c.is_whitespace() => {
                 if started {
                     words.push(std::mem::take(&mut cur));
@@ -1177,6 +1181,19 @@ mod tests {
         assert_eq!(quoted.program(), "make");
         let single = CommandSpec::Shell("A='x y' B=2 'my tool' go".into());
         assert_eq!(single.program(), "my tool");
+    }
+
+    /// A backslash-newline is dropped as the shell does, outside quotes and
+    /// inside double quotes; it leaves no empty word (review of PR 128).
+    #[test]
+    fn shell_words_drop_a_backslash_newline() {
+        let w = shell_words;
+        assert_eq!(
+            w("docker \\\n run --name b img"),
+            ["docker", "run", "--name", "b", "img"]
+        );
+        assert_eq!(w("a\\\nb c"), ["ab", "c"]);
+        assert_eq!(w("x \"a\\\nb\" y"), ["x", "ab", "y"]);
     }
 
     #[test]
