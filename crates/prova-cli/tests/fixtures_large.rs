@@ -565,12 +565,15 @@ fn csharp() {
 #[ignore = "large: needs docker and NuGet access"]
 fn csharp_pass_is_verified_despite_dotnet_helper_processes() {
     let tag = image("dotnet");
-    let d = copy_fixture("csharp-dotnet");
+    // Its own copy: `csharp` runs at the same time on the same fixture, and
+    // a shared copy is deleted under the other test (getcwd() failed).
+    let d = copy_fixture_as("csharp-dotnet", "csharp-dotnet-helpers");
     let o = in_container(
         &tag,
         &d,
         "dotnet build -nologo -v q",
-        "prova run --json -- dotnet test --no-build --filter 'FullyQualifiedName!~Divides'",
+        // Without the bug and the deliberately flaky test: only passes.
+        "prova run --json -- dotnet test --no-build --filter 'FullyQualifiedName!~Divides&FullyQualifiedName!~FlakyClock'",
     );
     let s = json_last_line(&o);
     assert_eq!(s["outcome"], "passed", "{s}");

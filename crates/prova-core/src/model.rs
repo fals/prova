@@ -44,6 +44,10 @@ impl Status {
     }
 }
 
+/// What a run note says when the output hid its passing tests. Adapters
+/// write it, and `analysis` finds the notes by it: one text for both.
+pub const PASSES_NOT_RECORDED: &str = "passing tests are not recorded";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {

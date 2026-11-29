@@ -62,4 +62,36 @@ verdict (`prova exp export`).
   reporter hears of a start or an early failure at Vitest's own reporting
   cadence, which can be a few seconds late.
 
-Decisions behind this page: [ADR 0037](adr/0037-prova-keeps-what-it-can-know.md).
+## Known limits
+
+What follows from the rules above, so it is not a surprise:
+
+- **A known flaky test makes every pass of its suite unverified**, and
+  `last green` stays at the last pass without one. A quarantine names the
+  test in every run but does not change this. Fix or remove the flaky test,
+  or rerun the rest with `--select`.
+- **The same command run ad hoc and as a suite keeps two histories**
+  (`cmd:<hash>` and the suite's name). Use the suite once `prova adopt` has
+  written it.
+- **A container client hidden inside a script** (`./test.sh` running
+  `docker run`) is found in the process tree for liveness, but `prova adopt`
+  cannot propose its wrapper and a cancel can stop its container only when
+  the script names it.
+- **A container is stopped only when its name is known and so is the
+  client's connection.** On Linux prova reads the client's own environment
+  (`DOCKER_HOST`, `DOCKER_CONTEXT`, ...) and global options (`--context`,
+  `-H`) and kills through them. On macOS it stops a container only when the
+  run's own command names it; a client found only through `ps` gets the
+  "may still run, stop it yourself" warning, since `ps` joins its words. A
+  container name in a shell line is read before the shell expands it:
+  `--name "$NAME"` is not resolved, and that container is not stopped.
+- **What prova sees depends on the runner's verbosity.** Quiet output shows
+  failures, not passes; with no place printed, which of two same-named tests
+  a result belongs to can depend on what was printed. Verbose output or the
+  native stream `prova adopt` proposes avoids both.
+- **Very large outputs are read more slowly than they are produced** (about
+  two minutes for 100,000 tests in one run); prova reports the command's
+  own duration.
+
+Decisions behind this page: [ADR 0037](adr/0037-prova-keeps-what-it-can-know.md),
+[ADR 0038](adr/0038-same-content-same-code-and-stricter-outcomes.md).

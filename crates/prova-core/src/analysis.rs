@@ -33,7 +33,7 @@ pub struct TestRun {
     pub env: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TestStats {
     pub test_id: String,
     pub display: String,
@@ -63,6 +63,10 @@ pub struct TestStats {
     /// Failed its last 3 runs in a row: failing now, whatever its past.
     #[serde(default)]
     pub failing_now: bool,
+    /// Runs of those counted whose output hid passing tests (quiet output):
+    /// the failure rate counts failures only.
+    #[serde(default)]
+    pub passes_unseen: usize,
     /// Passed and failed on the same code only with different environment
     /// variables: these names differ.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -598,10 +602,15 @@ fn stats_with(
         .len();
     // Same code, opposite results, different environments: name the
     // variables that differ between a pass and a failure.
-    let mut env_dependent: BTreeSet<String> = BTreeSet::new();
-    // One earlier pass is too little to call a failure environment-
-    // dependent (ADR 0035 section 2): the pass may be anything else.
-    let mut env_passes: BTreeSet<&str> = BTreeSet::new();
+    // Evidence on both sides (ADR 0035 section 2): a variable differs between
+    // at least two passes and at least two failures on the same code. One
+    // failure that happened to coincide with a variable is chance (the test
+    // may fail at random), and one pass may be anything else.
+    // Each side maps a run to the variable's value in it (None: unset). The
+    // values of passes and of failures must not overlap, and one side must
+    // repeat a value: a setting, not a per-run counter.
+    type Side<'a> = BTreeMap<&'a str, Option<&'a str>>;
+    let mut sides: BTreeMap<&str, (Side, Side)> = BTreeMap::new();
     if flips == 0 {
         for p in counted.iter().filter(|r| r.outcome == Outcome::Passed) {
             for f in counted
@@ -610,16 +619,28 @@ fn stats_with(
             {
                 for k in p.env.keys().chain(f.env.keys()) {
                     if p.env.get(k) != f.env.get(k) {
-                        env_dependent.insert(k.clone());
-                        env_passes.insert(p.run.as_str());
+                        let e = sides.entry(k.as_str()).or_default();
+                        e.0.insert(p.run.as_str(), p.env.get(k).map(String::as_str));
+                        e.1.insert(f.run.as_str(), f.env.get(k).map(String::as_str));
                     }
                 }
             }
         }
     }
-    if env_passes.len() < 2 {
-        env_dependent.clear();
-    }
+    let env_dependent: BTreeSet<String> = sides
+        .into_iter()
+        .filter(|(_, (passes, fails))| {
+            fn values<'a>(side: &Side<'a>) -> BTreeSet<Option<&'a str>> {
+                side.values().copied().collect()
+            }
+            let (pass_values, fail_values) = (values(passes), values(fails));
+            passes.len() >= 2
+                && fails.len() >= 2
+                && pass_values.is_disjoint(&fail_values)
+                && (pass_values.len() < passes.len() || fail_values.len() < fails.len())
+        })
+        .map(|(k, _)| k.to_owned())
+        .collect();
     let retry = recent.iter().filter(|r| r.passed_on_retry).count();
     let mixed = recent.iter().filter(|r| r.passed_and_failed).count();
     // A test that failed its last 3 runs in a row is failing now, whatever
@@ -663,6 +684,20 @@ fn stats_with(
         .iter()
         .find(|r| r.outcome == Outcome::Passed)
         .map(|r| (r.run.clone(), r.code.clone()));
+    // Runs whose output hid passing tests (quiet output): the run notes say
+    // so, and their failure rate counts failures only.
+    let mut stmt = store.conn().prepare(
+        "SELECT DISTINCT a.run_id FROM attempts a JOIN events e ON e.run_id = a.run_id
+          WHERE a.test_id = ?1 AND e.kind = 'run_note'
+            AND json_extract(e.payload, '$.message') LIKE '%' || ?2 || '%'",
+    )?;
+    let quiet: BTreeSet<String> = stmt
+        .query_map(params![test_id, crate::model::PASSES_NOT_RECORDED], |r| {
+            r.get(0)
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    let passes_unseen = counted.iter().filter(|r| quiet.contains(&r.run)).count();
     let suite_command = suite_command(store, &suite)?;
     Ok(Some(TestStats {
         test_id: test_id.to_owned(),
@@ -684,6 +719,7 @@ fn stats_with(
         flaky: (retry > 0 || flips > 0 || mixed > 0) && !failing_now,
         env_dependent: env_dependent.into_iter().take(5).collect(),
         failing_now,
+        passes_unseen,
         size: observed_size(store, test_id)?,
         p50_ms: percentile(&durations, 50.0),
         p95_ms: percentile(&durations, 95.0),
@@ -916,6 +952,23 @@ pub fn observed_size(store: &Store, test_id: &str) -> Result<Option<SizeView>> {
         }));
     }
     if small > 0 {
+        // Runs that ran it but left no sample (a `--select` run of one fast
+        // test is shorter than one) are no evidence either way (ADR 0026 §4):
+        // say so instead of leaving them out of the count unexplained.
+        let unsampled: i64 = store.conn().query_row(
+            "SELECT COUNT(DISTINCT a.run_id) FROM attempts a JOIN runs r ON r.id = a.run_id
+              WHERE a.test_id = ?1 AND a.outcome <> 'skipped' AND r.status = 'finished'
+                AND a.run_id NOT IN (SELECT run_id FROM forgotten)
+                AND a.run_id NOT IN (SELECT run_id FROM test_sizes WHERE test_id = ?1)
+                AND a.run_id NOT IN (SELECT run_id FROM events WHERE kind = 'run_size')",
+            params![test_id],
+            |r| r.get(0),
+        )?;
+        let unsampled = if unsampled > 0 {
+            format!("; {unsampled} other run(s) left no size sample")
+        } else {
+            String::new()
+        };
         return Ok(Some(SizeView {
             size: None,
             at_most: None,
@@ -923,7 +976,7 @@ pub fn observed_size(store: &Store, test_id: &str) -> Result<Option<SizeView>> {
             // miscount (round 14): it is the evidence so far, of what is
             // needed.
             label: format!(
-                "small? (nothing more seen in {small} run(s) that could show it; {SMALL_AFTER} needed)"
+                "small? (nothing more seen in {small} run(s) that could show it{unsampled}; {SMALL_AFTER} needed)"
             ),
         }));
     }
@@ -1222,6 +1275,10 @@ pub struct FailureContext {
     /// Failed its last 3 runs in a row (this one included): no flaky hint.
     #[serde(default)]
     pub failing_now: bool,
+    /// Its suite's output hides passing tests (quiet output): "has not
+    /// passed yet" would only mean none was shown.
+    #[serde(default)]
+    pub passes_unseen: bool,
     /// Passed with a different environment on this code: these variables.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub env_dependent: Vec<String>,
@@ -1282,6 +1339,7 @@ pub fn failure_context(store: &Store, test_id: &str, run: &str) -> Result<Option
         passes_before,
         run_cut_short,
         failing_now: s.failing_now,
+        passes_unseen: s.passes_unseen > 0,
         env_dependent: s.env_dependent.clone(),
         flaky,
         last_passed_code,
@@ -1301,6 +1359,22 @@ mod tests {
 
     /// `store_with`, the test of run `i` taking `ms(i)`.
     fn store_with_ms(runs: &[(&str, Vec<(TestKey, Outcome)>)], ms: impl Fn(usize) -> u64) -> Store {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|(c, r)| (*c, serde_json::json!({}), r.clone()))
+            .collect();
+        store_in_envs(&runs, ms, Vec::new())
+    }
+
+    /// A run: its code, its environment fingerprint, and its results.
+    type EnvRun<'a> = (&'a str, serde_json::Value, Vec<(TestKey, Outcome)>);
+
+    /// `store_with_ms`, run `i` recorded with its own environment fingerprint.
+    fn store_in_envs(
+        runs: &[EnvRun<'_>],
+        ms: impl Fn(usize) -> u64,
+        extra: Vec<(usize, crate::model::EventKind)>,
+    ) -> Store {
         use crate::model::{EVENT_VERSION, Event, EventKind, Status};
         let d = std::env::temp_dir().join(format!(
             "prova-analysis-{}-{}",
@@ -1310,7 +1384,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let s = Store::open_dir(&d, &d.join(".prova")).unwrap();
         let v = serde_json::json!({});
-        for (i, (code, results)) in runs.iter().enumerate() {
+        for (i, (code, env, results)) in runs.iter().enumerate() {
             let id = format!("r{i}");
             let ts = 10 + i as u64 * 10;
             s.create_run(&crate::store::NewRun {
@@ -1319,7 +1393,7 @@ mod tests {
                 spec: &v,
                 cwd: "/",
                 code,
-                env: &v,
+                env,
                 machine: &v,
                 origin: &v,
                 created_ms: ts,
@@ -1353,6 +1427,15 @@ mod tests {
                     },
                 });
             }
+            for (n, (_, kind)) in extra.iter().enumerate().filter(|(_, (r, _))| *r == i) {
+                events.push(Event {
+                    v: EVENT_VERSION,
+                    run: id.clone(),
+                    seq: 50 + n as u64,
+                    ts_ms: ts + 3,
+                    kind: kind.clone(),
+                });
+            }
             s.append_events(&events).unwrap();
             s.finish_run(
                 &id,
@@ -1373,6 +1456,125 @@ mod tests {
             .unwrap();
         }
         s
+    }
+
+    /// Release-candidate acceptance: a test run alone in 10 `--select` runs
+    /// read "nothing more seen in 2 run(s)": the runs too short to sample
+    /// were not told apart from runs that could have shown more (ADR 0026 §4).
+    #[test]
+    fn size_says_how_many_runs_were_too_short_to_sample() {
+        let k = TestKey::new(vec![], "TestClock");
+        let runs: Vec<_> = (0..4)
+            .map(|_| ("tree:a", vec![(k.clone(), Outcome::Passed)]))
+            .collect();
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|(c, r)| (*c, serde_json::json!({}), r.clone()))
+            .collect();
+        let sized = crate::model::EventKind::TestSize {
+            test: k.clone(),
+            attempt: 1,
+            size: crate::config::Size::Small,
+            evidence: "no other process or socket seen".into(),
+        };
+        let s = store_in_envs(&runs, |_| 5, vec![(0, sized)]);
+        let id = crate::store::test_id("s", &k);
+        let label = observed_size(&s, &id).unwrap().unwrap().label;
+        assert!(label.contains("nothing more seen in 1 run(s)"), "{label}");
+        assert!(
+            label.contains("3 other run(s) left no size sample"),
+            "{label}"
+        );
+    }
+
+    /// Release-candidate acceptance: with quiet output only failures are
+    /// recorded, and "1 runs with a result, 1 failed (100%)" read as a rate.
+    #[test]
+    fn runs_whose_passes_are_not_recorded_are_counted() {
+        let k = TestKey::new(vec![], "TestClock");
+        let runs = [
+            (
+                "tree:a",
+                serde_json::json!({}),
+                vec![(k.clone(), Outcome::Failed)],
+            ),
+            (
+                "tree:b",
+                serde_json::json!({}),
+                vec![(k.clone(), Outcome::Failed)],
+            ),
+        ];
+        let note = crate::model::EventKind::RunNote {
+            message: format!(
+                "the framework reported 2 tests but prova saw 1 individually (condensed or quiet output): {}, so flaky detection and durations are incomplete.",
+                crate::model::PASSES_NOT_RECORDED
+            ),
+        };
+        let s = store_in_envs(&runs, |_| 5, vec![(1, note)]);
+        let id = crate::store::test_id("s", &k);
+        let st = stats(&s, &id, 20).unwrap().unwrap();
+        assert_eq!(st.passes_unseen, 1);
+        let c = failure_context(&s, &id, "r1").unwrap().unwrap();
+        assert!(c.passes_unseen);
+    }
+
+    /// Release-candidate acceptance: one failure and two passes, the failure
+    /// by chance with HANG=1, was called environment-dependent.
+    #[test]
+    fn environment_dependent_needs_two_results_on_each_side() {
+        let k = TestKey::new(vec![], "TestClock");
+        let run = |env: serde_json::Value, o: Outcome| ("tree:a", env, vec![(k.clone(), o)]);
+        let hang = serde_json::json!({"__fingerprint": {"HANG": "h1"}});
+        let none = serde_json::json!({});
+        let id = crate::store::test_id("s", &k);
+        let thin = store_in_envs(
+            &[
+                run(hang.clone(), Outcome::Failed),
+                run(none.clone(), Outcome::Passed),
+                run(none.clone(), Outcome::Passed),
+            ],
+            |_| 5,
+            Vec::new(),
+        );
+        let st = stats(&thin, &id, 20).unwrap().unwrap();
+        assert!(st.env_dependent.is_empty(), "{:?}", st.env_dependent);
+        let enough = store_in_envs(
+            &[
+                run(hang.clone(), Outcome::Failed),
+                run(hang, Outcome::Failed),
+                run(none.clone(), Outcome::Passed),
+                run(none, Outcome::Passed),
+            ],
+            |_| 5,
+            Vec::new(),
+        );
+        let st = stats(&enough, &id, 20).unwrap().unwrap();
+        assert_eq!(st.env_dependent, ["HANG"]);
+    }
+
+    /// A variable unique to each run (an attempt counter) differs between
+    /// every pass and failure, so it explains nothing: the test stays flaky
+    /// (review of PR 128). A setting repeats its value on at least one side.
+    #[test]
+    fn a_per_run_variable_does_not_make_a_flaky_test_environment_dependent() {
+        let k = TestKey::new(vec![], "TestClock");
+        let id = crate::store::test_id("s", &k);
+        let attempt = |n: &str, o: Outcome| {
+            let env = serde_json::json!({"__fingerprint": {"ATTEMPT": n}});
+            ("tree:a", env, vec![(k.clone(), o)])
+        };
+        let s = store_in_envs(
+            &[
+                attempt("1", Outcome::Passed),
+                attempt("2", Outcome::Failed),
+                attempt("3", Outcome::Passed),
+                attempt("4", Outcome::Failed),
+            ],
+            |_| 5,
+            Vec::new(),
+        );
+        let st = stats(&s, &id, 20).unwrap().unwrap();
+        assert!(st.env_dependent.is_empty(), "{:?}", st.env_dependent);
     }
 
     /// Issue 91: the slow budget read the whole `stats` of each test as it

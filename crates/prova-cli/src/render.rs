@@ -403,10 +403,18 @@ fn context(f: &prova_core::engine::Failure) -> String {
     // "New" needs an earlier pass. Earlier failures are counted whatever
     // their message: the same failure is often captured with more or less
     // detail by different runners (round 6).
+    // Quiet output shows failures only: no pass here is not "never passed".
+    const QUIET: &str = "passes are not visible in this suite's output";
     if c.first_seen {
         parts.push("first time seen: no history yet".to_owned());
+        if c.passes_unseen {
+            parts.push(QUIET.to_owned());
+        }
     } else if c.failed_before > 0 {
         parts.push(format!("failed {}x before", c.failed_before));
+        if c.passes_unseen && !c.passed_before {
+            parts.push(QUIET.to_owned());
+        }
     } else if c.passed_before && !c.flaky {
         // Thin evidence is said (round 12: "new failure" after one pass
         // sent the agent after its own fix).
@@ -414,6 +422,8 @@ fn context(f: &prova_core::engine::Failure) -> String {
             0 | 1 => "one earlier pass: too little history to call this new or flaky".to_owned(),
             _ => "new failure".to_owned(),
         });
+    } else if c.passes_unseen && !c.flaky {
+        parts.push(QUIET.to_owned());
     } else if !c.flaky {
         parts.push("has not passed yet".to_owned());
     }
@@ -436,6 +446,24 @@ fn context(f: &prova_core::engine::Failure) -> String {
     format!(" [{}]", parts.join(", "))
 }
 
+/// The counts line of `prova history <test>`.
+fn stats_counts(s: &prova_core::analysis::TestStats) -> String {
+    // Passes that were not visible make a rate meaningless: counts only.
+    let failed = if s.passes_unseen > 0 {
+        format!("{} failed", s.failures)
+    } else {
+        format!("{} failed ({:.0}%)", s.failures, s.failure_rate * 100.0)
+    };
+    format!(
+        "{} runs with a result, {failed}, {} pass/fail switches, {} passed on retry, both passed and failed on {} code version(s) within one suite{}",
+        s.runs,
+        s.transitions,
+        s.passed_on_retry,
+        s.flips_on_same_code,
+        if s.flaky { "  => FLAKY" } else { "" }
+    )
+}
+
 pub fn test_stats(s: &prova_core::analysis::TestStats) {
     let command = s.suite_command.as_deref().map_or(String::new(), |c| {
         let c = clean(c);
@@ -449,16 +477,13 @@ pub fn test_stats(s: &prova_core::analysis::TestStats) {
         named(&s.display, s.place.as_deref()),
         s.suite
     );
-    println!(
-        "{} runs with a result, {} failed ({:.0}%), {} pass/fail switches, {} passed on retry, both passed and failed on {} code version(s) within one suite{}",
-        s.runs,
-        s.failures,
-        s.failure_rate * 100.0,
-        s.transitions,
-        s.passed_on_retry,
-        s.flips_on_same_code,
-        if s.flaky { "  => FLAKY" } else { "" }
-    );
+    println!("{}", stats_counts(s));
+    if s.passes_unseen > 0 {
+        println!(
+            "passes are not visible in {} of these {} run(s) (quiet output records failures only), so no failure rate is given",
+            s.passes_unseen, s.runs
+        );
+    }
     if s.failing_now {
         println!("failing now: more failures in a row than its flakiness explains");
     }
@@ -1194,11 +1219,66 @@ mod label_tests {
                 suite_passed_on_same_code: false,
                 failing_now: false,
                 env_dependent: vec![],
+                passes_unseen: false,
             }),
         })
     }
 
+    /// A quiet suite shows failures only: "failed 3x before" and "first time
+    /// seen" say passes are not visible, not only "has not passed yet"
+    /// (review of PR 128).
+    #[test]
+    fn a_quiet_suite_says_its_passes_are_not_visible() {
+        let quiet = |failed_before: usize, first_seen: bool| {
+            super::context(&Failure {
+                quarantined: false,
+                test: "t".into(),
+                place: None,
+                outcome: prova_core::model::Outcome::Failed,
+                message: None,
+                context: Some(FailureContext {
+                    first_seen,
+                    seen_before: failed_before,
+                    failed_before,
+                    passed_before: false,
+                    passes_before: 0,
+                    run_cut_short: false,
+                    flaky: false,
+                    last_passed_code: None,
+                    suite_passed_on_same_code: false,
+                    failing_now: false,
+                    env_dependent: vec![],
+                    passes_unseen: true,
+                }),
+            })
+        };
+        let note = "passes are not visible in this suite's output";
+        assert_eq!(quiet(3, false), format!(" [failed 3x before, {note}]"));
+        assert_eq!(
+            quiet(0, true),
+            format!(" [first time seen: no history yet, {note}]")
+        );
+        assert_eq!(quiet(0, false), format!(" [{note}]"));
+    }
+
     /// Round 17: the live line of an errored test (a setup error) says ERROR.
+    /// `prova history` of a quiet suite: only failures are recorded, so
+    /// "1 failed (100%)" would read as a rate. Counts only (review of PR 128).
+    #[test]
+    fn a_quiet_suite_history_has_no_failure_percentage() {
+        let mut s = prova_core::analysis::TestStats {
+            runs: 1,
+            failures: 1,
+            failure_rate: 1.0,
+            ..Default::default()
+        };
+        assert!(super::stats_counts(&s).contains("1 failed (100%)"));
+        s.passes_unseen = 1;
+        let line = super::stats_counts(&s);
+        assert!(line.contains("1 failed,"), "{line}");
+        assert!(!line.contains('%'), "{line}");
+    }
+
     #[test]
     fn an_errored_test_is_listed_as_an_error_live() {
         use prova_core::model::Outcome;
@@ -1242,6 +1322,7 @@ mod label_tests {
                 suite_passed_on_same_code: false,
                 failing_now: false,
                 env_dependent: vec![],
+                passes_unseen: false,
             }),
         });
         assert_eq!(first, " [first time seen: no history yet]");
@@ -1264,6 +1345,7 @@ mod label_tests {
                 suite_passed_on_same_code: false,
                 failing_now: false,
                 env_dependent: vec![],
+                passes_unseen: false,
             }),
         });
         assert_eq!(never, " [has not passed yet]", "never passed: not new");

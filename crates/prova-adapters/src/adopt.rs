@@ -728,7 +728,11 @@ pub fn to_toml(p: &Proposal) -> String {
                     // run through a wrapper or container writes it where
                     // prova cannot read it (round 17: it vanished with the
                     // container).
-                    if (p.wrapped || prova_core::resources::container_client(&suite.run).is_some())
+                    if (p.wrapped
+                        || prova_core::resources::container_client(
+                            &prova_core::config::shell_words(&suite.run),
+                        )
+                        .is_some())
                         && recipe != "go-nocache"
                     {
                         s.push_str(&format!(
