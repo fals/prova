@@ -480,7 +480,7 @@ pub fn test_stats(s: &prova_core::analysis::TestStats) {
     println!("{}", stats_counts(s));
     if s.passes_unseen > 0 {
         println!(
-            "passes are not visible in {} of these {} run(s) (quiet output records failures only): the failure rate counts failures, not passes",
+            "passes are not visible in {} of these {} run(s) (quiet output records failures only), so no failure rate is given",
             s.passes_unseen, s.runs
         );
     }

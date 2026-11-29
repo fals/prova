@@ -683,10 +683,17 @@ impl Supervisor<'_> {
                     &target,
                     &conn.unwrap_or_default(),
                 );
+                // Quoted as a shell needs it: a name may hold spaces.
+                let kill = crate::config::CommandSpec::Argv(vec![
+                    client.to_owned(),
+                    "kill".to_owned(),
+                    target.clone(),
+                ])
+                .display();
                 let message = if ok {
-                    format!("stopped the container `{target}` with `{client} kill {target}`: stopping the `{client}` client alone does not stop it")
+                    format!("stopped the container `{target}` with `{kill}`: stopping the `{client}` client alone does not stop it")
                 } else {
-                    format!("could not stop the container `{target}` with `{client} kill {target}`: check `{client} ps` and stop it")
+                    format!("could not stop the container `{target}` with `{kill}`: check `{client} ps` and stop it")
                 };
                 if ok {
                     self.emit(EventKind::RunNote { message });
