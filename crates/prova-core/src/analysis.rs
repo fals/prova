@@ -33,7 +33,7 @@ pub struct TestRun {
     pub env: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TestStats {
     pub test_id: String,
     pub display: String,

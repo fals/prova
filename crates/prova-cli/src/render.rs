@@ -446,6 +446,24 @@ fn context(f: &prova_core::engine::Failure) -> String {
     format!(" [{}]", parts.join(", "))
 }
 
+/// The counts line of `prova history <test>`.
+fn stats_counts(s: &prova_core::analysis::TestStats) -> String {
+    // Passes that were not visible make a rate meaningless: counts only.
+    let failed = if s.passes_unseen > 0 {
+        format!("{} failed", s.failures)
+    } else {
+        format!("{} failed ({:.0}%)", s.failures, s.failure_rate * 100.0)
+    };
+    format!(
+        "{} runs with a result, {failed}, {} pass/fail switches, {} passed on retry, both passed and failed on {} code version(s) within one suite{}",
+        s.runs,
+        s.transitions,
+        s.passed_on_retry,
+        s.flips_on_same_code,
+        if s.flaky { "  => FLAKY" } else { "" }
+    )
+}
+
 pub fn test_stats(s: &prova_core::analysis::TestStats) {
     let command = s.suite_command.as_deref().map_or(String::new(), |c| {
         let c = clean(c);
@@ -459,16 +477,7 @@ pub fn test_stats(s: &prova_core::analysis::TestStats) {
         named(&s.display, s.place.as_deref()),
         s.suite
     );
-    println!(
-        "{} runs with a result, {} failed ({:.0}%), {} pass/fail switches, {} passed on retry, both passed and failed on {} code version(s) within one suite{}",
-        s.runs,
-        s.failures,
-        s.failure_rate * 100.0,
-        s.transitions,
-        s.passed_on_retry,
-        s.flips_on_same_code,
-        if s.flaky { "  => FLAKY" } else { "" }
-    );
+    println!("{}", stats_counts(s));
     if s.passes_unseen > 0 {
         println!(
             "passes are not visible in {} of these {} run(s) (quiet output records failures only): the failure rate counts failures, not passes",
@@ -1253,6 +1262,23 @@ mod label_tests {
     }
 
     /// Round 17: the live line of an errored test (a setup error) says ERROR.
+    /// `prova history` of a quiet suite: only failures are recorded, so
+    /// "1 failed (100%)" would read as a rate. Counts only (review of PR 128).
+    #[test]
+    fn a_quiet_suite_history_has_no_failure_percentage() {
+        let mut s = prova_core::analysis::TestStats {
+            runs: 1,
+            failures: 1,
+            failure_rate: 1.0,
+            ..Default::default()
+        };
+        assert!(super::stats_counts(&s).contains("1 failed (100%)"));
+        s.passes_unseen = 1;
+        let line = super::stats_counts(&s);
+        assert!(line.contains("1 failed,"), "{line}");
+        assert!(!line.contains('%'), "{line}");
+    }
+
     #[test]
     fn an_errored_test_is_listed_as_an_error_live() {
         use prova_core::model::Outcome;
