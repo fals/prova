@@ -606,7 +606,11 @@ fn stats_with(
     // at least two passes and at least two failures on the same code. One
     // failure that happened to coincide with a variable is chance (the test
     // may fail at random), and one pass may be anything else.
-    let mut sides: BTreeMap<&str, (BTreeSet<&str>, BTreeSet<&str>)> = BTreeMap::new();
+    // Each side maps a run to the variable's value in it (None: unset). The
+    // values of passes and of failures must not overlap, and one side must
+    // repeat a value: a setting, not a per-run counter.
+    type Side<'a> = BTreeMap<&'a str, Option<&'a str>>;
+    let mut sides: BTreeMap<&str, (Side, Side)> = BTreeMap::new();
     if flips == 0 {
         for p in counted.iter().filter(|r| r.outcome == Outcome::Passed) {
             for f in counted
@@ -616,8 +620,8 @@ fn stats_with(
                 for k in p.env.keys().chain(f.env.keys()) {
                     if p.env.get(k) != f.env.get(k) {
                         let e = sides.entry(k.as_str()).or_default();
-                        e.0.insert(p.run.as_str());
-                        e.1.insert(f.run.as_str());
+                        e.0.insert(p.run.as_str(), p.env.get(k).map(String::as_str));
+                        e.1.insert(f.run.as_str(), f.env.get(k).map(String::as_str));
                     }
                 }
             }
@@ -625,7 +629,16 @@ fn stats_with(
     }
     let env_dependent: BTreeSet<String> = sides
         .into_iter()
-        .filter(|(_, (passes, fails))| passes.len() >= 2 && fails.len() >= 2)
+        .filter(|(_, (passes, fails))| {
+            fn values<'a>(side: &Side<'a>) -> BTreeSet<Option<&'a str>> {
+                side.values().copied().collect()
+            }
+            let (pass_values, fail_values) = (values(passes), values(fails));
+            passes.len() >= 2
+                && fails.len() >= 2
+                && pass_values.is_disjoint(&fail_values)
+                && (pass_values.len() < passes.len() || fail_values.len() < fails.len())
+        })
         .map(|(k, _)| k.to_owned())
         .collect();
     let retry = recent.iter().filter(|r| r.passed_on_retry).count();
@@ -1532,6 +1545,31 @@ mod tests {
         );
         let st = stats(&enough, &id, 20).unwrap().unwrap();
         assert_eq!(st.env_dependent, ["HANG"]);
+    }
+
+    /// A variable unique to each run (an attempt counter) differs between
+    /// every pass and failure, so it explains nothing: the test stays flaky
+    /// (review of PR 128). A setting repeats its value on at least one side.
+    #[test]
+    fn a_per_run_variable_does_not_make_a_flaky_test_environment_dependent() {
+        let k = TestKey::new(vec![], "TestClock");
+        let id = crate::store::test_id("s", &k);
+        let attempt = |n: &str, o: Outcome| {
+            let env = serde_json::json!({"__fingerprint": {"ATTEMPT": n}});
+            ("tree:a", env, vec![(k.clone(), o)])
+        };
+        let s = store_in_envs(
+            &[
+                attempt("1", Outcome::Passed),
+                attempt("2", Outcome::Failed),
+                attempt("3", Outcome::Passed),
+                attempt("4", Outcome::Failed),
+            ],
+            |_| 5,
+            Vec::new(),
+        );
+        let st = stats(&s, &id, 20).unwrap().unwrap();
+        assert!(st.env_dependent.is_empty(), "{:?}", st.env_dependent);
     }
 
     /// Issue 91: the slow budget read the whole `stats` of each test as it
