@@ -2364,6 +2364,13 @@ mod tests {
             .unwrap();
         }
         let id = crate::store::test_id("s", &t);
+        let stored: i64 = s
+            .conn()
+            .query_row("SELECT ts_ms FROM attempts WHERE run_id = 'r'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, 200);
         assert!(!skipped_last_time(&s, &id, "now"));
         let _ = std::fs::remove_dir_all(&d);
     }
