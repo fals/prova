@@ -223,7 +223,7 @@ pub struct Recognizers {
     /// Go text: results since the last package line. `go test -v` names the
     /// package only after its tests, so they are reported under a provisional
     /// name at once and re-keyed when the package is known (round 14).
-    go_pending: Vec<GoRun>,
+    go_pending: GoPending,
     /// Packages seen so far in this run, as the full import path.
     go_segment: u32,
     go_full_pkgs: Vec<String>,
@@ -335,6 +335,49 @@ struct GoExec {
 struct GoRun {
     key: TestKey,
     execs: Vec<GoExec>,
+}
+
+/// The Go results waiting for their package, in the order they were
+/// printed, found by key in constant time: a package can hold a hundred
+/// thousand results, and a scan per line made reading them quadratic.
+#[derive(Default)]
+struct GoPending {
+    runs: Vec<Option<GoRun>>,
+    at: std::collections::HashMap<TestKey, usize>,
+}
+
+impl GoPending {
+    fn push(&mut self, key: TestKey, exec: GoExec) {
+        if let Some(Some(run)) = self.at.get(&key).map(|&i| &mut self.runs[i]) {
+            run.execs.push(exec);
+            return;
+        }
+        self.at.insert(key.clone(), self.runs.len());
+        self.runs.push(Some(GoRun {
+            key,
+            execs: vec![exec],
+        }));
+    }
+
+    fn take(&mut self, key: &TestKey) -> Option<GoRun> {
+        self.at.remove(key).and_then(|i| self.runs[i].take())
+    }
+
+    fn failed(&self, key: &TestKey) -> bool {
+        self.at
+            .get(key)
+            .and_then(|&i| self.runs[i].as_ref())
+            .is_some_and(|r| r.execs.iter().any(|e| e.outcome.is_failure()))
+    }
+
+    /// Every pending result, in printed order; none is left.
+    fn take_all(&mut self) -> Vec<GoRun> {
+        self.at.clear();
+        std::mem::take(&mut self.runs)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
 }
 
 fn lift(level: &mut Option<Level>, l: Level) {
@@ -6269,13 +6312,7 @@ impl Recognizers {
             message: message.clone(),
             subtest: name.contains('/'),
         };
-        match self.go_pending.iter_mut().find(|r| r.key == key) {
-            Some(run) => run.execs.push(exec),
-            None => self.go_pending.push(GoRun {
-                key: key.clone(),
-                execs: vec![exec],
-            }),
-        }
+        self.go_pending.push(key.clone(), exec);
         let sub = name.contains('/');
         self.go_result(
             key,
@@ -6344,10 +6381,9 @@ impl Recognizers {
     /// of that name (from `--- PASS: TestX`) is it. False when none is.
     fn go_qualify_one(&mut self, test: &str, pkg: &str, out: &mut Vec<EventKind>) -> bool {
         let key = self.go_key(test);
-        let Some(i) = self.go_pending.iter().position(|r| r.key == key) else {
+        let Some(run) = self.go_pending.take(&key) else {
             return false;
         };
-        let run = self.go_pending.remove(i);
         self.go_requalify(run, pkg, out);
         true
     }
@@ -6393,7 +6429,7 @@ impl Recognizers {
         self.go_after_fail = None;
         self.go_panic_block = false;
         let crashed = text.iter().any(|l| go_crash_line(l));
-        let pending = std::mem::take(&mut self.go_pending);
+        let pending = self.go_pending.take_all();
         let failed_here = pending
             .iter()
             .any(|r| r.execs.iter().any(|e| e.outcome.is_failure()))
@@ -6497,10 +6533,7 @@ impl Recognizers {
         for k in keys {
             let name = &k[2..];
             let key = self.go_key(name);
-            let failed = self
-                .go_pending
-                .iter()
-                .any(|r| r.key == key && r.execs.iter().any(|e| e.outcome.is_failure()));
+            let failed = self.go_pending.failed(&key);
             let lines = self.go_output.remove(&k).unwrap_or_default();
             if failed && !lines.is_empty() {
                 self.failure_output.push((key, lines.join("\n")));
