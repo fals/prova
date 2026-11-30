@@ -434,10 +434,14 @@ impl Store {
                         .collect();
                     crate::identity::output_fingerprint(&lines)
                 });
+                // A result is never older than its run, though the clock
+                // may step back while it runs: the history walks stop on
+                // that (`analysis::newest_by_creation`).
                 tx.execute(
                     "INSERT OR IGNORE INTO attempts
                        (run_id, test_id, attempt, outcome, duration_ms, message, fingerprint, source, ts_ms, passed_in_iteration)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                             MAX(?9, COALESCE((SELECT created_ms FROM runs WHERE id = ?1), ?9)), ?10)",
                     params![
                         e.run, id, attempt, outcome.as_str(), duration_ms.map(|d| d as i64),
                         message, fingerprint, source.as_u8(), e.ts_ms as i64, passed_in_iteration

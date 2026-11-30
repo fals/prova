@@ -341,12 +341,12 @@ pub fn percentile(sorted: &[u64], p: f64) -> Option<u64> {
     Some(sorted[rank.min(sorted.len()) - 1])
 }
 
-/// The durations of a test's last 20 counted passes, newest first by the
-/// index on (test_id, ts_ms): sorting all its history took longer. A Go
-/// name seen before its package (`(package pending) #N`) is superseded in
-/// every run, so it has none: its history, read to the end to find that,
-/// is not read at all.
-const USUAL_PASSES: &str = "SELECT a.duration_ms
+/// A test's counted passes, newest result first by the index on
+/// (test_id, ts_ms), for `newest_by_creation`: sorting all its history
+/// took longer. A Go name seen before its package (`(package pending) #N`)
+/// is superseded in every run, so it has none: its history, read to the
+/// end to find that, is not read at all.
+const USUAL_PASSES: &str = "SELECT a.ts_ms, r.created_ms, r.id, a.duration_ms
        FROM tests p CROSS JOIN attempts a ON a.test_id = p.id JOIN runs r ON r.id = a.run_id
       WHERE p.id = ?1 AND COALESCE(p.file, '') NOT LIKE '(package pending) #%'
         AND a.outcome = 'passed' AND a.duration_ms IS NOT NULL
@@ -355,7 +355,43 @@ const USUAL_PASSES: &str = "SELECT a.duration_ms
         AND NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r.id AND w.kind = 'run_warning'
                         AND w.payload LIKE '%; no evidence about the tests%')
         AND NOT EXISTS (SELECT 1 FROM superseded s WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
-      ORDER BY a.ts_ms DESC LIMIT 20";
+      ORDER BY a.ts_ms DESC";
+
+/// The values of the `k` rows whose runs were created last (newest first),
+/// and how many rows were read to find them. `rows` come newest result
+/// first: columns 0 to 2 are the result's time, its run's creation time
+/// and run id, column 3 the value. A result is never older than its run
+/// (the store clamps it), so once the next result is older than the
+/// `k`-th newest creation found, no row left can be among them. Runs overlap: ordering by
+/// result time alone took a run that started first and finished last for
+/// the latest one (RC probe of 0.3.4).
+fn newest_by_creation<T: rusqlite::types::FromSql>(
+    mut rows: rusqlite::Rows<'_>,
+    k: usize,
+) -> Result<(Vec<T>, usize)> {
+    let mut best: Vec<((i64, String, i64), T)> = Vec::new();
+    let mut read = 0;
+    while let Some(row) = rows.next()? {
+        let ts: i64 = row.get(0)?;
+        if best.len() >= k && best.last().is_none_or(|((created, _, _), _)| ts < *created) {
+            break;
+        }
+        read += 1;
+        best.push(((row.get(1)?, row.get(2)?, ts), row.get(3)?));
+        best.sort_by(|a, b| b.0.cmp(&a.0));
+        best.truncate(k);
+    }
+    Ok((best.into_iter().map(|(_, v)| v).collect(), read))
+}
+
+/// The durations of a test's 20 latest passes, ranked by the creation of
+/// their runs (a run that passed it more than once fills more than one),
+/// and how many results were read to find them.
+fn usual_passes(store: &Store, test_id: &str) -> Result<(Vec<u64>, usize)> {
+    let mut stmt = store.conn().prepare(USUAL_PASSES)?;
+    let (ms, read) = newest_by_creation::<i64>(stmt.query(params![test_id])?, 20)?;
+    Ok((ms.into_iter().map(|d| d.max(0) as u64).collect(), read))
+}
 
 /// The p95 of a test's recent passing durations, for the slow budget of a
 /// test that just started. `stats` answers the same and much more; that is
@@ -363,11 +399,7 @@ const USUAL_PASSES: &str = "SELECT a.duration_ms
 /// finished, remembered, verified runs count, as in `stats`. A test not yet
 /// recorded in its suite has no history (ADR 0037).
 pub fn usual_p95_ms(store: &Store, test_id: &str) -> Result<Option<u64>> {
-    let mut stmt = store.conn().prepare(USUAL_PASSES)?;
-    let mut ms: Vec<u64> = stmt
-        .query_map(params![test_id], |r| r.get::<_, i64>(0))?
-        .map(|d| d.map(|d| d.max(0) as u64))
-        .collect::<rusqlite::Result<_>>()?;
+    let (mut ms, _) = usual_passes(store, test_id)?;
     ms.sort_unstable();
     // Nothing but zeros: a framework that reports no time (round 17).
     if ms.iter().all(|d| *d == 0) {
@@ -478,21 +510,26 @@ pub fn implausible_pass(store: &Store, run: &str, limit_ms: i64) -> Result<Optio
     Ok(None)
 }
 
-/// Whether test ?1's latest result in a finished run other than ?2 was a
-/// skip: newest first by the index on (test_id, ts_ms), not by sorting its
-/// whole history.
-const SKIPPED_LAST_TIME: &str =
-    "SELECT a.outcome = 'skipped' FROM attempts a JOIN runs r ON r.id = a.run_id
+/// Test ?1's results in finished runs other than ?2, newest result first
+/// by the index on (test_id, ts_ms), for `newest_by_creation`: whether each
+/// was a skip.
+const SKIPPED_LAST_TIME: &str = "SELECT a.ts_ms, r.created_ms, r.id, a.outcome = 'skipped'
+       FROM attempts a JOIN runs r ON r.id = a.run_id
       WHERE a.test_id = ?1 AND a.run_id <> ?2 AND r.status = 'finished'
-      ORDER BY a.ts_ms DESC LIMIT 1";
+      ORDER BY a.ts_ms DESC";
+
+/// Whether test ?1's result in the latest finished run other than `run`
+/// was a skip, and how many results were read to find it.
+fn skipped_last_time_read(store: &Store, test_id: &str, run: &str) -> Result<(bool, usize)> {
+    let mut stmt = store.conn().prepare(SKIPPED_LAST_TIME)?;
+    let (last, read) = newest_by_creation::<bool>(stmt.query(params![test_id, run])?, 1)?;
+    Ok((last.first().copied().unwrap_or(false), read))
+}
 
 /// A test skipped now that was skipped last time too: its suite does not
 /// run it (a medium suite ignoring large tests), it was not switched off.
 pub fn skipped_last_time(store: &Store, test_id: &str, run: &str) -> bool {
-    store
-        .conn()
-        .query_row(SKIPPED_LAST_TIME, params![test_id, run], |r| r.get(0))
-        .unwrap_or(false)
+    skipped_last_time_read(store, test_id, run).is_ok_and(|(skipped, _)| skipped)
 }
 
 /// The ids of test ?1 in its suite (`{SAME}` to fill).
@@ -2024,6 +2061,15 @@ mod tests {
         st.get_status(rusqlite::StatementStatus::VmStep)
     }
 
+    /// The VM steps SQLite takes to give `newest_by_creation` the rows it
+    /// reads of `sql`, for the `k` latest runs: a sort of the whole history
+    /// before the first row would show here.
+    fn walk_steps(s: &Store, sql: &str, args: &[&dyn rusqlite::ToSql], k: usize) -> i32 {
+        let mut st = s.conn().prepare(sql).unwrap();
+        newest_by_creation::<rusqlite::types::Value>(st.query(args).unwrap(), k).unwrap();
+        st.get_status(rusqlite::StatementStatus::VmStep)
+    }
+
     /// A store where one test passed in `n` earlier runs (of code `code(i)`)
     /// and then once more, in run `r{n}` of code `tree:now`.
     fn history_of(n: usize, code: impl Fn(usize) -> String) -> Store {
@@ -2226,6 +2272,325 @@ mod tests {
         assert_eq!(runs, ["r2"]);
     }
 
+    /// A store with runs r0..r{n-1} of test `u` (created at 10, 20, ...)
+    /// and test `t`, whose results are (run, outcome, duration, recorded at).
+    fn overlapping(n: usize, t: &[(&str, &str, i64, i64)]) -> Store {
+        let u = TestKey::new(vec![], "u");
+        let runs: Vec<_> = (0..n)
+            .map(|_| ("c", vec![(u.clone(), Outcome::Passed)]))
+            .collect();
+        let s = store_with(&runs);
+        s.conn()
+            .execute(
+                "INSERT INTO tests (id, suite, path, name, display, first_seen_ms)
+                 VALUES ('t', 's', '[]', 't', 't', 1)",
+                [],
+            )
+            .unwrap();
+        for (run, outcome, ms, ts) in t {
+            s.conn()
+                .execute(
+                    "INSERT INTO attempts (run_id, test_id, attempt, outcome, source, duration_ms, ts_ms)
+                     VALUES (?1, 't', 1, ?2, 2, ?3, ?4)",
+                    params![run, outcome, ms, ts],
+                )
+                .unwrap();
+        }
+        s
+    }
+
+    /// The clock stepped back during run r1 (created after r0), so r1 put
+    /// its pass of t at a time before r0 even started. r1 is still the
+    /// last time: a result is never older than its run (review of #132:
+    /// the walk stopped at r0's skip, and a false pass verified).
+    #[test]
+    fn a_result_recorded_after_the_clock_stepped_back_keeps_its_run_order() {
+        use crate::model::{EVENT_VERSION, Event, EventKind, Status};
+        let d = std::env::temp_dir().join(format!(
+            "prova-analysis-{}-{}",
+            std::process::id(),
+            crate::ids::new_run_id()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = Store::open_dir(&d, &d.join(".prova")).unwrap();
+        let v = serde_json::json!({});
+        let t = TestKey::new(vec![], "t");
+        // (run, created, outcome of t, recorded at)
+        for (id, created, outcome, ts) in [
+            ("q", 100, Outcome::Skipped, 130),
+            ("r", 200, Outcome::Passed, 90),
+        ] {
+            s.create_run(&crate::store::NewRun {
+                id,
+                suite: "s",
+                spec: &v,
+                cwd: "/",
+                code: "c",
+                env: &v,
+                machine: &v,
+                origin: &v,
+                created_ms: created,
+            })
+            .unwrap();
+            s.mark_started(id, 1, created + 1).unwrap();
+            s.append_events(&[Event {
+                v: EVENT_VERSION,
+                run: id.to_owned(),
+                seq: 1,
+                ts_ms: ts,
+                kind: EventKind::TestFinished {
+                    test: t.clone(),
+                    attempt: 1,
+                    outcome,
+                    duration_ms: Some(5),
+                    message: None,
+                    source: crate::model::Level::Recognized,
+                    subtest: false,
+                    passed_in_iteration: false,
+                },
+            }])
+            .unwrap();
+            s.finish_run(
+                id,
+                100,
+                created + 50,
+                Status::Finished,
+                Some(Outcome::Passed),
+                Some(0),
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+        }
+        let id = crate::store::test_id("s", &t);
+        let stored: i64 = s
+            .conn()
+            .query_row("SELECT ts_ms FROM attempts WHERE run_id = 'r'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, 200);
+        assert!(!skipped_last_time(&s, &id, "now"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A small xorshift generator: random histories, the same each run.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// 0.3.3's queries (d9760e7), the oracle of `newest_by_creation`: they
+    /// sorted the whole history by run creation.
+    const OLD_USUAL_CREATED: &str = "SELECT r.created_ms FROM attempts a JOIN runs r ON r.id = a.run_id
+              WHERE a.test_id = ?1 AND a.outcome = 'passed' AND a.duration_ms IS NOT NULL
+                AND r.status = 'finished'
+                AND r.id NOT IN (SELECT run_id FROM forgotten)
+                AND NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r.id AND w.kind = 'run_warning'
+                                AND w.payload LIKE '%; no evidence about the tests%')
+                AND NOT EXISTS (SELECT 1 FROM superseded s WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
+              ORDER BY r.created_ms DESC LIMIT 20";
+    const OLD_SKIP: &str = "SELECT a.outcome = 'skipped', r.created_ms, r.id FROM attempts a JOIN runs r ON r.id = a.run_id
+                          WHERE a.test_id = ?1 AND a.run_id <> ?2 AND r.status = 'finished'
+                          ORDER BY r.created_ms DESC LIMIT 1";
+
+    /// Random overlapping history of test `t`: returns the store and number of runs.
+    fn random_history(rng: &mut Rng, ties: bool) -> (Store, usize) {
+        let n = 2 + rng.below(40) as usize;
+        let s = store_with(&[]);
+        s.conn().execute("INSERT INTO tests (id, suite, path, name, display, first_seen_ms) VALUES ('t', 's', '[]', 't', 't', 1)", []).unwrap();
+        let v = serde_json::json!({});
+        let mut created = Vec::new();
+        for i in 0..n {
+            let c = if ties {
+                10 * (1 + rng.below(8) as i64)
+            } else {
+                10 * (i as i64 + 1) + rng.below(7) as i64
+            };
+            created.push(c);
+            let id = format!("r{i}");
+            s.create_run(&crate::store::NewRun {
+                id: &id,
+                suite: "s",
+                spec: &v,
+                cwd: "/",
+                code: "c",
+                env: &v,
+                machine: &v,
+                origin: &v,
+                created_ms: c as u64,
+            })
+            .unwrap();
+            s.mark_started(&id, 1, c as u64 + 1).unwrap();
+            let status = if rng.below(8) == 0 {
+                crate::model::Status::Cancelled
+            } else {
+                crate::model::Status::Finished
+            };
+            s.finish_run(
+                &id,
+                100,
+                c as u64 + 5,
+                status,
+                Some(Outcome::Passed),
+                Some(0),
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+        }
+        for (i, c) in created.iter().enumerate() {
+            let attempts = rng.below(4);
+            for at in 1..=attempts {
+                let outcome = ["passed", "passed", "skipped", "failed"][rng.below(4) as usize];
+                let ms = 1 + rng.below(1000) as i64;
+                let wide = if rng.below(3) == 0 { 600 } else { 30 };
+                let ts = c + if rng.below(4) == 0 {
+                    0
+                } else {
+                    rng.below(wide) as i64
+                };
+                s.conn()
+                    .execute(
+                        "INSERT INTO attempts (run_id, test_id, attempt, outcome, source, duration_ms, ts_ms)
+                         VALUES (?1, 't', ?2, ?3, 2, ?4, ?5)",
+                        params![format!("r{i}"), at as i64, outcome, ms, ts],
+                    )
+                    .unwrap();
+            }
+        }
+        (s, n)
+    }
+
+    fn new_created(s: &Store, sql: &str, args: &[&dyn rusqlite::ToSql], k: usize) -> Vec<i64> {
+        // Column 3 replaced by the run's creation, to compare as multisets.
+        let sql = sql
+            .replacen("a.duration_ms\n", "r.created_ms\n", 1)
+            .replacen("a.outcome = 'skipped'\n", "r.created_ms\n", 1);
+        let mut st = s.conn().prepare(&sql).unwrap();
+        let (mut v, _) = newest_by_creation::<i64>(st.query(args).unwrap(), k).unwrap();
+        v.sort_unstable();
+        v
+    }
+
+    fn check(histories: usize) -> (usize, usize, String) {
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let (mut trials, mut bad, mut first) = (0, 0, String::new());
+        for trial in 0..histories {
+            let ties = trial % 2 == 0;
+            let (s, n) = random_history(&mut rng, ties);
+            trials += 1;
+            // usual
+            let mut want: Vec<i64> = s
+                .conn()
+                .prepare(OLD_USUAL_CREATED)
+                .unwrap()
+                .query_map(params!["t"], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            want.sort_unstable();
+            let got = new_created(&s, USUAL_PASSES, &[&"t"], 20);
+            if got != want {
+                bad += 1;
+                if first.is_empty() {
+                    first = format!("usual trial {trial}: got {got:?} want {want:?}");
+                }
+            }
+            // skipped, as of every run
+            for cur in 0..n {
+                let cur = format!("r{cur}");
+                let old: Option<(bool, i64, String)> = s
+                    .conn()
+                    .query_row(OLD_SKIP, params!["t", cur], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()
+                    .unwrap();
+                let got = new_created(&s, SKIPPED_LAST_TIME, &[&"t", &cur], 1);
+                let want: Vec<i64> = old.iter().map(|o| o.1).collect();
+                if got != want {
+                    bad += 1;
+                    if first.is_empty() {
+                        first = format!("skip trial {trial} cur {cur}: got {got:?} want {want:?}");
+                    }
+                    continue;
+                }
+                // Value check when the newest creation is held by one run whose results agree.
+                if let Some((_, c, _)) = &old {
+                    let vals: Vec<bool> = s.conn().prepare("SELECT a.outcome = 'skipped' FROM attempts a JOIN runs r ON r.id = a.run_id WHERE a.test_id = 't' AND a.run_id <> ?1 AND r.status = 'finished' AND r.created_ms = ?2").unwrap()
+                        .query_map(params![cur, c], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+                    if vals.iter().all(|v| *v == vals[0]) {
+                        let got = skipped_last_time(&s, "t", &cur);
+                        if got != vals[0] {
+                            bad += 1;
+                            if first.is_empty() {
+                                first = format!(
+                                    "skip value trial {trial} cur {cur}: got {got} want {}",
+                                    vals[0]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (trials, bad, first)
+    }
+
+    /// The rows the walk keeps are those 0.3.3's whole-history queries gave
+    /// (up to the order of runs created in the same millisecond), on random
+    /// overlapping histories: equal creation times, cancelled runs, several
+    /// results per run, results recorded late or as their run was created.
+    #[test]
+    fn the_newest_by_creation_are_those_the_whole_history_gives() {
+        let (trials, bad, first) = check(50);
+        assert_eq!(bad, 0, "{trials} histories: {first}");
+    }
+
+    /// Runs overlap: the slow passes of two runs that started first were
+    /// recorded after 20 later runs. The usual time is that of the 20
+    /// latest runs (RC probe of 0.3.4: no SLOW event, budget from r0, r1).
+    #[test]
+    fn the_usual_time_comes_from_the_latest_runs_when_runs_overlap() {
+        let names: Vec<String> = (0..22).map(|i| format!("r{i}")).collect();
+        let t: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let (ms, ts) = if i < 2 {
+                    (1000, 10_000)
+                } else {
+                    (20, 10 * (i as i64 + 1) + 5)
+                };
+                (r.as_str(), "passed", ms, ts)
+            })
+            .collect();
+        let s = overlapping(22, &t);
+        assert_eq!(usual_p95_ms(&s, "t").unwrap(), Some(20));
+    }
+
+    /// Runs overlap: r0 skipped t but recorded it after r1, created later,
+    /// passed it. Last time is r1 (RC probe of 0.3.4: the "passed before
+    /// were skipped now" warning was missing, and the pass verified).
+    #[test]
+    fn skipped_last_time_follows_creation_when_runs_overlap() {
+        let s = overlapping(3, &[("r0", "skipped", 0, 500), ("r1", "passed", 5, 25)]);
+        assert!(!skipped_last_time(&s, "t", "r2"));
+        let s = overlapping(3, &[("r0", "passed", 5, 500), ("r1", "skipped", 0, 25)]);
+        assert!(skipped_last_time(&s, "t", "r2"));
+    }
+
     /// Reading a test's results newest first follows the index: a sort
     /// would read all of them before the first.
     #[test]
@@ -2248,7 +2613,7 @@ mod tests {
         let steps = |n: usize| {
             let s = history_of(n, |_| "tree:now".to_owned());
             let id = crate::store::test_id("s", &TestKey::new(vec![], "t"));
-            vm_steps(&s, SKIPPED_LAST_TIME, &[&id, &format!("r{n}")])
+            walk_steps(&s, SKIPPED_LAST_TIME, &[&id, &format!("r{n}")], 1)
         };
         let (few, many) = (steps(40), steps(400));
         assert!(many < few * 2, "40 runs: {few} steps, 400 runs: {many}");
@@ -2363,7 +2728,7 @@ mod tests {
                         )
                         .unwrap();
                 }
-                vm_steps(&s, USUAL_PASSES, &[&id])
+                walk_steps(&s, USUAL_PASSES, &[&id], 20)
             };
             let (few, many) = (steps(40), steps(400));
             assert!(
