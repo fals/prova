@@ -3733,7 +3733,7 @@ fn repeat_runs(
         // A known flaky test that passed every time here proves little
         // (round 9: "every test passed every time" for a 22% flake).
         let names = analysis::Names::new(store);
-        for f in analysis::flaky(store, Some(&request.suite), 50)? {
+        for f in analysis::flaky_as_of(store, Some(&request.suite), 50, None)? {
             if let Some((p, 0)) = tally.get(&names.name(&f.display, f.place.as_deref()))
                 && *p > 0
             {
