@@ -6329,21 +6329,37 @@ impl Recognizers {
     /// The package of the pending results is known: they are the same
     /// results under their full name (the provisional ones are superseded).
     /// Returns whether a test failed in the package.
+    /// The failure output kept under provisional names goes to the
+    /// qualified ones, in one pass for all of them (a scan per result made a
+    /// package of many failures quadratic).
+    fn go_rekey_failures(&mut self, runs: &[GoRun], pkg: &str) {
+        let to: std::collections::HashMap<&TestKey, TestKey> = runs
+            .iter()
+            .map(|r| {
+                (
+                    &r.key,
+                    TestKey::new(vec![pkg.to_owned()], r.key.name.clone()),
+                )
+            })
+            .collect();
+        for (k, _) in self
+            .failure_fallback
+            .iter_mut()
+            .chain(self.failure_output.iter_mut())
+        {
+            if let Some(q) = to.get(&*k) {
+                *k = q.clone();
+            }
+        }
+    }
+
+    /// Callers re-key the run's failure output first (`go_rekey_failures`).
     fn go_requalify(&mut self, run: GoRun, pkg: &str, out: &mut Vec<EventKind>) {
         let q = TestKey::new(vec![pkg.to_owned()], run.key.name.clone());
         let (bd, qd) = (run.key.unique(), q.unique());
         self.seen.remove(&bd);
         self.go_attempts.remove(&bd);
         self.started.remove(&bd);
-        for (k, _) in self
-            .failure_fallback
-            .iter_mut()
-            .chain(self.failure_output.iter_mut())
-        {
-            if *k == run.key {
-                *k = q.clone();
-            }
-        }
         // The executions were counted once already.
         self.repeats = self.repeats.saturating_sub(run.execs.len() as u64 - 1);
         if run.execs.iter().any(|e| e.outcome.is_failure()) {
@@ -6384,6 +6400,7 @@ impl Recognizers {
         let Some(run) = self.go_pending.take(&key) else {
             return false;
         };
+        self.go_rekey_failures(std::slice::from_ref(&run), pkg);
         self.go_requalify(run, pkg, out);
         true
     }
@@ -6434,6 +6451,7 @@ impl Recognizers {
             .iter()
             .any(|r| r.execs.iter().any(|e| e.outcome.is_failure()))
             || self.go_failed_pkgs.contains(&pkg);
+        self.go_rekey_failures(&pending, &pkg);
         for run in pending {
             self.go_requalify(run, &pkg, out);
         }
@@ -6660,6 +6678,40 @@ mod go_tests {
         s.get(name)
             .unwrap_or_else(|| panic!("no {name} in {s:?}"))
             .clone()
+    }
+
+    /// The pending Go results keep printed order and their runs: a name
+    /// taken (qualified by `PASS pkg.TestX`) and printed again starts a new
+    /// run at the end, and a taken run is no longer pending.
+    #[test]
+    fn pending_go_results_keep_order_and_runs() {
+        let exec = |outcome| GoExec {
+            outcome,
+            duration_ms: None,
+            message: None,
+            subtest: false,
+        };
+        let key = |n: &str| TestKey::new(Vec::new(), n);
+        let mut p = GoPending::default();
+        p.push(key("A"), exec(Outcome::Passed));
+        p.push(key("B"), exec(Outcome::Failed));
+        p.push(key("A"), exec(Outcome::Failed));
+        assert!(p.failed(&key("A")) && p.failed(&key("B")));
+        let a = p.take(&key("A")).unwrap();
+        assert_eq!(a.execs.len(), 2);
+        assert!(!p.failed(&key("A")) && p.take(&key("A")).is_none());
+        p.push(key("A"), exec(Outcome::Passed));
+        p.push(key("C"), exec(Outcome::Passed));
+        let order: Vec<(String, usize)> = p
+            .take_all()
+            .into_iter()
+            .map(|r| (r.key.name, r.execs.len()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![("B".into(), 1), ("A".into(), 1), ("C".into(), 1)]
+        );
+        assert!(p.take_all().is_empty() && !p.failed(&key("B")));
     }
 
     #[test]
