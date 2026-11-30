@@ -90,8 +90,9 @@ What follows from the rules above, so it is not a surprise:
   a result belongs to can depend on what was printed. Verbose output or the
   native stream `prova adopt` proposes avoids both.
 - **Very large outputs take time to record**, in proportion to their
-  results (about 15 s for 100,000 `go test -v` results in one package,
-  experiment `go-text-ingest`); prova reports the command's own duration.
+  results (about 15 s for 100,000 passing `go test -v` results, about 1 s
+  for 5,000 failing ones; experiments `go-text-ingest` and
+  `go-failure-ingest`); prova reports the command's own duration.
 
 Decisions behind this page: [ADR 0037](adr/0037-prova-keeps-what-it-can-know.md),
 [ADR 0038](adr/0038-same-content-same-code-and-stricter-outcomes.md).
