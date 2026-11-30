@@ -92,7 +92,10 @@ What follows from the rules above, so it is not a surprise:
 - **Very large outputs take time to record**, in proportion to their
   results (about 15 s for 100,000 passing `go test -v` results, about 1 s
   for 5,000 failing ones; experiments `go-text-ingest` and
-  `go-failure-ingest`); prova reports the command's own duration.
+  `go-failure-ingest`); prova reports the command's own duration. A long
+  history does not add to it: with 1,000 earlier runs in the store, a run of
+  1,000 `go test -v` results is recorded in about 1 s (experiment
+  `history-scale`).
 
 Decisions behind this page: [ADR 0037](adr/0037-prova-keeps-what-it-can-know.md),
 [ADR 0038](adr/0038-same-content-same-code-and-stricter-outcomes.md).
