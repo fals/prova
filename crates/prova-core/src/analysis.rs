@@ -811,16 +811,40 @@ pub fn flaky(store: &Store, suite: Option<&str>, window: usize) -> Result<Vec<Te
 /// learned later (superseded in that run) is the qualified test's, which
 /// history shows (round 18); but a test superseded in one run is still its
 /// own where it failed unsuperseded in another.
-fn flaky_candidates(store: &Store, suite: Option<&str>) -> Result<Vec<String>> {
+/// With `not_in`, tests that ran in that run are left out.
+fn flaky_candidates(
+    store: &Store,
+    suite: Option<&str>,
+    not_in: Option<&str>,
+) -> Result<Vec<String>> {
     let mut stmt = store.conn().prepare(
         "SELECT DISTINCT t.id FROM tests t JOIN attempts a ON a.test_id = t.id
          WHERE (?1 IS NULL OR t.suite = ?1) AND a.outcome IN ('failed','errored')
            AND NOT EXISTS (SELECT 1 FROM superseded s
-                           WHERE s.run_id = a.run_id AND s.test_id = a.test_id)",
+                           WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
+           AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM attempts x
+                                          WHERE x.run_id = ?2 AND x.test_id = t.id))",
     )?;
     Ok(stmt
-        .query_map(params![suite], |r| r.get(0))?
+        .query_map(params![suite, not_in], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Flaky tests of a suite that did not run in `run`: only those are
+/// computed (a run with thousands of failures computed the history of each
+/// to find none of them left out).
+pub fn flaky_not_in(
+    store: &Store,
+    suite: &str,
+    window: usize,
+    run: &str,
+) -> Result<Vec<TestStats>> {
+    flaky_of(
+        store,
+        flaky_candidates(store, Some(suite), Some(run))?,
+        window,
+        None,
+    )
 }
 
 /// Tests flaky as of run `as_of` (its history up to it, its own result
@@ -831,7 +855,15 @@ pub fn flaky_as_of(
     window: usize,
     as_of: Option<&str>,
 ) -> Result<Vec<TestStats>> {
-    let ids = flaky_candidates(store, suite)?;
+    flaky_of(store, flaky_candidates(store, suite, None)?, window, as_of)
+}
+
+fn flaky_of(
+    store: &Store,
+    ids: Vec<String>,
+    window: usize,
+    as_of: Option<&str>,
+) -> Result<Vec<TestStats>> {
     let mut out: Vec<TestStats> = Vec::new();
     for id in ids {
         if let Some(s) = stats_with(store, &id, window, as_of)?
@@ -1668,7 +1700,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let ids = flaky_candidates(&s, None).unwrap();
+        let ids = flaky_candidates(&s, None, None).unwrap();
         assert!(
             ids.contains(&crate::store::test_id("s", &bare)),
             "the bare name failed unsuperseded in runs 1 and 3: {ids:?}"

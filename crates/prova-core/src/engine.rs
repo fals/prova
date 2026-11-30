@@ -2532,7 +2532,7 @@ fn left_out_flaky(store: &Store, run: &str, suite: &str) -> Result<Option<String
         return Ok(None);
     }
     let mut left: Vec<String> = Vec::new();
-    for f in crate::analysis::flaky(store, Some(suite), 50)? {
+    for f in crate::analysis::flaky_not_in(store, suite, 50, run)? {
         // A name recorded bare (`TestX`, text output before Go results were
         // qualified by package) is the test `pkg::TestX` this run has.
         if ran.contains(&f.display)
