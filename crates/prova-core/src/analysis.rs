@@ -341,22 +341,29 @@ pub fn percentile(sorted: &[u64], p: f64) -> Option<u64> {
     Some(sorted[rank.min(sorted.len()) - 1])
 }
 
+/// The durations of a test's last 20 counted passes, newest first by the
+/// index on (test_id, ts_ms): sorting all its history took longer. A Go
+/// name seen before its package (`(package pending) #N`) is superseded in
+/// every run, so it has none: its history, read to the end to find that,
+/// is not read at all.
+const USUAL_PASSES: &str = "SELECT a.duration_ms
+       FROM tests p CROSS JOIN attempts a ON a.test_id = p.id JOIN runs r ON r.id = a.run_id
+      WHERE p.id = ?1 AND COALESCE(p.file, '') NOT LIKE '(package pending) #%'
+        AND a.outcome = 'passed' AND a.duration_ms IS NOT NULL
+        AND r.status = 'finished'
+        AND r.id NOT IN (SELECT run_id FROM forgotten)
+        AND NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r.id AND w.kind = 'run_warning'
+                        AND w.payload LIKE '%; no evidence about the tests%')
+        AND NOT EXISTS (SELECT 1 FROM superseded s WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
+      ORDER BY a.ts_ms DESC LIMIT 20";
+
 /// The p95 of a test's recent passing durations, for the slow budget of a
 /// test that just started. `stats` answers the same and much more; that is
 /// too much to read once per test while a run records (issue 91). Only
 /// finished, remembered, verified runs count, as in `stats`. A test not yet
 /// recorded in its suite has no history (ADR 0037).
 pub fn usual_p95_ms(store: &Store, test_id: &str) -> Result<Option<u64>> {
-    let mut stmt = store.conn().prepare(
-        "SELECT a.duration_ms FROM attempts a JOIN runs r ON r.id = a.run_id
-              WHERE a.test_id = ?1 AND a.outcome = 'passed' AND a.duration_ms IS NOT NULL
-                AND r.status = 'finished'
-                AND r.id NOT IN (SELECT run_id FROM forgotten)
-                AND NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r.id AND w.kind = 'run_warning'
-                                AND w.payload LIKE '%; no evidence about the tests%')
-                AND NOT EXISTS (SELECT 1 FROM superseded s WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
-              ORDER BY r.created_ms DESC LIMIT 20",
-    )?;
+    let mut stmt = store.conn().prepare(USUAL_PASSES)?;
     let mut ms: Vec<u64> = stmt
         .query_map(params![test_id], |r| r.get::<_, i64>(0))?
         .map(|d| d.map(|d| d.max(0) as u64))
@@ -368,6 +375,246 @@ pub fn usual_p95_ms(store: &Store, test_id: &str) -> Result<Option<u64>> {
     }
     Ok(percentile(&ms, 95.0))
 }
+
+/// A passing result of a run that cannot have come from running the test
+/// now: it reports, or the test always took before (with the same code),
+/// longer than the whole run (round 9: a Makefile that echoes
+/// `test x ... ok`, a stale JUnit file refreshed by touch).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Implausible {
+    Own { display: String, ms: i64 },
+    History { display: String, fastest_ms: i64 },
+}
+
+/// Earlier passes of a result's test with the same code (?3; changed code
+/// may be faster), in its suite (?4: a test belongs to one suite, so other
+/// suites' runs never hold it). Recording a run asks this of every passing
+/// test, so it reads the fewer of two: the suite's runs of that code
+/// (`BY_RUNS`, when there are few), or else the test's own results
+/// (`BY_TEST`). Either alone can be long: a test with a long history, or a
+/// code with many runs (outside git every run has the same code) and a test
+/// new to it.
+const SAME_CODE_PASSES_BY_RUNS: &str = "FROM runs r CROSS JOIN attempts h
+          ON h.run_id = r.id AND h.test_id = a.test_id
+         WHERE r.code = ?3 AND r.suite = ?4 AND r.id <> a.run_id AND r.status = 'finished'
+           AND h.outcome = 'passed' AND h.duration_ms IS NOT NULL";
+const SAME_CODE_PASSES_BY_TEST: &str = "FROM attempts h CROSS JOIN runs r ON r.id = h.run_id
+         WHERE h.test_id = a.test_id AND r.code = ?3 AND r.suite = ?4 AND r.id <> a.run_id
+           AND r.status = 'finished'
+           AND h.outcome = 'passed' AND h.duration_ms IS NOT NULL";
+
+/// Above this many runs of one code in a suite, earlier passes are read by
+/// test.
+const FEW_RUNS_OF_A_CODE: i64 = 200;
+
+/// Each passing result of run ?1: its duration, whether its test passed at
+/// least twice before with the same code, and whether one of those was no
+/// longer than ?2. Each `EXISTS` stops at its first rows.
+fn passes_with_history(same_code: &str) -> String {
+    format!(
+        "SELECT t.display, a.duration_ms, a.test_id,
+                EXISTS (SELECT 1 {same_code} LIMIT 1 OFFSET 1),
+                EXISTS (SELECT 1 {same_code} AND h.duration_ms <= ?2)
+           FROM attempts a JOIN tests t ON t.id = a.test_id
+          WHERE a.run_id = ?1 AND a.outcome = 'passed'"
+    )
+}
+
+/// Which way to read earlier passes with code `code` in `suite`.
+fn same_code_passes(store: &Store, code: &str, suite: &str) -> Result<&'static str> {
+    let runs: i64 = store.conn().query_row(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM runs WHERE code = ?1 AND suite = ?2 LIMIT ?3)",
+        params![code, suite, FEW_RUNS_OF_A_CODE + 1],
+        |r| r.get(0),
+    )?;
+    Ok(if runs > FEW_RUNS_OF_A_CODE {
+        SAME_CODE_PASSES_BY_TEST
+    } else {
+        SAME_CODE_PASSES_BY_RUNS
+    })
+}
+
+/// The first passing result of `run` longer than `limit_ms`, or whose test
+/// passed at least twice before with the same code and never faster.
+pub fn implausible_pass(store: &Store, run: &str, limit_ms: i64) -> Result<Option<Implausible>> {
+    let Some((code, suite)) = store
+        .conn()
+        .query_row(
+            "SELECT code, suite FROM runs WHERE id = ?1",
+            params![run],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let same_code = same_code_passes(store, &code, &suite)?;
+    let mut stmt = store.conn().prepare(&passes_with_history(same_code))?;
+    let rows: Vec<(String, Option<i64>, String, bool, bool)> = stmt
+        .query_map(params![run, limit_ms, code, suite], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (display, own, test, twice, faster) in rows {
+        if let Some(ms) = own.filter(|d| *d > limit_ms) {
+            return Ok(Some(Implausible::Own { display, ms }));
+        }
+        if twice && !faster {
+            // Rare: the one test that warns reads its whole same-code history.
+            let fastest_ms: i64 = store.conn().query_row(
+                &format!(
+                    "SELECT MIN(h.duration_ms) FROM (SELECT ?1 AS run_id, ?5 AS test_id) a, {}",
+                    same_code.trim_start_matches("FROM ")
+                ),
+                params![run, limit_ms, code, suite, test],
+                |r| r.get(0),
+            )?;
+            return Ok(Some(Implausible::History {
+                display,
+                fastest_ms,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether test ?1's latest result in a finished run other than ?2 was a
+/// skip: newest first by the index on (test_id, ts_ms), not by sorting its
+/// whole history.
+const SKIPPED_LAST_TIME: &str =
+    "SELECT a.outcome = 'skipped' FROM attempts a JOIN runs r ON r.id = a.run_id
+      WHERE a.test_id = ?1 AND a.run_id <> ?2 AND r.status = 'finished'
+      ORDER BY a.ts_ms DESC LIMIT 1";
+
+/// A test skipped now that was skipped last time too: its suite does not
+/// run it (a medium suite ignoring large tests), it was not switched off.
+pub fn skipped_last_time(store: &Store, test_id: &str, run: &str) -> bool {
+    store
+        .conn()
+        .query_row(SKIPPED_LAST_TIME, params![test_id, run], |r| r.get(0))
+        .unwrap_or(false)
+}
+
+/// The ids of test ?1 in its suite (`{SAME}` to fill).
+const SAME_IDS: &str = "SELECT t2.id FROM tests t1 JOIN tests t2
+       ON {SAME}
+        -- a Go test seen before its package is known (`(package
+        -- pending) #N`) is the qualified test of that name that ran
+        -- most recently
+        OR (t1.file LIKE '(package pending) #%' AND t1.path = '[]' AND t2.id IN (
+              SELECT q.id FROM tests q JOIN attempts qa ON qa.test_id = q.id JOIN runs qr ON qr.id = qa.run_id
+              WHERE q.suite = t1.suite AND q.name = t1.name AND q.path <> '[]'
+              ORDER BY qr.created_ms DESC LIMIT 1))
+     WHERE t1.id = ?1";
+
+/// The results of one test id ?1, newest first by the index on (test_id,
+/// ts_ms), with whether each counts for its run (as of run ?2, if given;
+/// `IS`, not `=`: without one, `=` gives NULL, not false).
+const RESULTS_NEWEST_FIRST: &str = "SELECT a.run_id, a.ts_ms, r.created_ms,
+        -- a test cut off by a cancel is no result of it (ADR 0020)
+        (r.status = 'finished' OR r.id IS ?2 OR a.outcome <> 'errored'),
+        -- an unverified run (stale, echoed or impossible results) is no
+        -- evidence about any test (round 10: it made a real bug look
+        -- flaky)
+        (r.id IS ?2 OR NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r.id AND w.kind = 'run_warning'
+                                  AND w.payload LIKE '%; no evidence about the tests%'))
+          AND r.id NOT IN (SELECT run_id FROM forgotten)
+          -- labels of a run are as of that run: later runs do not rewrite
+          -- them (round 13: 'failed 8x before' on a run that followed 3
+          -- failures)
+          AND (?2 IS NULL OR r.created_ms <= (SELECT created_ms FROM runs WHERE id = ?2))
+   FROM attempts a JOIN runs r ON r.id = a.run_id
+  WHERE a.test_id = ?1
+  ORDER BY a.ts_ms DESC";
+
+/// The `limit` latest runs (by creation) that count for any of `ids`, and
+/// how many results were read to find them. Each id's results are read
+/// newest first and merged; a result is recorded after its run was
+/// created, so once the next result is older than the `limit`-th run found,
+/// no run left can be among them. Reading the whole history, then cutting
+/// it to the limit, took most of the time of a run with a long history.
+fn latest_counted_runs(
+    store: &Store,
+    ids: &[String],
+    limit: usize,
+    current: Option<&str>,
+) -> Result<(Vec<String>, usize)> {
+    type Row = (String, i64, i64, bool, bool);
+    if limit == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let mut stmts = ids
+        .iter()
+        .map(|_| store.conn().prepare(RESULTS_NEWEST_FIRST))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut cursors = stmts
+        .iter_mut()
+        .zip(ids)
+        .map(|(st, id)| st.query(params![id, current]))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = |rows: &mut rusqlite::Rows<'_>| -> Result<Option<Row>> {
+        Ok(match rows.next()? {
+            Some(r) => Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            None => None,
+        })
+    };
+    let mut heads: Vec<Option<Row>> = cursors.iter_mut().map(next).collect::<Result<_>>()?;
+    // Run -> creation time, of the runs that count.
+    let mut found: BTreeMap<String, i64> = BTreeMap::new();
+    let mut read = 0;
+    let newest = |found: &BTreeMap<String, i64>| {
+        let mut v: Vec<(i64, String)> = found.iter().map(|(r, c)| (*c, r.clone())).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.truncate(limit);
+        v
+    };
+    while let Some(k) = (0..heads.len())
+        .filter(|k| heads[*k].is_some())
+        .max_by_key(|k| heads[*k].as_ref().map(|h| h.1))
+    {
+        let ts = heads[k].as_ref().map_or(i64::MIN, |h| h.1);
+        if found.len() >= limit && newest(&found).last().is_some_and(|(c, _)| ts < *c) {
+            break;
+        }
+        if let Some((run, _, created, attempt_counts, run_counts)) = heads[k].take()
+            && attempt_counts
+            && run_counts
+        {
+            found.insert(run, created);
+        }
+        read += 1;
+        heads[k] = next(&mut cursors[k])?;
+    }
+    // A run as of itself is its own latest, though the clock may have
+    // stepped back between its creation and its results (`ts < created`).
+    if let Some(cur) = current
+        && !found.contains_key(cur)
+        && let Some(created) = store
+            .conn()
+            .query_row(
+                "SELECT r.created_ms FROM runs r
+                  WHERE r.id = ?2 AND r.id NOT IN (SELECT run_id FROM forgotten)
+                    AND EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = r.id
+                                AND a.test_id IN (SELECT value FROM json_each(?1)))",
+                params![serde_json::to_string(ids)?, cur],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+    {
+        found.insert(cur.to_owned(), created);
+    }
+    Ok((newest(&found).into_iter().map(|(_, r)| r).collect(), read))
+}
+
+/// The results of the ids ?1 (a JSON array) in the runs ?2 (a JSON array).
+const TEST_RUNS: &str = "SELECT a.run_id, r.code, r.created_ms, a.attempt, a.outcome, a.duration_ms, a.message, a.fingerprint, r.env,
+        json_extract(r.spec, '$.selection'), a.test_id, a.passed_in_iteration
+   FROM attempts a JOIN runs r ON r.id = a.run_id
+  WHERE a.test_id IN (SELECT value FROM json_each(?1))
+    AND a.run_id IN (SELECT value FROM json_each(?2))
+    AND NOT EXISTS (SELECT 1 FROM superseded s WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
+    AND (r.status = 'finished' OR r.id = ?3 OR a.outcome <> 'errored')
+  ORDER BY r.created_ms DESC, a.run_id, a.attempt ASC";
 
 /// One test's results in its suite, newest first, at most `limit` runs
 /// (ADR 0037). Results are the same test when their full names match and
@@ -387,59 +634,38 @@ pub fn test_runs_with(
     limit: usize,
     current: Option<&str>,
 ) -> Result<Vec<TestRun>> {
-    let mut stmt = store.conn().prepare(&same_sql(
-        "WITH same AS (
-             SELECT t2.id FROM tests t1 JOIN tests t2
-               ON {SAME}
-                -- a Go test seen before its package is known (`(package
-                -- pending) #N`) is the qualified test of that name that ran
-                -- most recently
-                OR (t1.file LIKE '(package pending) #%' AND t1.path = '[]' AND t2.id IN (
-                      SELECT q.id FROM tests q JOIN attempts qa ON qa.test_id = q.id JOIN runs qr ON qr.id = qa.run_id
-                      WHERE q.suite = t1.suite AND q.name = t1.name AND q.path <> '[]'
-                      ORDER BY qr.created_ms DESC LIMIT 1))
-             WHERE t1.id = ?1),
-         counted AS (
-             SELECT r.id, r.created_ms FROM runs r
-             WHERE r.id IN (
-                 SELECT a3.run_id FROM attempts a3 JOIN runs r3 ON r3.id = a3.run_id
-                 WHERE a3.test_id IN (SELECT id FROM same)
-                   AND (r3.status = 'finished' OR r3.id = ?3 OR a3.outcome <> 'errored')
-                   -- an unverified run (stale, echoed or impossible results)
-                   -- is no evidence about any test (round 10: it made a real
-                   -- bug look flaky)
-                   AND (r3.id = ?3 OR NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r3.id AND w.kind = 'run_warning'
-                                                  AND w.payload LIKE '%; no evidence about the tests%'))
-                   AND r3.id NOT IN (SELECT run_id FROM forgotten)
-                   -- labels of a run are as of that run: later runs do not
-                   -- rewrite them (round 13: 'failed 8x before' on a run
-                   -- that followed 3 failures)
-                   AND (?3 IS NULL OR r3.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3))))
-         SELECT a.run_id, r.code, r.created_ms, a.attempt, a.outcome, a.duration_ms, a.message, a.fingerprint, r.env,
-                json_extract(r.spec, '$.selection'), a.test_id, a.passed_in_iteration
-         FROM attempts a JOIN runs r ON r.id = a.run_id
-         WHERE a.test_id IN (SELECT id FROM same)
-           AND NOT EXISTS (SELECT 1 FROM superseded s WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
-           AND a.run_id IN (SELECT id FROM counted ORDER BY created_ms DESC LIMIT ?2)
-           AND (r.status = 'finished' OR r.id = ?3 OR a.outcome <> 'errored')
-         ORDER BY r.created_ms DESC, a.run_id, a.attempt ASC"),
+    let ids: Vec<String> = store
+        .conn()
+        .prepare(&same_sql(SAME_IDS))?
+        .query_map(params![test_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?
+        .into_iter()
+        .collect();
+    let (runs, _) = latest_counted_runs(store, &ids, limit, current)?;
+    let mut stmt = store.conn().prepare(TEST_RUNS)?;
+    let rows = stmt.query_map(
+        params![
+            serde_json::to_string(&ids)?,
+            serde_json::to_string(&runs)?,
+            current
+        ],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, i64>(11)? != 0,
+            ))
+        },
     )?;
-    let rows = stmt.query_map(params![test_id, limit as i64, current], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, Option<i64>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<String>>(7)?,
-            r.get::<_, String>(8)?,
-            r.get::<_, Option<String>>(9)?,
-            r.get::<_, String>(10)?,
-            r.get::<_, i64>(11)? != 0,
-        ))
-    })?;
     // A parent run only because its subtest was selected (Go runs the
     // parent of `-run TestX/case`) says nothing about the parent: its pass
     // there made a parent that fails in full runs FLAKY (round 13, Go).
@@ -539,14 +765,27 @@ pub fn test_runs_with(
 }
 
 pub fn stats(store: &Store, test_id: &str, window: usize) -> Result<Option<TestStats>> {
-    stats_with(store, test_id, window, None)
+    stats_with(store, test_id, window, None, true)
 }
 
+/// Of the counted runs of test ?1 (a JSON array, ?3), those whose notes say
+/// passes were not recorded (?2): only their notes are read, by the index on
+/// run notes, not every event of every run the test ever ran in.
+const QUIET_RUNS: &str =
+    "SELECT DISTINCT a.run_id FROM attempts a JOIN events e ON e.run_id = a.run_id
+      WHERE a.test_id = ?1 AND a.run_id IN (SELECT value FROM json_each(?3))
+        AND e.kind = 'run_note'
+        AND json_extract(e.payload, '$.message') LIKE '%' || ?2 || '%'";
+
+/// With `detail`, also its size and the runs cut short while it ran: both
+/// read every run of the test, and the checks made while a run is recorded
+/// and summarised (flakiness, failure labels) need neither.
 fn stats_with(
     store: &Store,
     test_id: &str,
     window: usize,
     current: Option<&str>,
+    detail: bool,
 ) -> Result<Option<TestStats>> {
     let meta: Option<(String, String, Option<String>)> = store
         .conn()
@@ -686,15 +925,16 @@ fn stats_with(
         .map(|r| (r.run.clone(), r.code.clone()));
     // Runs whose output hid passing tests (quiet output): the run notes say
     // so, and their failure rate counts failures only.
-    let mut stmt = store.conn().prepare(
-        "SELECT DISTINCT a.run_id FROM attempts a JOIN events e ON e.run_id = a.run_id
-          WHERE a.test_id = ?1 AND e.kind = 'run_note'
-            AND json_extract(e.payload, '$.message') LIKE '%' || ?2 || '%'",
-    )?;
+    let mut stmt = store.conn().prepare(QUIET_RUNS)?;
     let quiet: BTreeSet<String> = stmt
-        .query_map(params![test_id, crate::model::PASSES_NOT_RECORDED], |r| {
-            r.get(0)
-        })?
+        .query_map(
+            params![
+                test_id,
+                crate::model::PASSES_NOT_RECORDED,
+                serde_json::to_string(&counted.iter().map(|r| &r.run).collect::<Vec<_>>())?
+            ],
+            |r| r.get(0),
+        )?
         .filter_map(|r| r.ok())
         .collect();
     let passes_unseen = counted.iter().filter(|r| quiet.contains(&r.run)).count();
@@ -720,12 +960,20 @@ fn stats_with(
         env_dependent: env_dependent.into_iter().take(5).collect(),
         failing_now,
         passes_unseen,
-        size: observed_size(store, test_id)?,
+        size: if detail {
+            observed_size(store, test_id)?
+        } else {
+            None
+        },
         p50_ms: percentile(&durations, 50.0),
         p95_ms: percentile(&durations, 95.0),
         last_passed,
         recent,
-        cut_short: cut_short_runs(store, test_id)?,
+        cut_short: if detail {
+            cut_short_runs(store, test_id)?
+        } else {
+            Vec::new()
+        },
     }))
 }
 
@@ -801,10 +1049,36 @@ pub fn most_recent(store: &Store, candidates: &[(String, String, String)]) -> Re
     Ok(best.1)
 }
 
-/// Flaky tests among those seen in the last `runs` runs of their suite.
+/// Flaky tests among those seen in the last `runs` runs of their suite,
+/// with their size and the runs cut short while they ran.
 pub fn flaky(store: &Store, suite: Option<&str>, window: usize) -> Result<Vec<TestStats>> {
-    flaky_as_of(store, suite, window, None)
+    flaky_of(
+        store,
+        flaky_candidates(store, suite, None)?,
+        window,
+        None,
+        true,
+    )
 }
+
+/// Every run ends with this query, for its suite (`?1`): it reads that
+/// suite's tests and their failing attempts by index, not every attempt
+/// (or every failure, of every suite) ever recorded. Without a suite, all
+/// failures.
+const FLAKY_CANDIDATES_IN_SUITE: &str =
+    "SELECT DISTINCT t.id FROM tests t CROSS JOIN attempts a ON a.test_id = t.id
+      WHERE t.suite = ?1 AND a.outcome IN ('failed','errored')
+        AND NOT EXISTS (SELECT 1 FROM superseded s
+                        WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
+        AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM attempts x
+                                       WHERE x.run_id = ?2 AND x.test_id = t.id))";
+const FLAKY_CANDIDATES: &str =
+    "SELECT DISTINCT t.id FROM tests t JOIN attempts a ON a.test_id = t.id
+      WHERE ?1 IS NULL AND a.outcome IN ('failed','errored')
+        AND NOT EXISTS (SELECT 1 FROM superseded s
+                        WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
+        AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM attempts x
+                                       WHERE x.run_id = ?2 AND x.test_id = t.id))";
 
 /// Tests that failed somewhere, whose history is worth reading for flakiness.
 /// A flip counts within one suite (ADR 0037). A failure of a provisional name whose package was
@@ -817,14 +1091,11 @@ fn flaky_candidates(
     suite: Option<&str>,
     not_in: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut stmt = store.conn().prepare(
-        "SELECT DISTINCT t.id FROM tests t JOIN attempts a ON a.test_id = t.id
-         WHERE (?1 IS NULL OR t.suite = ?1) AND a.outcome IN ('failed','errored')
-           AND NOT EXISTS (SELECT 1 FROM superseded s
-                           WHERE s.run_id = a.run_id AND s.test_id = a.test_id)
-           AND (?2 IS NULL OR NOT EXISTS (SELECT 1 FROM attempts x
-                                          WHERE x.run_id = ?2 AND x.test_id = t.id))",
-    )?;
+    let mut stmt = store.conn().prepare(if suite.is_some() {
+        FLAKY_CANDIDATES_IN_SUITE
+    } else {
+        FLAKY_CANDIDATES
+    })?;
     Ok(stmt
         .query_map(params![suite, not_in], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
@@ -832,7 +1103,7 @@ fn flaky_candidates(
 
 /// Flaky tests of a suite that did not run in `run`: only those are
 /// computed (a run with thousands of failures computed the history of each
-/// to find none of them left out).
+/// to find none of them left out). Without size or cut-short detail.
 pub fn flaky_not_in(
     store: &Store,
     suite: &str,
@@ -844,18 +1115,26 @@ pub fn flaky_not_in(
         flaky_candidates(store, Some(suite), Some(run))?,
         window,
         None,
+        false,
     )
 }
 
 /// Tests flaky as of run `as_of` (its history up to it, its own result
 /// included): a run's labels do not change when later runs come in.
+/// Without size or cut-short detail: runs are summarised with this.
 pub fn flaky_as_of(
     store: &Store,
     suite: Option<&str>,
     window: usize,
     as_of: Option<&str>,
 ) -> Result<Vec<TestStats>> {
-    flaky_of(store, flaky_candidates(store, suite, None)?, window, as_of)
+    flaky_of(
+        store,
+        flaky_candidates(store, suite, None)?,
+        window,
+        as_of,
+        false,
+    )
 }
 
 fn flaky_of(
@@ -863,10 +1142,11 @@ fn flaky_of(
     ids: Vec<String>,
     window: usize,
     as_of: Option<&str>,
+    detail: bool,
 ) -> Result<Vec<TestStats>> {
     let mut out: Vec<TestStats> = Vec::new();
     for id in ids {
-        if let Some(s) = stats_with(store, &id, window, as_of)?
+        if let Some(s) = stats_with(store, &id, window, as_of, detail)?
             && s.flaky
         {
             // One test seen as a bare and as a qualified name is one row
@@ -1326,7 +1606,7 @@ pub struct FailureContext {
 }
 
 pub fn failure_context(store: &Store, test_id: &str, run: &str) -> Result<Option<FailureContext>> {
-    let Some(s) = stats_with(store, test_id, 50, Some(run))? else {
+    let Some(s) = stats_with(store, test_id, 50, Some(run), false)? else {
         return Ok(None);
     };
     // Flakiness counts this run's own result too, so the label shown live
@@ -1705,6 +1985,392 @@ mod tests {
             ids.contains(&crate::store::test_id("s", &bare)),
             "the bare name failed unsuperseded in runs 1 and 3: {ids:?}"
         );
+    }
+
+    #[test]
+    fn flaky_candidates_read_failures_by_index_not_every_attempt() {
+        let s = store_with(&[]);
+        let mut stmt = s
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {FLAKY_CANDIDATES_IN_SUITE}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params![Some("s"), Some("r0")], |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        // The suite's tests, then their failures by index: a scan of
+        // attempts (even of failing ones, of every suite) grows with all
+        // history.
+        assert!(
+            plan.iter().any(|l| l.contains("attempts_failing"))
+                && !plan.iter().any(|l| l.starts_with("SCAN")),
+            "{plan:?}"
+        );
+    }
+
+    /// The VM steps SQLite takes to run `sql` to the end: work done, which
+    /// a query plan does not show (an index search can still read a whole
+    /// history). Binds as many of `args` as the statement takes.
+    fn vm_steps(s: &Store, sql: &str, args: &[&dyn rusqlite::ToSql]) -> i32 {
+        let mut st = s.conn().prepare(sql).unwrap();
+        for (i, arg) in args.iter().enumerate().take(st.parameter_count()) {
+            st.raw_bind_parameter(i + 1, *arg).unwrap();
+        }
+        {
+            let mut rows = st.raw_query();
+            while rows.next().unwrap().is_some() {}
+        }
+        st.get_status(rusqlite::StatementStatus::VmStep)
+    }
+
+    /// A store where one test passed in `n` earlier runs (of code `code(i)`)
+    /// and then once more, in run `r{n}` of code `tree:now`.
+    fn history_of(n: usize, code: impl Fn(usize) -> String) -> Store {
+        let key = TestKey::new(vec![], "t");
+        let codes: Vec<String> = (0..n).map(code).chain(["tree:now".to_owned()]).collect();
+        let runs: Vec<_> = codes
+            .iter()
+            .map(|c| (c.as_str(), vec![(key.clone(), Outcome::Passed)]))
+            .collect();
+        store_with(&runs)
+    }
+
+    /// Recording a run reads, per passing test, whether its history makes
+    /// the result impossible: that must not read the whole history (a run
+    /// of 1000 tests with 2000 earlier runs each took 45 s).
+    #[test]
+    fn checking_a_pass_against_history_does_not_read_all_of_it() {
+        let steps = |s: &Store, n: usize| {
+            let sql = passes_with_history(same_code_passes(s, "tree:now", "s").unwrap());
+            vm_steps(s, &sql, &[&format!("r{n}"), &1000i64, &"tree:now", &"s"])
+        };
+        // A test with a long history, with the same or other code.
+        for code in [(|_| "tree:now".to_owned()) as fn(usize) -> String, |i| {
+            format!("tree:{i}")
+        }] {
+            let (few, many) = (
+                steps(&history_of(40, code), 40),
+                steps(&history_of(400, code), 400),
+            );
+            assert!(many < few * 2, "40 runs: {few} steps, 400 runs: {many}");
+        }
+        // A test new to a code with many runs (outside git, every run).
+        let new_test = |n: usize| {
+            let (t, u) = (TestKey::new(vec![], "t"), TestKey::new(vec![], "u"));
+            let runs: Vec<_> = (0..=n)
+                .map(|i| {
+                    (
+                        "tree:now",
+                        vec![(if i == n { &t } else { &u }.clone(), Outcome::Passed)],
+                    )
+                })
+                .collect();
+            steps(&store_with(&runs), n)
+        };
+        let (few, many) = (new_test(40), new_test(400));
+        assert!(many < few * 2, "40 runs: {few} steps, 400 runs: {many}");
+        // A test with a long history of other code, on a code that ran many
+        // times in other suites (their runs cannot hold this suite's test).
+        let busy_elsewhere = |n: usize| {
+            let s = history_of(n, |i| format!("tree:{i}"));
+            let v = serde_json::json!({});
+            for i in 0..=FEW_RUNS_OF_A_CODE {
+                let id = format!("o{i}");
+                s.create_run(&crate::store::NewRun {
+                    id: &id,
+                    suite: "other",
+                    spec: &v,
+                    cwd: "/",
+                    code: "tree:now",
+                    env: &v,
+                    machine: &v,
+                    origin: &v,
+                    created_ms: 1,
+                })
+                .unwrap();
+            }
+            steps(&s, n)
+        };
+        let (few, many) = (busy_elsewhere(40), busy_elsewhere(400));
+        assert!(many < few * 2, "40 runs: {few} steps, 400 runs: {many}");
+    }
+
+    /// Round 9: results printed at once, by a test known to take longer.
+    #[test]
+    fn a_pass_faster_than_its_test_ever_passed_with_the_same_code_is_implausible() {
+        let key = TestKey::new(vec![], "t");
+        let check = |codes: &[&str], ms: &[u64]| {
+            let runs: Vec<_> = codes
+                .iter()
+                .map(|c| (*c, vec![(key.clone(), Outcome::Passed)]))
+                .collect();
+            let s = store_with_ms(&runs, |i| ms[i]);
+            implausible_pass(&s, &format!("r{}", codes.len() - 1), 1000).unwrap()
+        };
+        let history = |fastest_ms| {
+            Some(Implausible::History {
+                display: "t".into(),
+                fastest_ms,
+            })
+        };
+        assert_eq!(check(&["c", "c", "c"], &[4000, 3000, 1]), history(3000));
+        assert_eq!(
+            check(&["c", "c", "c"], &[4000, 3000, 2000]),
+            Some(Implausible::Own {
+                display: "t".into(),
+                ms: 2000
+            })
+        );
+        // Once fast enough, or passed once only, or with other code: plausible.
+        assert_eq!(check(&["c", "c", "c"], &[4000, 900, 1]), None);
+        assert_eq!(check(&["c", "c"], &[4000, 1]), None);
+        assert_eq!(check(&["c", "x", "c"], &[4000, 3000, 1]), None);
+        // Many runs of one code: read by test, the same answer.
+        let codes = ["c"; 203];
+        let mut ms = [4000; 203];
+        ms[202] = 1;
+        assert_eq!(check(&codes, &ms), history(4000));
+    }
+
+    #[test]
+    fn a_tests_recent_runs_are_read_without_all_of_its_history() {
+        let id = crate::store::test_id("s", &TestKey::new(vec![], "t"));
+        // In every run: about the limit is read, however long the history.
+        let read = |n: usize| {
+            let s = history_of(n, |_| "tree:now".to_owned());
+            latest_counted_runs(&s, std::slice::from_ref(&id), 10, None)
+                .unwrap()
+                .1
+        };
+        assert!(read(400) <= 11, "{}", read(400));
+        // In few of the suite's runs (a test since removed, or rarely
+        // selected): only its own results are read, not the suite's runs.
+        let sparse = |n: usize| {
+            let (t, other) = (TestKey::new(vec![], "t"), TestKey::new(vec![], "u"));
+            let runs: Vec<_> = (0..n)
+                .map(|i| {
+                    (
+                        "c",
+                        vec![(if i < 3 { &t } else { &other }.clone(), Outcome::Passed)],
+                    )
+                })
+                .collect();
+            let s = store_with(&runs);
+            latest_counted_runs(&s, std::slice::from_ref(&id), 10, None)
+                .unwrap()
+                .1
+        };
+        assert_eq!(sparse(400), 3);
+    }
+
+    /// Runs overlap: a result of an older run can be recorded after a newer
+    /// run started. The runs are still the latest by creation.
+    #[test]
+    fn the_latest_counted_runs_follow_creation_when_runs_overlap() {
+        let u = TestKey::new(vec![], "u");
+        let s = store_with(&[
+            ("c", vec![(u.clone(), Outcome::Passed)]),
+            ("c", vec![(u.clone(), Outcome::Passed)]),
+            ("c", vec![(u, Outcome::Passed)]),
+        ]);
+        // r0, r1, r2 were created at 10, 20, 30; r0 recorded t last.
+        s.conn()
+            .execute(
+                "INSERT INTO tests (id, suite, path, name, display, first_seen_ms)
+                 VALUES ('t', 's', '[]', 't', 't', 1)",
+                [],
+            )
+            .unwrap();
+        for (run, ts) in [("r0", 500), ("r1", 25), ("r2", 35)] {
+            s.conn()
+                .execute(
+                    "INSERT INTO attempts (run_id, test_id, attempt, outcome, source, ts_ms)
+                     VALUES (?1, 't', 1, 'passed', 2, ?2)",
+                    params![run, ts],
+                )
+                .unwrap();
+        }
+        let (runs, _) = latest_counted_runs(&s, &["t".to_owned()], 2, None).unwrap();
+        assert_eq!(runs, ["r2", "r1"]);
+    }
+
+    /// The clock stepped back between the creation of the current run and
+    /// its result: the run is still its own latest.
+    #[test]
+    fn the_current_run_counts_when_the_clock_stepped_back() {
+        let u = TestKey::new(vec![], "u");
+        let s = store_with(&[
+            ("c", vec![(u.clone(), Outcome::Passed)]),
+            ("c", vec![(u.clone(), Outcome::Passed)]),
+            ("c", vec![(u, Outcome::Passed)]),
+        ]);
+        s.conn()
+            .execute(
+                "INSERT INTO tests (id, suite, path, name, display, first_seen_ms)
+                 VALUES ('t', 's', '[]', 't', 't', 1)",
+                [],
+            )
+            .unwrap();
+        // r0, r1, r2 were created at 10, 20, 30; r2 recorded t at 5.
+        for (run, ts) in [("r0", 12), ("r1", 22), ("r2", 5)] {
+            s.conn()
+                .execute(
+                    "INSERT INTO attempts (run_id, test_id, attempt, outcome, source, ts_ms)
+                     VALUES (?1, 't', 1, 'passed', 2, ?2)",
+                    params![run, ts],
+                )
+                .unwrap();
+        }
+        let (runs, _) = latest_counted_runs(&s, &["t".to_owned()], 1, Some("r2")).unwrap();
+        assert_eq!(runs, ["r2"]);
+    }
+
+    /// Reading a test's results newest first follows the index: a sort
+    /// would read all of them before the first.
+    #[test]
+    fn results_are_read_newest_first_without_a_sort() {
+        let s = store_with(&[]);
+        let plan: Vec<String> = s
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {RESULTS_NEWEST_FIRST}"))
+            .unwrap()
+            .query_map(params!["t", None::<String>], |r| r.get(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+    }
+
+    /// Every run ends by asking this of each test it skipped.
+    #[test]
+    fn whether_a_test_was_skipped_last_time_reads_its_last_result_only() {
+        let steps = |n: usize| {
+            let s = history_of(n, |_| "tree:now".to_owned());
+            let id = crate::store::test_id("s", &TestKey::new(vec![], "t"));
+            vm_steps(&s, SKIPPED_LAST_TIME, &[&id, &format!("r{n}")])
+        };
+        let (few, many) = (steps(40), steps(400));
+        assert!(many < few * 2, "40 runs: {few} steps, 400 runs: {many}");
+    }
+
+    /// The runs that count, as the whole history read in one query found
+    /// them before (the oracle), for every limit and as of every run.
+    #[test]
+    fn the_latest_counted_runs_are_those_the_whole_history_gives() {
+        const ORACLE: &str = "SELECT r.id FROM runs r WHERE r.id IN (
+              SELECT a3.run_id FROM attempts a3 JOIN runs r3 ON r3.id = a3.run_id
+              WHERE a3.test_id = ?1
+                AND (r3.status = 'finished' OR r3.id = ?3 OR a3.outcome <> 'errored')
+                AND (r3.id = ?3 OR NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r3.id
+                     AND w.kind = 'run_warning' AND w.payload LIKE '%; no evidence about the tests%'))
+                AND r3.id NOT IN (SELECT run_id FROM forgotten)
+                AND (?3 IS NULL OR r3.created_ms <= (SELECT created_ms FROM runs WHERE id = ?3)))
+            ORDER BY r.created_ms DESC LIMIT ?2";
+        let (t, u) = (TestKey::new(vec![], "t"), TestKey::new(vec![], "u"));
+        let pattern = [
+            Outcome::Passed,
+            Outcome::Failed,
+            Outcome::Errored,
+            Outcome::Passed,
+            Outcome::Skipped,
+        ];
+        let runs: Vec<EnvRun<'_>> = (0..24)
+            .map(|i| {
+                let results = if i % 7 == 3 {
+                    vec![(u.clone(), Outcome::Passed)]
+                } else {
+                    vec![(t.clone(), pattern[i % pattern.len()])]
+                };
+                ("c", serde_json::json!({}), results)
+            })
+            .collect();
+        let unverified = crate::model::EventKind::RunWarning {
+            message: "printed at once; no evidence about the tests".into(),
+        };
+        let s = store_in_envs(
+            &runs,
+            |_| 5,
+            vec![(5, unverified.clone()), (17, unverified)],
+        );
+        s.conn()
+            .execute(
+                "INSERT INTO forgotten (run_id, reason, created_ms) VALUES ('r9', 'x', 1)",
+                [],
+            )
+            .unwrap();
+        let id = crate::store::test_id("s", &t);
+        let as_of: Vec<Option<String>> = std::iter::once(None)
+            .chain((0..24).map(|i| Some(format!("r{i}"))))
+            .collect();
+        for current in &as_of {
+            for limit in 0..26usize {
+                let want: Vec<String> = s
+                    .conn()
+                    .prepare(ORACLE)
+                    .unwrap()
+                    .query_map(params![id, limit as i64, current], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                let (got, _) =
+                    latest_counted_runs(&s, std::slice::from_ref(&id), limit, current.as_deref())
+                        .unwrap();
+                assert_eq!(got, want, "limit {limit}, as of {current:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_runs_are_looked_for_among_the_counted_runs_only() {
+        let steps = |n: usize| {
+            let s = history_of(n, |_| "tree:now".to_owned());
+            let id = crate::store::test_id("s", &TestKey::new(vec![], "t"));
+            let counted =
+                serde_json::to_string(&(n - 9..=n).map(|i| format!("r{i}")).collect::<Vec<_>>())
+                    .unwrap();
+            vm_steps(
+                &s,
+                QUIET_RUNS,
+                &[&id, &crate::model::PASSES_NOT_RECORDED, &counted],
+            )
+        };
+        let (few, many) = (steps(40), steps(400));
+        assert!(many < few * 2, "40 runs: {few} steps, 400 runs: {many}");
+    }
+
+    #[test]
+    fn a_tests_usual_time_reads_its_recent_passes_only() {
+        // Also a Go name seen before its package (`(package pending) #N`),
+        // superseded in every run: none of its results count.
+        for pending in [false, true] {
+            let steps = |n: usize| {
+                let mut key = TestKey::new(vec![], "t");
+                if pending {
+                    key.file = Some("(package pending) #1".into());
+                }
+                let runs: Vec<_> = (0..n)
+                    .map(|_| ("tree:now", vec![(key.clone(), Outcome::Passed)]))
+                    .collect();
+                let s = store_with(&runs);
+                let id = crate::store::test_id("s", &key);
+                if pending {
+                    s.conn()
+                        .execute(
+                            "INSERT INTO superseded (run_id, test_id, by_id)
+                             SELECT run_id, test_id, test_id FROM attempts",
+                            [],
+                        )
+                        .unwrap();
+                }
+                vm_steps(&s, USUAL_PASSES, &[&id])
+            };
+            let (few, many) = (steps(40), steps(400));
+            assert!(
+                many < few * 2,
+                "pending {pending}: 40 runs: {few} steps, 400 runs: {many}"
+            );
+        }
     }
 
     #[test]

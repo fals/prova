@@ -1496,42 +1496,21 @@ fn observe_child(
     if status == Status::Finished && spec.expects_tests() {
         sup.flush()?;
         let wall = exited_ms.saturating_sub(started_ms);
-        let mut stmt = store.conn().prepare(
-            "SELECT t.display, a.duration_ms,
-                    -- the same code only: changed code may be faster
-                    (SELECT MIN(h.duration_ms) FROM attempts h JOIN runs r ON r.id = h.run_id
-                      WHERE h.test_id = a.test_id AND h.run_id <> a.run_id AND r.status = 'finished'
-                        AND r.code = (SELECT code FROM runs WHERE id = a.run_id)
-                        AND h.outcome = 'passed' AND h.duration_ms IS NOT NULL),
-                    (SELECT COUNT(*) FROM attempts h JOIN runs r ON r.id = h.run_id
-                      WHERE h.test_id = a.test_id AND h.run_id <> a.run_id AND r.status = 'finished'
-                        AND r.code = (SELECT code FROM runs WHERE id = a.run_id)
-                        AND h.outcome = 'passed' AND h.duration_ms IS NOT NULL)
-               FROM attempts a JOIN tests t ON t.id = a.test_id
-              WHERE a.run_id = ?1 AND a.outcome = 'passed'",
-        )?;
-        let rows: Vec<(String, Option<i64>, Option<i64>, i64)> = stmt
-            .query_map(rusqlite::params![run], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
         let limit = wall as i64 + 200;
-        let impossible = rows.iter().find_map(|(name, own, fastest, n)| {
-            if own.is_some_and(|d| d > limit) {
-                Some(format!(
-                    "{name} reports {} but the whole run took {}",
-                    crate::ids::format_duration(Duration::from_millis(own.unwrap_or(0) as u64)),
-                    crate::ids::format_duration(Duration::from_millis(wall))
-                ))
-            } else if *n >= 2 && fastest.is_some_and(|d| d > limit) {
-                Some(format!(
-                    "{name} never took less than {} before, but the whole run took {}",
-                    crate::ids::format_duration(Duration::from_millis(fastest.unwrap_or(0) as u64)),
-                    crate::ids::format_duration(Duration::from_millis(wall))
-                ))
-            } else {
-                None
-            }
+        let impossible = crate::analysis::implausible_pass(store, run, limit)?.map(|p| match p {
+            crate::analysis::Implausible::Own { display, ms } => format!(
+                "{display} reports {} but the whole run took {}",
+                crate::ids::format_duration(Duration::from_millis(ms.max(0) as u64)),
+                crate::ids::format_duration(Duration::from_millis(wall))
+            ),
+            crate::analysis::Implausible::History {
+                display,
+                fastest_ms,
+            } => format!(
+                "{display} never took less than {} before, but the whole run took {}",
+                crate::ids::format_duration(Duration::from_millis(fastest_ms.max(0) as u64)),
+                crate::ids::format_duration(Duration::from_millis(wall))
+            ),
         });
         if let Some(why) = impossible {
             warnings.push(format!(
@@ -1558,25 +1537,15 @@ fn observe_child(
                 }
                 // Skipped here last time too: this suite does not run it (a
                 // medium suite ignoring large tests), not a test switched off.
-                let skipped_here_before: bool = store
-                    .conn()
-                    .query_row(
-                        "SELECT a.outcome = 'skipped' FROM attempts a JOIN runs r ON r.id = a.run_id
-                          WHERE a.test_id = ?1 AND a.run_id <> ?2 AND r.status = 'finished'
-                          ORDER BY r.created_ms DESC LIMIT 1",
-                        rusqlite::params![id, run],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                if skipped_here_before {
+                if crate::analysis::skipped_last_time(store, &id, run) {
                     continue;
                 }
-                let last = crate::analysis::stats(store, &id, 20)?.and_then(|st| {
-                    st.recent
-                        .iter()
-                        .find(|r| r.run != run && r.outcome != Outcome::Skipped)
-                        .map(|r| (r.outcome, r.run.clone()))
-                });
+                // Its recent results only: its full stats read every run
+                // of it (size, runs cut short), for each test skipped.
+                let last = crate::analysis::test_runs(store, &id, 20)?
+                    .into_iter()
+                    .find(|r| r.run != run && r.outcome != Outcome::Skipped)
+                    .map(|r| (r.outcome, r.run));
                 if let Some((Outcome::Passed, r)) = last {
                     was_passing.push(format!("{display} (passed in run {r})"));
                 }
