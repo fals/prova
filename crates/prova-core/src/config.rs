@@ -326,21 +326,28 @@ fn calls_pytest(command: &str) -> bool {
 }
 
 /// Whether the filter is given to one of `options` (`-t "$PROVA_FILTER"`,
-/// `--testNamePattern=$PROVA_FILTER`): docker's own `-t` is followed by
+/// `--testNamePattern=$PROVA_FILTER`, `-t '^'"$PROVA_FILTER"'$'`, inside a
+/// wrapper's quoted argument too): docker's own `-t` is followed by
 /// something else.
 fn filter_option(command: &str, options: &[&str]) -> bool {
-    let words: Vec<&str> = loose_words(command).collect();
-    words.iter().enumerate().any(|(i, w)| {
-        options.iter().any(|o| {
-            // `-t X`, `--opt=X`, `--opt="X"` (cut at the quote).
-            let value = match w.strip_prefix(o) {
-                Some("") | Some("=") => words.get(i + 1).copied(),
-                Some(r) => r.strip_prefix('='),
-                None => None,
-            };
-            value.is_some_and(|v| v.contains("PROVA_FILTER"))
+    let given = |words: &[&str]| {
+        words.iter().enumerate().any(|(i, w)| {
+            options.iter().any(|o| {
+                // `-t X`, `--opt=X`, `--opt="X"` (cut at the quote).
+                let value = match w.strip_prefix(o) {
+                    Some("") | Some("=") => words.get(i + 1).copied(),
+                    Some(r) => r.strip_prefix('='),
+                    None => None,
+                };
+                value.is_some_and(|v| v.contains("PROVA_FILTER"))
+            })
         })
-    })
+    };
+    // The shell's own words keep a quoted anchor with the filter; words cut
+    // at quotes reach into a wrapper's quoted argument.
+    let shell = shell_words(command);
+    given(&shell.iter().map(String::as_str).collect::<Vec<_>>())
+        || given(&loose_words(command).collect::<Vec<_>>())
 }
 
 pub fn runner(command: &str) -> Runner {
@@ -953,6 +960,8 @@ mod filter_tests {
         // test`, and docker's own `-t` before pytest.
         let npm = "npm test -- --roots pytest -t \"$PROVA_FILTER\"";
         assert_eq!(runner(npm), Runner::Js);
+        // An anchor quoted around the filter is still `-t`'s value.
+        assert_eq!(runner("npx jest -t '^'\"$PROVA_FILTER\"'$'"), Runner::Js);
         let dk =
             "docker run -t -v \"$PWD\":/jest -w /jest img python -m pytest -k \"$PROVA_FILTER\"";
         assert_eq!(runner(dk), Runner::Pytest);

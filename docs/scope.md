@@ -95,7 +95,8 @@ What follows from the rules above, so it is not a surprise:
   subtest (`TestTable/x`), a dotted .NET name (`Calc.CalcTests.Adds`), a
   Go package (`example.com/m/pkg`: `go test -run` cannot select a package,
   so every package's tests run), or a pytest file, module or class by its
-  path or printed name (`tests/test_calc.py`, `tests.test_calc.TestCalc`).
+  path or printed name (`tests/test_calc.py`, `tests.test_calc.TestCalc`,
+  or a test written dotted, `tests.test_calc.test_ok`).
   The selected test, or a test in the selected Rust module
   (`analysis::tests`, `analysis::`), pytest or .NET class, Go package or
   pytest file, or Vitest or Jest `describe` block, must have run, not been
