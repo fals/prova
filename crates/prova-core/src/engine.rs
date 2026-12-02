@@ -2309,7 +2309,7 @@ fn module_path(name: &str) -> bool {
 /// `display` against `sel`, both as `comparable` names: the selected test
 /// itself, one of its subtests, or one of its parameterized cases; and,
 /// when `deep`, a test in a selected module (issue #133:
-/// `analysis::tests`) or `describe` block (`Calc > adds`). A pytest
+/// `analysis::tests`). A pytest
 /// selection that gives only the end of the module path
 /// (`test_calc.py::test_ok`) names the module's tail.
 fn names_comparable(display: &str, sel: &str, deep: bool) -> bool {
@@ -2317,15 +2317,14 @@ fn names_comparable(display: &str, sel: &str, deep: bool) -> bool {
     if let Some(module) = sel.strip_suffix("::") {
         return deep && module_path(module) && display.starts_with(sel);
     }
-    // `comparable` wrote the spaces of Vitest's ` > ` as `_`. A Vitest or
-    // Jest name is free text: `/`, `[` and `(` in it are not Go subtests
-    // or parameterized cases.
-    let after: &[&str] = match (deep, module_path(sel), js_test(display)) {
-        (false, _, true) => &[],
-        (true, _, true) => &["_>_"],
-        (false, _, false) => &["/", "[", "("],
-        (true, false, false) => &["/", "[", "(", "_>_"],
-        (true, true, false) => &["/", "[", "(", "_>_", "::"],
+    // A Vitest or Jest name is free text: `/`, `[` and `(` in it are not
+    // Go subtests or parameterized cases, and prova keeps it flat
+    // (`Calc > adds`), so a `describe` block cannot be told from a title
+    // that holds ` > `.
+    let after: &[&str] = match (js_test(display), deep && module_path(sel)) {
+        (true, _) => &[],
+        (false, false) => &["/", "[", "("],
+        (false, true) => &["/", "[", "(", "::"],
     };
     let whole = |d: &str, s: &str| {
         d == s
@@ -2346,7 +2345,7 @@ fn names_comparable(display: &str, sel: &str, deep: bool) -> bool {
 
 /// Whether a test's display name is the selected test, one of its
 /// subtests, or one of its parameterized cases; when `deep`, also a test
-/// in a selected module, class or `describe` block. A parent that ran is
+/// in a selected module or class. A parent that ran is
 /// not its subtest: a subtest that does not exist leaves only the parent
 /// (round 17: `TestTable/x` passed on the parent alone).
 fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
@@ -2404,9 +2403,15 @@ fn dotted_name(sel: &str) -> bool {
         && (case.is_empty() || case.ends_with(')'))
 }
 
-/// A selection of a .NET name, when every test that ran is named that way.
+/// A selection of a .NET name, when every test that ran is named that way
+/// (not in prose, as an xUnit `DisplayName` is; a case's argument may hold
+/// anything).
 fn dotted_selection(sel: &str, results: &[(String, Outcome)]) -> bool {
-    dotted_name(sel) && !results.is_empty() && results.iter().all(|(d, _)| !d.contains("::"))
+    dotted_name(sel)
+        && !results.is_empty()
+        && results
+            .iter()
+            .all(|(d, _)| dotted_name(d.split('(').next().unwrap_or_default()))
 }
 
 /// `display` against a dotted selection, which may leave out the start of
@@ -4347,14 +4352,31 @@ mod selection_tests {
         ));
     }
 
-    /// RC 0.3.5: a Vitest or Jest `describe` names the tests in it.
+    /// RC 0.3.5: prova keeps a Vitest or Jest name flat (`Calc > adds`),
+    /// so a `describe` block cannot be told from a title holding ` > `
+    /// (`it("Fake > title")` passed a selected block `Fake` that does
+    /// not exist): a block is not a test the selection can name.
     #[test]
-    fn a_describe_block_names_its_tests() {
+    fn a_describe_block_is_not_told_from_a_title() {
         use Outcome::Passed;
-        let r = [("src/calc.test.ts::Calc > adds", Passed)];
-        assert_eq!(ran("src/calc.test.ts::Calc", &r), Some(true));
-        let more = [("src/calc.test.ts::CalcMore > muls", Passed)];
-        assert_eq!(ran("src/calc.test.ts::Calc", &more), Some(false));
+        let r = [("src/d.test.ts::Fake > title", Passed)];
+        assert_eq!(ran("src/d.test.ts::Fake", &r), Some(false));
+    }
+
+    /// RC 0.3.5: `::` in a .NET theory's argument turned the check off.
+    #[test]
+    fn a_dotnet_case_argument_is_not_a_name() {
+        use Outcome::Passed;
+        let r = [
+            ("Calc2.Tests.Adds_slow", Passed),
+            ("Calc2.Tests.AddsCases(s: \"std::string\")", Passed),
+        ];
+        assert_eq!(ran("Calc2.Tests.Adds", &r), Some(false));
+        // A test named in prose (xUnit `DisplayName`) is not checked.
+        assert_eq!(
+            ran("Calc.CalcTests.Adds", &[("Adds two numbers", Passed)]),
+            None
+        );
     }
 
     /// RC 0.3.5: a .NET name is dotted (`Calc.CalcTests.Adds`) and was

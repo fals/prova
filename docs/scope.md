@@ -89,6 +89,17 @@ What follows from the rules above, so it is not a surprise:
   failures, not passes; with no place printed, which of two same-named tests
   a result belongs to can depend on what was printed. Verbose output or the
   native stream `prova adopt` proposes avoids both.
+- **A selection is checked only when it names a test in full**: with its
+  module, file or package (`analysis::tests::x`, `tests/test_calc.py::test_ok`,
+  `pkg::TestParse`), as a Go subtest (`TestTable/x`) or as a dotted .NET
+  name (`Calc.CalcTests.Adds`). The selected test, or a test in a selected
+  Rust module (`analysis::tests`, `analysis::`) or pytest or .NET
+  class, must have run, not been skipped. A bare name (`parse`) is only the
+  framework's filter and is not checked. A name may leave out the start of
+  its module or namespace (`test_calc.py::test_ok`, `CalcTests.Adds`), and
+  then also names a test of that name under a longer path. A Vitest or Jest
+  `describe` block is not a test prova can tell from a title holding ` > `:
+  select its tests, or the block by its bare name.
 - **Very large outputs take time to record**, in proportion to their
   results (about 15 s for 100,000 passing `go test -v` results, about 1 s
   for 5,000 failing ones; experiments `go-text-ingest` and
