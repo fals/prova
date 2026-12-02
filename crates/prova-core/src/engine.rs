@@ -2444,11 +2444,13 @@ fn selection_ran(sel: &str, results: &[(String, Outcome)]) -> Option<bool> {
     if !(sel.contains("::") || go_subtest_selection(sel) || dotted) {
         return None;
     }
-    // A file that ran (`TestUtils/calc.test.ts`) is the framework's filter
-    // too, though its directory is named like a Go test.
-    if results
-        .iter()
-        .any(|(d, _)| d.split_once("::").is_some_and(|(file, _)| file == sel))
+    // A Vitest or Jest file that ran (`TestUtils/calc.test.ts`) is the
+    // framework's filter too, though its directory is named like a Go test;
+    // a Go package path never ends like a file (`TestMod/y`).
+    if JS_FILES.iter().any(|e| sel.ends_with(e))
+        && results
+            .iter()
+            .any(|(d, _)| d.split_once("::").is_some_and(|(file, _)| file == sel))
     {
         return None;
     }
@@ -4533,6 +4535,9 @@ mod selection_tests {
         use Outcome::Passed;
         let js = [("TestUtils/calc.test.ts::adds", Passed)];
         assert_eq!(ran("TestUtils/calc.test.ts", &js), None);
+        // A Go package path named like a test is no file (candidate 8).
+        let go = [("TestMod/y::TestMod", Passed)];
+        assert_eq!(ran("TestMod/y", &go), Some(false));
         let nested = [("Calc.CalcTests+Nested.Adds", Passed)];
         assert_eq!(ran("Nested.Adds", &nested), Some(true));
         assert_eq!(ran("ested.Adds", &nested), Some(false));
