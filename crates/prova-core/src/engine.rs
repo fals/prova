@@ -2479,8 +2479,12 @@ fn selection_ran(
         if let Some(place) = place {
             return Some(results.iter().any(|(d, o)| {
                 ran(o)
-                    && d.split_once("::")
-                        .is_some_and(|(h, _)| at_parts(h, &place, &["."], &["."]))
+                    && d.split_once("::").is_some_and(|(h, t)| {
+                        // The module or class, or the test written dotted
+                        // (`tests.test_x.test_func`) and its cases.
+                        at_parts(h, &place, &["."], &["."])
+                            || at_parts(&format!("{h}.{t}"), &place, &["."], &["["])
+                    })
             }));
         }
     }
@@ -4654,6 +4658,16 @@ mod selection_tests {
         assert_eq!(ran_with(Pytest, "test_x.py", &mine), Some(true));
         assert_eq!(ran_with(Pytest, "tests/test_x.py", &other), Some(false));
         assert_eq!(ran_with(Pytest, "test_add", &mine), None);
+        // A test function written dotted is that test.
+        let func = [("tests.test_x::test_func[1]", Passed)];
+        assert_eq!(
+            ran_with(Pytest, "tests.test_x.test_func", &func),
+            Some(true)
+        );
+        assert_eq!(
+            ran_with(Pytest, "tests.test_x.test_fun", &func),
+            Some(false)
+        );
         // `-k test_skiponly.py` also ran another directory's file.
         let skip = [
             ("tests.test_skiponly::t", Outcome::Skipped),

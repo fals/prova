@@ -310,13 +310,22 @@ pub enum Runner {
     Other,
 }
 
+/// Whether a command calls pytest as a program (`pytest`, `venv/bin/pytest`,
+/// `python -m pytest`, inside a wrapper's quoted argument too), not a word
+/// that holds it (`cd pytest-plugin`, `npm run test:pytest`).
+fn runs_pytest(command: &str) -> bool {
+    command
+        .split(|c: char| c.is_whitespace() || "\"';&|()".contains(c))
+        .any(|w| matches!(w.rsplit('/').next(), Some("pytest" | "py.test")))
+}
+
 pub fn runner(command: &str) -> Runner {
     // pytest before ` -t `: `docker exec -t c pytest -k ...` runs pytest.
     if command.contains(" -run ") || command.contains(" -run=") {
         Runner::Go
     } else if command.contains("FullyQualifiedName") {
         Runner::Vstest
-    } else if command.contains("pytest") {
+    } else if runs_pytest(command) {
         Runner::Pytest
     } else if command.contains(" -t ") || command.contains("--testNamePattern") {
         Runner::Js
@@ -900,6 +909,18 @@ mod filter_tests {
         assert_eq!(f(ut, "pkg.mod.Class.test_x"), "pkg.mod.Class.test_x");
         let go = "go test -run \"$PROVA_FILTER\" ./...";
         assert_eq!(f(go, "(TestA|TestB)"), r"^\(TestA\|TestB\)$");
+        // `pytest` as a program, not inside another word.
+        let mvn = "cd pytest-plugin && mvn test -Dtest=\"$PROVA_FILTER\"";
+        assert_eq!(runner(mvn), Runner::Surefire);
+        assert_eq!(
+            runner("npm run test:pytest -- -t \"$PROVA_FILTER\""),
+            Runner::Js
+        );
+        assert_eq!(
+            runner("./dev \"python3 -m pytest -k $PROVA_FILTER_Q\""),
+            Runner::Pytest
+        );
+        assert_eq!(runner("venv/bin/pytest -k x"), Runner::Pytest);
     }
 
     /// Round 13 (Java, C#): a parameterized case named as prova shows it
