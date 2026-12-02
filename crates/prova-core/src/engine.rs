@@ -1386,22 +1386,25 @@ fn observe_child(
                 "selection {sel:?} matched no test: nothing was verified"
             ));
         } else if let Some(sel) = &spec.selection
-            && (sel.contains("::") || go_subtest_selection(sel))
             && sup.level > Level::Opaque
         {
             // A test named in full must itself run: a framework filter by
             // substring or by bare name can match only others (round 16:
             // `-k test_flaky` ran `test_flaky_slow`, `-run ^TestParse$`
             // ran another package's TestParse, and the run passed).
-            let ran_names: Vec<String> = sup
+            let results: Vec<(String, Outcome)> = sup
                 .lifecycle
                 .outcomes()
-                .keys()
-                .filter(|k| !sup.superseded.contains(*k))
-                .map(|k| key_display(k).to_owned())
+                .iter()
+                .filter(|(k, _)| !sup.superseded.contains(*k))
+                .map(|(k, o)| (key_display(k).to_owned(), *o))
                 .collect();
-            if !ran_names.iter().any(|d| names_the_selection(d, sel)) {
-                let mut others = ran_names.clone();
+            if selection_ran(sel, &results) == Some(false) {
+                let mut others: Vec<String> = results
+                    .into_iter()
+                    .filter(|(_, o)| *o != Outcome::Skipped)
+                    .map(|(d, _)| d)
+                    .collect();
                 others.sort();
                 others.truncate(5);
                 contradictions.push(format!(
@@ -2266,36 +2269,91 @@ fn all_failures_quarantined(
 /// subtest. A path (`tests/test_calc.py`) is a file, not a subtest.
 fn go_subtest_selection(sel: &str) -> bool {
     let first = sel.split('/').next().unwrap_or("");
+    // Go names a test `Test` and then no lowercase letter (`TestFiles`,
+    // `Test_x`): `Tests/a.test.ts` is a directory, `TestFiles/a.go` a
+    // subtest named like a file.
     sel.contains('/')
-        && ["Test", "Example", "Fuzz", "Benchmark"]
-            .iter()
-            .any(|p| first.starts_with(p))
+        && ["Test", "Example", "Fuzz", "Benchmark"].iter().any(|p| {
+            first
+                .strip_prefix(p)
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_lowercase()))
+        })
 }
 
 /// A test name the way frameworks compare them: Go writes spaces in a
 /// subtest name as `_` (`x y` runs as `x_y`), and a pytest node id names a
-/// file (`tests/test_calc.py::test_ok`) where prova names its module
-/// (`tests.test_calc::test_ok`).
+/// file and its classes (`tests/test_calc.py::TestCalc::test_ok`) where
+/// prova names their module and classes (`tests.test_calc.TestCalc::test_ok`).
 fn comparable(name: &str) -> String {
     let underscored = |s: &str| s.replace(char::is_whitespace, "_");
     match name.split_once("::") {
         Some((head, rest)) if head.ends_with(".py") => {
             let module = head.trim_end_matches(".py").replace('/', ".");
-            format!("{module}::{}", underscored(rest))
+            // A parameter id may hold `::`: only what is before it is a path.
+            let (path, param) = rest.find('[').map_or((rest, ""), |i| rest.split_at(i));
+            let mut parts: Vec<&str> = path.split("::").collect();
+            let test = parts.pop().unwrap_or_default();
+            let classes: String = parts.iter().map(|c| format!(".{c}")).collect();
+            format!(
+                "{module}{classes}::{}",
+                underscored(&format!("{test}{param}"))
+            )
         }
         _ => underscored(name),
     }
 }
 
+/// Whether every `::` part of a name is an identifier, so `::` in it is a
+/// module path (Rust) and not a character of a test's name (`it("a::b")`,
+/// a Go subtest `x/a::b`, a parameter id `[a::b]`).
+fn module_path(name: &str) -> bool {
+    name.split("::")
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
+
+const JS_FILES: [&str; 8] = [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".mts", ".cts"];
+
+/// Whether a selection names a Vitest or Jest test: by its file
+/// (`src/a.test.ts::x`, `checks.ts::x`). The test's own name cannot say:
+/// a pytest module may be named like one (`tests.test.ts::test_p`).
+fn js_test(sel: &str) -> bool {
+    sel.split_once("::")
+        .is_some_and(|(file, _)| JS_FILES.iter().any(|e| file.ends_with(e)))
+}
+
+/// Whether `sel` is in `name` as whole parts: where a part starts (at the
+/// start or after one of `seps`) and where one ends (at the end or before
+/// one of `after`).
+fn at_parts(name: &str, sel: &str, seps: &[&str], after: &[&str]) -> bool {
+    name.match_indices(sel).any(|(i, _)| {
+        let rest = &name[i + sel.len()..];
+        (i == 0 || seps.iter().any(|p| name[..i].ends_with(p)))
+            && (rest.is_empty() || after.iter().any(|p| rest.starts_with(p)))
+    })
+}
+
 /// `display` against `sel`, both as `comparable` names: the selected test
-/// itself, one of its subtests, one of its parameterized cases, or a test
-/// under a selected module or class (issue #133: `analysis::tests`). A
-/// pytest selection that gives only the end of the module path
-/// (`test_calc.py::test_ok`) names the module's tail.
-fn names_comparable(display: &str, sel: &str) -> bool {
+/// itself, one of its subtests, or one of its parameterized cases (none of
+/// them for a Vitest or Jest name, which is free text). A Rust path may
+/// leave out its first modules, as cargo's filter does, and when `deep`
+/// names the tests of a module (issue #133: `analysis::tests`,
+/// `analysis::`). A pytest selection that gives only the end of the module
+/// path (`test_calc.py::test_ok`) names the module's tail.
+fn names_comparable(display: &str, sel: &str, deep: bool, js: bool) -> bool {
+    let module = sel.strip_suffix("::");
+    if module_path(display) && module_path(module.unwrap_or(sel)) {
+        return match module {
+            Some(m) => deep && at_parts(display, m, &["::"], &["::"]),
+            None => at_parts(display, sel, &["::"], if deep { &["::"] } else { &[] }),
+        };
+    }
+    if module.is_some() {
+        return false;
+    }
+    let after: &[&str] = if js { &[] } else { &["/", "[", "("] };
     let whole = |d: &str, s: &str| {
         d == s
-            || ["/", "[", "(", "::"]
+            || after
                 .iter()
                 .any(|p| d.strip_prefix(s).is_some_and(|r| r.starts_with(p)))
     };
@@ -2311,27 +2369,124 @@ fn names_comparable(display: &str, sel: &str) -> bool {
 }
 
 /// Whether a test's display name is the selected test, one of its
-/// subtests, or one of its parameterized cases. A parent that ran is not
-/// its subtest: a subtest that does not exist leaves only the parent
-/// (round 17: `TestTable/x` passed on the parent alone).
-fn names_the_selection(display: &str, sel: &str) -> bool {
-    let (d, s) = (comparable(display), comparable(sel));
-    names_comparable(&d, &s)
-        // A selection without a package or file (`TestTable/x`) names the
-        // part of the display after it.
-        || (!s.contains("::")
-            && d.split_once("::").is_some_and(|(_, r)| names_comparable(r, &s)))
+/// subtests, or one of its parameterized cases; when `deep`, also a test
+/// in a selected module or class. A parent that ran is not its subtest: a
+/// subtest that does not exist leaves only the parent (round 17:
+/// `TestTable/x` passed on the parent alone).
+fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
+    let (d, s, js) = (comparable(display), comparable(sel), js_test(sel));
+    if names_comparable(&d, &s, deep, js) {
+        return true;
+    }
+    // A pytest node id that ends at a class (`tests/test_calc.py::TestCalc`)
+    // names the tests in it (`tests.test_calc.TestCalc::test_ok`): the
+    // class is in the display's module and class part.
+    if deep
+        && sel
+            .split_once("::")
+            .is_some_and(|(h, _)| h.ends_with(".py"))
+        && !s.contains('[')
+    {
+        let head = d.split("::").next().unwrap_or_default();
+        return at_parts(head, &s.replace("::", "."), &["."], &["."]);
+    }
+    // A selection without a package or file (`TestTable/x`) names the
+    // part of the display after it.
+    !s.contains("::")
+        && d.split_once("::")
+            .is_some_and(|(_, r)| names_comparable(r, &s, deep, js))
+}
+
+/// A .NET name is dotted (`Calc.CalcTests.Adds`, a nested class with `+`,
+/// a case `Param(x: 1)`). A method may be named like a file extension
+/// (`Tests.rs`).
+fn dotted_name(sel: &str) -> bool {
+    let (name, case) = sel.find('(').map_or((sel, ""), |i| sel.split_at(i));
+    name.contains('.')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_.+".contains(c))
+        && (case.is_empty() || case.ends_with(')'))
+}
+
+/// A selection of a .NET name, when every test that ran is named that way
+/// (not in prose, as an xUnit `DisplayName` is).
+fn dotted_selection(sel: &str, results: &[(String, Outcome)]) -> bool {
+    dotted_name(sel) && !results.is_empty() && results.iter().all(|(d, _)| dotted_name(d))
+}
+
+/// `display` against a dotted selection, which may leave out the start of
+/// the namespace: the test itself and its cases (`Param(x: 1)`), or one
+/// case when the selection gives it; when `deep`, the tests of a selected
+/// class or namespace. A case's argument is not a name.
+fn names_dotted(display: &str, sel: &str, deep: bool) -> bool {
+    fn split(n: &str) -> (&str, &str) {
+        n.find('(').map_or((n, ""), |i| n.split_at(i))
+    }
+    let ((name, case), (sel_name, sel_case)) = (split(display), split(sel));
+    if !sel_case.is_empty() {
+        return case == sel_case && at_parts(name, sel_name, &[".", "+"], &[]);
+    }
+    at_parts(
+        name,
+        sel_name,
+        &[".", "+"],
+        if deep { &[".", "+"] } else { &[] },
+    )
+}
+
+/// Whether the test a selection names in full ran: `None` for a bare name,
+/// which is only the framework's own filter. A test that has the selected
+/// name, ran or skipped, is the one selected: a module or class of the
+/// same name does not stand in for it. A skipped test did not run.
+fn selection_ran(sel: &str, results: &[(String, Outcome)]) -> Option<bool> {
+    let dotted = dotted_selection(sel, results);
+    if !(sel.contains("::") || go_subtest_selection(sel) || dotted) {
+        return None;
+    }
+    // A Vitest or Jest file that ran (`TestUtils/calc.test.ts`) is the
+    // framework's filter too, though its directory is named like a Go test;
+    // a Go package path never ends like a file (`TestMod/y`).
+    if JS_FILES.iter().any(|e| sel.ends_with(e))
+        && results
+            .iter()
+            .any(|(d, _)| d.split_once("::").is_some_and(|(file, _)| file == sel))
+    {
+        return None;
+    }
+    let names = |d: &str, deep: bool| {
+        if dotted {
+            names_dotted(d, sel, deep)
+        } else {
+            names_the_selection(d, sel, deep)
+        }
+    };
+    let ran = |o: &Outcome| *o != Outcome::Skipped;
+    let itself: Vec<&Outcome> = results
+        .iter()
+        .filter(|(d, _)| names(d, false))
+        .map(|(_, o)| o)
+        .collect();
+    Some(if itself.is_empty() {
+        results.iter().any(|(d, o)| ran(o) && names(d, true))
+    } else {
+        itself.into_iter().any(ran)
+    })
 }
 
 /// Whether a test that ran belongs to the selection, for the note about
 /// tests outside it: the selected test and its subtests, a parent of the
-/// selection, any test of a selected file, or (for a selection that is a
-/// bare name) a test that contains it.
+/// selection, a test of a selected module, class or file, or (for a
+/// selection that is a bare name) a test that contains it.
 fn in_selection(t: &str, sel: &str) -> bool {
     let (td, sd) = (comparable(t).to_lowercase(), comparable(sel).to_lowercase());
     let parent = |p: &str, s: &str| s.starts_with(&format!("{p}/"));
+    if !t.contains("::") && dotted_name(sel) {
+        return names_dotted(t, sel, true);
+    }
     if sel.contains("::") && t.contains("::") {
-        return names_comparable(&td, &sd) || parent(&td, &sd);
+        return names_the_selection(&t.to_lowercase(), &sel.to_lowercase(), true)
+            || parent(&td, &sd);
     }
     // A file as the selection (`test_fixtures.py`, `tests/test_fixtures.py`):
     // every test of that module.
@@ -3998,24 +4153,40 @@ mod xml_report_tests {
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{in_selection, names_the_selection};
+    use super::{in_selection, names_the_selection, selection_ran};
+    use crate::model::Outcome;
+
+    fn ran(sel: &str, results: &[(&str, Outcome)]) -> Option<bool> {
+        let r: Vec<(String, Outcome)> =
+            results.iter().map(|(d, o)| ((*d).to_owned(), *o)).collect();
+        selection_ran(sel, &r)
+    }
 
     /// Round 17: pytest prints a node id (`tests/test_calc.py::test_ok`);
     /// prova names the test `tests.test_calc::test_ok`.
     #[test]
     fn a_pytest_node_id_names_the_test() {
         let d = "tests.test_calc::test_ok";
-        assert!(names_the_selection(d, "tests/test_calc.py::test_ok"));
-        assert!(names_the_selection(d, "test_calc.py::test_ok"));
-        assert!(names_the_selection(d, "tests.test_calc::test_ok"));
-        assert!(!names_the_selection(d, "tests/test_other.py::test_ok"));
+        assert!(names_the_selection(d, "tests/test_calc.py::test_ok", true));
+        assert!(names_the_selection(d, "test_calc.py::test_ok", true));
+        assert!(names_the_selection(d, "tests.test_calc::test_ok", true));
+        assert!(!names_the_selection(
+            d,
+            "tests/test_other.py::test_ok",
+            true
+        ));
         let p = "tests.test_calc::test_param[a b-c::d]";
         assert!(names_the_selection(
             p,
-            "tests/test_calc.py::test_param[a b-c::d]"
+            "tests/test_calc.py::test_param[a b-c::d]",
+            true
         ));
-        assert!(names_the_selection(p, "tests/test_calc.py::test_param"));
-        assert!(!names_the_selection(d, "tests/test_calc.py::test_o"));
+        assert!(names_the_selection(
+            p,
+            "tests/test_calc.py::test_param",
+            true
+        ));
+        assert!(!names_the_selection(d, "tests/test_calc.py::test_o", true));
     }
 
     /// Round 17: `TestTable/x` with no such subtest ran only the parent.
@@ -4023,21 +4194,29 @@ mod selection_tests {
     fn a_parent_that_ran_is_not_its_missing_subtest() {
         assert!(!names_the_selection(
             "example.com/m::TestTable",
-            "example.com/m::TestTable/x"
+            "example.com/m::TestTable/x",
+            true
         ));
         assert!(names_the_selection(
             "example.com/m::TestTable/x",
-            "example.com/m::TestTable/x"
+            "example.com/m::TestTable/x",
+            true
         ));
         // Go writes spaces as underscores.
-        assert!(names_the_selection("m::TestTable/x_y", "m::TestTable/x y"));
+        assert!(names_the_selection(
+            "m::TestTable/x_y",
+            "m::TestTable/x y",
+            true
+        ));
         assert!(names_the_selection(
             "m::TestTable/Name=1,_b=2",
-            "m::TestTable/Name=1, b=2"
+            "m::TestTable/Name=1, b=2",
+            true
         ));
         assert!(names_the_selection(
             "m::TestTable/\u{e9}_\u{fc}",
-            "m::TestTable/\u{e9} \u{fc}"
+            "m::TestTable/\u{e9} \u{fc}",
+            true
         ));
     }
 
@@ -4077,24 +4256,291 @@ mod selection_tests {
     #[test]
     fn a_module_selection_names_the_tests_under_it() {
         let t = "analysis::tests::usual_time";
-        assert!(names_the_selection(t, "analysis::tests"));
-        assert!(names_the_selection(t, "analysis"));
+        assert!(names_the_selection(t, "analysis::tests", true));
+        assert!(names_the_selection(t, "analysis", true));
         assert!(in_selection(t, "analysis::tests"));
-        // A pytest class names its methods.
-        let m = "tests.test_calc::TestCalc::test_ok";
-        assert!(names_the_selection(m, "tests/test_calc.py::TestCalc"));
+        // A pytest class names its methods (prova prints the class after a `.`).
+        let m = "tests.test_calc.TestCalc::test_ok";
+        assert!(names_the_selection(m, "tests/test_calc.py::TestCalc", true));
         assert!(in_selection(m, "tests/test_calc.py::TestCalc"));
         assert!(!names_the_selection(
-            "tests.test_calc::TestCalcMore::test_ok",
-            "tests/test_calc.py::TestCalc"
+            "tests.test_calc.TestCalcMore::test_ok",
+            "tests/test_calc.py::TestCalc",
+            true
         ));
         // A longer name is another module, not one under it.
         assert!(!names_the_selection(
             "analysis::tests_more::x",
-            "analysis::tests"
+            "analysis::tests",
+            true
         ));
-        assert!(!names_the_selection("analysis::testsx", "analysis::tests"));
+        assert!(!names_the_selection(
+            "analysis::testsx",
+            "analysis::tests",
+            true
+        ));
         assert!(!in_selection("analysis::tests_more::x", "analysis::tests"));
+    }
+
+    /// RC 0.3.5: `::` is a path only in a Rust name; in a Vitest, Jest or
+    /// Go subtest name, or a pytest parameter id, it is part of the name
+    /// (`it("parse::ok")` ran for a selected `parse` that does not exist).
+    #[test]
+    fn a_name_containing_colons_is_not_under_the_selection() {
+        use Outcome::Passed;
+        let vitest = [("src/calc.test.ts::parse::ok", Passed)];
+        assert_eq!(ran("src/calc.test.ts::parse", &vitest), Some(false));
+        assert_eq!(
+            ran(
+                "calc.test.ts::parse",
+                &[("calc.test.ts::parse::ok", Passed)]
+            ),
+            Some(false)
+        );
+        let go = [
+            ("example.com/gp/a::TestTable", Passed),
+            ("example.com/gp/a::TestTable/a::b", Passed),
+        ];
+        assert_eq!(ran("TestTable/a", &go), Some(false));
+        assert_eq!(ran("example.com/gp/a::TestTable/a", &go), Some(false));
+        let param = [("tests.test_calc::test_param[a::b]", Passed)];
+        assert_eq!(ran("tests/test_calc.py::test_param[a", &param), Some(false));
+        // A Rust module still covers its tests.
+        assert_eq!(
+            ran("analysis::tests", &[("analysis::tests::x", Passed)]),
+            Some(true)
+        );
+        assert_eq!(
+            ran("analysis::", &[("analysis::tests::x", Passed)]),
+            Some(true)
+        );
+        assert_eq!(
+            ran("analysis::", &[("analysis_more::x", Passed)]),
+            Some(false)
+        );
+    }
+
+    /// RC 0.3.5: the selected test was skipped (`#[ignore]`, `it.skip`)
+    /// while a longer-named sibling ran, and the run passed.
+    #[test]
+    fn a_skipped_selected_test_did_not_run() {
+        use Outcome::{Passed, Skipped};
+        let rust = [("t2::ign", Skipped), ("t2::ign_slow", Passed)];
+        assert_eq!(ran("t2::ign", &rust), Some(false));
+        let vitest = [
+            ("src/calc.test.ts::skipme", Skipped),
+            ("src/calc.test.ts::skipme more", Passed),
+        ];
+        assert_eq!(ran("src/calc.test.ts::skipme", &vitest), Some(false));
+        // A test and a module of the same name: the selection names the
+        // test, which was skipped; the module's tests are not it.
+        let both = [("tests::foo", Skipped), ("tests::foo::bar", Passed)];
+        assert_eq!(ran("tests::foo", &both), Some(false));
+        // One case skipped, another ran: the test ran.
+        let cases = [("m::t[a]", Skipped), ("m::t[b]", Passed)];
+        assert_eq!(ran("m::t", &cases), Some(true));
+    }
+
+    /// RC 0.3.5: prova names a pytest class test `tests.test_calc.TestCalc::
+    /// test_add`, so the node id of its class or of the test itself never
+    /// matched it.
+    #[test]
+    fn a_pytest_class_and_its_tests_are_named_by_node_id() {
+        use Outcome::Passed;
+        let r = [("tests.test_calc.TestCalc::test_add", Passed)];
+        assert_eq!(ran("tests/test_calc.py::TestCalc", &r), Some(true));
+        assert_eq!(ran("test_calc.py::TestCalc", &r), Some(true));
+        assert_eq!(
+            ran("tests/test_calc.py::TestCalc::test_add", &r),
+            Some(true)
+        );
+        assert_eq!(ran("tests.test_calc.TestCalc::test_add", &r), Some(true));
+        assert_eq!(
+            ran("tests/test_calc.py::TestCalc::test_ad", &r),
+            Some(false)
+        );
+        let more = [("tests.test_calc.TestCalcMore::test_add", Passed)];
+        assert_eq!(ran("tests/test_calc.py::TestCalc", &more), Some(false));
+        let nested = [("tests.test_calc.TestOuter.TestInner::test_x", Passed)];
+        assert_eq!(ran("tests/test_calc.py::TestOuter", &nested), Some(true));
+        assert!(in_selection(
+            "tests.test_calc.TestCalc::test_add",
+            "tests/test_calc.py::TestCalc"
+        ));
+    }
+
+    /// RC 0.3.5: prova keeps a Vitest or Jest name flat (`Calc > adds`),
+    /// so a `describe` block cannot be told from a title holding ` > `
+    /// (`it("Fake > title")` passed a selected block `Fake` that does
+    /// not exist): a block is not a test the selection can name.
+    #[test]
+    fn a_describe_block_is_not_told_from_a_title() {
+        use Outcome::Passed;
+        let r = [("src/d.test.ts::Fake > title", Passed)];
+        assert_eq!(ran("src/d.test.ts::Fake", &r), Some(false));
+    }
+
+    /// RC 0.3.5: `::` in a .NET theory's argument turned the check off.
+    #[test]
+    fn a_dotnet_case_argument_is_not_a_name() {
+        use Outcome::Passed;
+        let r = [
+            ("Calc2.Tests.Adds_slow", Passed),
+            ("Calc2.Tests.AddsCases(s: \"std::string\")", Passed),
+        ];
+        assert_eq!(ran("Calc2.Tests.Adds", &r), Some(false));
+        // A test named in prose (xUnit `DisplayName`) is not checked.
+        assert_eq!(
+            ran("Calc.CalcTests.Adds", &[("Adds two numbers", Passed)]),
+            None
+        );
+    }
+
+    /// RC 0.3.5: a .NET name is dotted (`Calc.CalcTests.Adds`) and was
+    /// never checked: `Adds_slow` alone ran and the run passed.
+    #[test]
+    fn a_dotted_dotnet_name_must_run() {
+        use Outcome::{Passed, Skipped};
+        let sib = [("Calc.CalcTests.Adds_slow", Passed)];
+        assert_eq!(ran("Calc.CalcTests.Adds", &sib), Some(false));
+        let skip = [
+            ("Calc.CalcTests.SkipMe", Skipped),
+            ("Calc.CalcTests.Adds", Passed),
+        ];
+        assert_eq!(ran("Calc.CalcTests.SkipMe", &skip), Some(false));
+        assert_eq!(
+            ran("Calc.CalcTests", &[("Calc.CalcTests.Adds", Passed)]),
+            Some(true)
+        );
+        assert_eq!(
+            ran("CalcTests.Adds", &[("Calc.CalcTests.Adds", Passed)]),
+            Some(true)
+        );
+        assert_eq!(
+            ran(
+                "Calc.CalcTests.Param",
+                &[("Calc.CalcTests.Param(x: 1)", Passed)]
+            ),
+            Some(true)
+        );
+        // A bare name or a file is the framework's own filter.
+        assert_eq!(ran("reads_its", &[("analysis::tests::x", Passed)]), None);
+        assert_eq!(
+            ran(
+                "test_calc_more.py",
+                &[("tests.test_calc_more::test_ok", Passed)]
+            ),
+            None
+        );
+    }
+
+    /// Review of the RC 0.3.5 fix: a nested .NET class, a file, a .NET
+    /// case, and Go or pytest separators inside a Vitest name.
+    #[test]
+    fn each_framework_separates_names_its_own_way() {
+        use Outcome::Passed;
+        let nested = [("Calc.CalcTests+Nested.Adds", Passed)];
+        assert_eq!(ran("Calc.CalcTests", &nested), Some(true));
+        let dotnet = [("Calc.CalcTests.Adds", Passed)];
+        // A file is no .NET test: nothing could have run for it.
+        assert_eq!(ran("Calc.cs", &dotnet), Some(false));
+        let case = [("Calc.CalcTests.Param(x: 2)", Passed)];
+        assert_eq!(ran("Calc.CalcTests.Param(x: 1)", &case), Some(false));
+        assert_eq!(ran("Calc.CalcTests.Param(x: 2)", &case), Some(true));
+        for d in [
+            "src/a.test.ts::adds/x",
+            "src/a.test.ts::adds[x]",
+            "src/a.test.ts::adds(x)",
+        ] {
+            assert_eq!(
+                ran("src/a.test.ts::adds", &[(d, Passed)]),
+                Some(false),
+                "{d}"
+            );
+        }
+        assert!(!in_selection(
+            "Calc.CalcTests.Adds_slow",
+            "Calc.CalcTests.Adds"
+        ));
+        assert!(in_selection("Calc.CalcTests.Adds", "Calc.CalcTests"));
+    }
+
+    /// Candidate 3's probe: a pytest module `tests/ts.py` read as a
+    /// TypeScript file, and a .NET method `rs` read as a Rust file.
+    #[test]
+    fn a_module_or_method_named_like_a_file_is_not_one() {
+        use Outcome::Passed;
+        let py = [("tests.ts::test_p[1]", Passed)];
+        assert_eq!(ran("tests/ts.py::test_p", &py), Some(true));
+        let dotnet = [("Calc3.Tests.rs_slow", Passed)];
+        assert_eq!(ran("Calc3.Tests.rs", &dotnet), Some(false));
+        let pkg = [("tests.test.ts::test_p[1]", Passed)];
+        assert_eq!(ran("tests/test/ts.py::test_p", &pkg), Some(true));
+        let root = [
+            ("checks.ts::adds[x]", Passed),
+            ("checks.ts::subs(x)", Passed),
+        ];
+        assert_eq!(ran("checks.ts::adds", &root), Some(false));
+        assert_eq!(ran("checks.ts::subs", &root), Some(false));
+        // A Vitest file at the root still keeps its names free text.
+        let js = [("calc.test.ts::adds[x]", Passed)];
+        assert_eq!(ran("calc.test.ts::adds", &js), Some(false));
+    }
+
+    /// Review of the branch: a match inside a .NET case's argument or a
+    /// pytest parameter id is not the name; a Vitest file under `Tests/`
+    /// is no Go subtest; a Rust path may leave out its first modules, as
+    /// cargo's filter does.
+    #[test]
+    fn only_the_name_part_names_the_test() {
+        use Outcome::Passed;
+        let arg = [("Calc.T.Adds_slow(s: \"q.Calc.T.Adds(\")", Passed)];
+        assert_eq!(ran("Calc.T.Adds", &arg), Some(false));
+        let param = [("tests.test_x::test_p[a.test_calc.TestCalc.b]", Passed)];
+        assert_eq!(ran("test_calc.py::TestCalc", &param), Some(false));
+        let tests_dir = [("Tests/calc.test.ts::adds", Passed)];
+        assert_eq!(ran("Tests/calc.test.ts", &tests_dir), None);
+        let rust = [("engine::selection_tests::x", Passed)];
+        assert_eq!(ran("selection_tests::x", &rust), Some(true));
+        assert_eq!(ran("selection_tests", &rust), None);
+        assert_eq!(
+            ran("tests::x", &[("engine::selection_tests::x", Passed)]),
+            Some(false)
+        );
+        assert_eq!(ran("selection_tests::", &rust), Some(true));
+    }
+
+    /// Candidate 6's probe: a Go subtest named like a file (`t.Run("a.go")`)
+    /// was taken for a file, so a missing one passed on its parent. Go
+    /// names a test `Test` and then no lowercase letter: `Tests/` is a
+    /// directory.
+    #[test]
+    fn a_go_subtest_named_like_a_file_is_a_subtest() {
+        use Outcome::Passed;
+        let parent = [("example.com/g2::TestFiles", Passed)];
+        assert_eq!(ran("TestFiles/d.go", &parent), Some(false));
+        assert_eq!(ran("TestFiles/d.ts", &parent), Some(false));
+        let sub = [("example.com/g2::TestFiles/a.go", Passed)];
+        assert_eq!(ran("TestFiles/a.go", &sub), Some(true));
+        assert_eq!(ran("Test/x", &[("m::Test/x", Passed)]), Some(true));
+        let dirs = [("Examples/demo.test.ts::adds", Passed)];
+        assert_eq!(ran("Examples/demo.test.ts", &dirs), None);
+        assert_eq!(ran("Testing/x", &dirs), None);
+    }
+
+    /// Review of candidate 7: a JS file under a directory named like a Go
+    /// test is a file, and a .NET name may start at a nested class.
+    #[test]
+    fn a_file_or_nested_class_selection_is_what_ran() {
+        use Outcome::Passed;
+        let js = [("TestUtils/calc.test.ts::adds", Passed)];
+        assert_eq!(ran("TestUtils/calc.test.ts", &js), None);
+        // A Go package path named like a test is no file (candidate 8).
+        let go = [("TestMod/y::TestMod", Passed)];
+        assert_eq!(ran("TestMod/y", &go), Some(false));
+        let nested = [("Calc.CalcTests+Nested.Adds", Passed)];
+        assert_eq!(ran("Nested.Adds", &nested), Some(true));
+        assert_eq!(ran("ested.Adds", &nested), Some(false));
     }
 
     /// Issue #89: busy over the window, but the CPU was used earlier in it.
