@@ -2317,11 +2317,15 @@ fn names_comparable(display: &str, sel: &str, deep: bool) -> bool {
     if let Some(module) = sel.strip_suffix("::") {
         return deep && module_path(module) && display.starts_with(sel);
     }
-    // `comparable` wrote the spaces of Vitest's ` > ` as `_`.
-    let after: &[&str] = match (deep, module_path(sel)) {
-        (false, _) => &["/", "[", "("],
-        (true, false) => &["/", "[", "(", "_>_"],
-        (true, true) => &["/", "[", "(", "_>_", "::"],
+    // `comparable` wrote the spaces of Vitest's ` > ` as `_`. A Vitest or
+    // Jest name is free text: `/`, `[` and `(` in it are not Go subtests
+    // or parameterized cases.
+    let after: &[&str] = match (deep, module_path(sel), js_test(display)) {
+        (false, _, true) => &[],
+        (true, _, true) => &["_>_"],
+        (false, _, false) => &["/", "[", "("],
+        (true, false, false) => &["/", "[", "(", "_>_"],
+        (true, true, false) => &["/", "[", "(", "_>_", "::"],
     };
     let whole = |d: &str, s: &str| {
         d == s
@@ -2373,15 +2377,36 @@ fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
             .is_some_and(|(_, r)| names_comparable(r, &s, deep))
 }
 
-/// A .NET name is dotted (`Calc.CalcTests.Adds`, a nested class with `+`):
-/// a selection of such a name, when every test that ran is named that way.
-fn dotted_selection(sel: &str, results: &[(String, Outcome)]) -> bool {
-    sel.contains('.')
-        && sel
+/// Whether a display name is of a Vitest or Jest test (`src/a.test.ts::x`).
+fn js_test(display: &str) -> bool {
+    display.split_once("::").is_some_and(|(file, _)| {
+        [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
+            .iter()
+            .any(|e| file.ends_with(e))
+    })
+}
+
+/// A .NET name is dotted (`Calc.CalcTests.Adds`, a nested class with `+`,
+/// a case `Param(x: 1)`), unlike a file (`Calc.cs`).
+fn dotted_name(sel: &str) -> bool {
+    let (name, case) = sel.find('(').map_or((sel, ""), |i| sel.split_at(i));
+    let file = name.rsplit_once('.').is_some_and(|(_, ext)| {
+        [
+            "cs", "fs", "vb", "java", "kt", "py", "js", "ts", "go", "rs", "rb",
+        ]
+        .contains(&ext)
+    });
+    name.contains('.')
+        && !file
+        && name
             .chars()
             .all(|c| c.is_alphanumeric() || "_.+".contains(c))
-        && !results.is_empty()
-        && results.iter().all(|(d, _)| !d.contains("::"))
+        && (case.is_empty() || case.ends_with(')'))
+}
+
+/// A selection of a .NET name, when every test that ran is named that way.
+fn dotted_selection(sel: &str, results: &[(String, Outcome)]) -> bool {
+    dotted_name(sel) && !results.is_empty() && results.iter().all(|(d, _)| !d.contains("::"))
 }
 
 /// `display` against a dotted selection, which may leave out the start of
@@ -2391,7 +2416,9 @@ fn names_dotted(display: &str, sel: &str, deep: bool) -> bool {
     display.match_indices(sel).any(|(i, _)| {
         let rest = &display[i + sel.len()..];
         (i == 0 || display[..i].ends_with('.'))
-            && (rest.is_empty() || rest.starts_with('(') || (deep && rest.starts_with('.')))
+            && (rest.is_empty()
+                || rest.starts_with('(')
+                || (deep && (rest.starts_with('.') || rest.starts_with('+'))))
     })
 }
 
@@ -2431,6 +2458,9 @@ fn selection_ran(sel: &str, results: &[(String, Outcome)]) -> Option<bool> {
 fn in_selection(t: &str, sel: &str) -> bool {
     let (td, sd) = (comparable(t).to_lowercase(), comparable(sel).to_lowercase());
     let parent = |p: &str, s: &str| s.starts_with(&format!("{p}/"));
+    if !t.contains("::") && dotted_name(sel) {
+        return names_dotted(t, sel, true);
+    }
     if sel.contains("::") && t.contains("::") {
         return names_the_selection(t, sel, true)
             || names_comparable(&td, &sd, true)
@@ -4363,6 +4393,37 @@ mod selection_tests {
             ),
             None
         );
+    }
+
+    /// Review of the RC 0.3.5 fix: a nested .NET class, a file, a .NET
+    /// case, and Go or pytest separators inside a Vitest name.
+    #[test]
+    fn each_framework_separates_names_its_own_way() {
+        use Outcome::Passed;
+        let nested = [("Calc.CalcTests+Nested.Adds", Passed)];
+        assert_eq!(ran("Calc.CalcTests", &nested), Some(true));
+        let dotnet = [("Calc.CalcTests.Adds", Passed)];
+        assert_eq!(ran("Calc.cs", &dotnet), None);
+        assert_eq!(ran("CalcTest.java", &dotnet), None);
+        let case = [("Calc.CalcTests.Param(x: 2)", Passed)];
+        assert_eq!(ran("Calc.CalcTests.Param(x: 1)", &case), Some(false));
+        assert_eq!(ran("Calc.CalcTests.Param(x: 2)", &case), Some(true));
+        for d in [
+            "src/a.test.ts::adds/x",
+            "src/a.test.ts::adds[x]",
+            "src/a.test.ts::adds(x)",
+        ] {
+            assert_eq!(
+                ran("src/a.test.ts::adds", &[(d, Passed)]),
+                Some(false),
+                "{d}"
+            );
+        }
+        assert!(!in_selection(
+            "Calc.CalcTests.Adds_slow",
+            "Calc.CalcTests.Adds"
+        ));
+        assert!(in_selection("Calc.CalcTests.Adds", "Calc.CalcTests"));
     }
 
     /// Issue #89: busy over the window, but the CPU was used earlier in it.
