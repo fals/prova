@@ -310,24 +310,28 @@ pub enum Runner {
     Other,
 }
 
-/// Whether a command calls pytest as a program (`pytest`, `venv/bin/pytest`,
-/// `python -m pytest`, inside a wrapper's quoted argument too), not a word
-/// that holds it (`cd pytest-plugin`, `npm run test:pytest`).
-fn runs_pytest(command: &str) -> bool {
+/// Whether a command calls one of `programs` (`pytest`, `venv/bin/pytest`,
+/// `python -m pytest`, `npx jest`, inside a wrapper's quoted argument too),
+/// not a word that holds its name (`cd pytest-plugin`, `test:pytest`).
+fn calls(command: &str, programs: &[&str]) -> bool {
     command
         .split(|c: char| c.is_whitespace() || "\"';&|()".contains(c))
-        .any(|w| matches!(w.rsplit('/').next(), Some("pytest" | "py.test")))
+        .any(|w| w.rsplit('/').next().is_some_and(|p| programs.contains(&p)))
 }
 
 pub fn runner(command: &str) -> Runner {
-    // pytest before ` -t `: `docker exec -t c pytest -k ...` runs pytest.
+    let name_pattern = command.contains(" -t ") || command.contains("--testNamePattern");
     if command.contains(" -run ") || command.contains(" -run=") {
         Runner::Go
     } else if command.contains("FullyQualifiedName") {
         Runner::Vstest
-    } else if runs_pytest(command) {
+    } else if name_pattern && calls(command, &["jest", "vitest"]) {
+        // Before pytest: `jest --roots pytest -t ...` runs Jest.
+        Runner::Js
+    } else if calls(command, &["pytest", "py.test"]) {
+        // Before `-t` alone: `docker exec -t c pytest -k ...` runs pytest.
         Runner::Pytest
-    } else if command.contains(" -t ") || command.contains("--testNamePattern") {
+    } else if name_pattern {
         Runner::Js
     } else if command.contains("-Dtest=") {
         Runner::Surefire
@@ -921,6 +925,9 @@ mod filter_tests {
             Runner::Pytest
         );
         assert_eq!(runner("venv/bin/pytest -k x"), Runner::Pytest);
+        let roots = "npx jest --ci --roots pytest -t \"$PROVA_FILTER\"";
+        assert_eq!(runner(roots), Runner::Js);
+        assert_eq!(runner("docker exec -t c pytest -k x"), Runner::Pytest);
     }
 
     /// Round 13 (Java, C#): a parameterized case named as prova shows it
