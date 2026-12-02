@@ -2472,6 +2472,8 @@ fn selection_ran(
     if runner == Runner::Pytest && !sel.contains("::") {
         let dotted =
             sel.contains('.') && sel.chars().all(|c| c.is_alphanumeric() || "_.".contains(c));
+        // `./` names the file from the rootdir: none of its start is left out.
+        let rooted = sel.starts_with("./");
         let file = sel
             .strip_suffix(".py")
             .map(|f| f.trim_start_matches("./").replace('/', "."));
@@ -2482,11 +2484,13 @@ fn selection_ran(
             let in_file = |h: &str| {
                 h.match_indices(place.as_str()).any(|(i, _)| {
                     let rest = &h[i + place.len()..];
-                    (i == 0 || h[..i].ends_with('.'))
-                        && (rest.is_empty()
-                            || rest
-                                .strip_prefix('.')
-                                .is_some_and(|c| c.starts_with(char::is_uppercase)))
+                    // Classes nest, but a class holds no module.
+                    (i == 0 || (!rooted && h[..i].ends_with('.')))
+                        && rest
+                            .split('.')
+                            .skip(1)
+                            .all(|c| c.starts_with(char::is_uppercase))
+                        && (rest.is_empty() || rest.starts_with('.'))
                 })
             };
             return Some(results.iter().any(|(d, o)| {
@@ -4717,6 +4721,20 @@ mod selection_tests {
         assert_eq!(ran_with(Pytest, "tests/test_api.py", &lower), Some(false));
         let upper = [("tests.test_api.TestFoo::test_ok", Passed)];
         assert_eq!(ran_with(Pytest, "tests/test_api.py", &upper), Some(true));
+        // Candidate 2: a class holds no module, so a capitalised package
+        // with a module in it is no class.
+        let sub = [("tests.test_svc.Integration.test_svc::test_ok", Passed)];
+        assert_eq!(ran_with(Pytest, "tests/test_svc.py", &sub), Some(false));
+        // `./` names the file at the rootdir: nothing of its start is left
+        // out.
+        let root = [
+            ("test_top::test_t", Outcome::Skipped),
+            ("sub.test_top::test_t", Passed),
+        ];
+        assert_eq!(ran_with(Pytest, "./test_top.py", &root), Some(false));
+        assert_eq!(ran_with(Pytest, "test_top.py", &root), Some(true));
+        let top = [("test_top.TestA::test_t", Passed)];
+        assert_eq!(ran_with(Pytest, "./test_top.py", &top), Some(true));
         // A package by its dotted name names its modules.
         assert_eq!(ran_with(Pytest, "tests.test_api", &pkg), Some(true));
     }
