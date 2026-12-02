@@ -2269,16 +2269,15 @@ fn all_failures_quarantined(
 /// subtest. A path (`tests/test_calc.py`) is a file, not a subtest.
 fn go_subtest_selection(sel: &str) -> bool {
     let first = sel.split('/').next().unwrap_or("");
-    // A file under `Tests/` is no subtest.
-    let file = JS_FILES
-        .iter()
-        .chain(&[".py", ".go", ".rs", ".java", ".cs"])
-        .any(|e| sel.ends_with(e));
+    // Go names a test `Test` and then no lowercase letter (`TestFiles`,
+    // `Test_x`): `Tests/a.test.ts` is a directory, `TestFiles/a.go` a
+    // subtest named like a file.
     sel.contains('/')
-        && !file
-        && ["Test", "Example", "Fuzz", "Benchmark"]
-            .iter()
-            .any(|p| first.starts_with(p))
+        && ["Test", "Example", "Fuzz", "Benchmark"].iter().any(|p| {
+            first
+                .strip_prefix(p)
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_lowercase()))
+        })
 }
 
 /// A test name the way frameworks compare them: Go writes spaces in a
@@ -4494,6 +4493,24 @@ mod selection_tests {
             Some(false)
         );
         assert_eq!(ran("selection_tests::", &rust), Some(true));
+    }
+
+    /// Candidate 6's probe: a Go subtest named like a file (`t.Run("a.go")`)
+    /// was taken for a file, so a missing one passed on its parent. Go
+    /// names a test `Test` and then no lowercase letter: `Tests/` is a
+    /// directory.
+    #[test]
+    fn a_go_subtest_named_like_a_file_is_a_subtest() {
+        use Outcome::Passed;
+        let parent = [("example.com/g2::TestFiles", Passed)];
+        assert_eq!(ran("TestFiles/d.go", &parent), Some(false));
+        assert_eq!(ran("TestFiles/d.ts", &parent), Some(false));
+        let sub = [("example.com/g2::TestFiles/a.go", Passed)];
+        assert_eq!(ran("TestFiles/a.go", &sub), Some(true));
+        assert_eq!(ran("Test/x", &[("m::Test/x", Passed)]), Some(true));
+        let dirs = [("Examples/demo.test.ts::adds", Passed)];
+        assert_eq!(ran("Examples/demo.test.ts", &dirs), None);
+        assert_eq!(ran("Testing/x", &dirs), None);
     }
 
     /// Issue #89: busy over the window, but the CPU was used earlier in it.
