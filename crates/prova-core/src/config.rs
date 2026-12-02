@@ -311,16 +311,17 @@ pub enum Runner {
 }
 
 pub fn runner(command: &str) -> Runner {
+    // pytest before ` -t `: `docker exec -t c pytest -k ...` runs pytest.
     if command.contains(" -run ") || command.contains(" -run=") {
         Runner::Go
     } else if command.contains("FullyQualifiedName") {
         Runner::Vstest
+    } else if command.contains("pytest") {
+        Runner::Pytest
     } else if command.contains(" -t ") || command.contains("--testNamePattern") {
         Runner::Js
     } else if command.contains("-Dtest=") {
         Runner::Surefire
-    } else if command.contains(" -k ") || command.contains("pytest") {
-        Runner::Pytest
     } else {
         Runner::Other
     }
@@ -331,7 +332,8 @@ pub fn runner(command: &str) -> Runner {
 /// command's framework (round 10: Maven got prova's name unchanged and ran
 /// nothing). Framework syntax already given passes through unchanged.
 pub fn framework_filter(command: &str, filter: &str) -> String {
-    if command.contains(" -run ") || command.contains(" -run=") {
+    let runner = runner(command);
+    if runner == Runner::Go {
         // A pattern the user wrote (`^TestDiv`) passes through.
         if filter.starts_with('^') {
             return filter.to_owned();
@@ -349,14 +351,14 @@ pub fn framework_filter(command: &str, filter: &str) -> String {
         let cut = leaf.find(['(', '[']).unwrap_or(leaf.len());
         leaf[..cut].trim_end().to_owned()
     };
-    if command.contains("FullyQualifiedName") && !filter.contains("::") {
+    if runner == Runner::Vstest && !filter.contains("::") {
         // VSTest names a case `Ns.Class.Method(args)`.
         return method(filter);
     }
     // Vitest and Jest `-t` match the full name, describe blocks joined by
     // spaces: the name prova shows (`calc > divides`, with or without its
     // file) selects with spaces (round 14: it matched nothing).
-    if command.contains(" -t ") || command.contains("--testNamePattern") {
+    if runner == Runner::Js {
         let leaf = split_node(filter).1;
         // `-t` is a regular expression: a name with `(1, 2)` is a literal
         // unless the user wrote a pattern (`^add`, `sub$`) (round 15).
@@ -371,10 +373,11 @@ pub fn framework_filter(command: &str, filter: &str) -> String {
             .collect::<Vec<_>>()
             .join("(?: > | )");
     }
-    if command.contains(" -k ") && !filter.contains("::") {
-        // `-k` matches a module by its file's name, not its path, and a
-        // class by its own name: the file or class itself also goes to
-        // pytest positionally (`pytest_node`).
+    let k = command.contains(" -k ");
+    if runner == Runner::Pytest && k && !filter.contains("::") {
+        // pytest's `-k` matches a module by its file's name, not its path,
+        // and a class by its own name: the file or class itself also goes
+        // to pytest positionally (`pytest_node`), and the run is checked.
         if filter.ends_with(".py") {
             return filter.rsplit('/').next().unwrap_or(filter).to_owned();
         }
@@ -389,12 +392,12 @@ pub fn framework_filter(command: &str, filter: &str) -> String {
     let (Some(head), leaf) = split_node(filter) else {
         return filter.to_owned();
     };
-    if command.contains("-Dtest=") {
+    if runner == Runner::Surefire {
         // Surefire: Class#method (package-qualified class is fine).
         format!("{head}#{}", method(leaf))
-    } else if command.contains("FullyQualifiedName") {
+    } else if runner == Runner::Vstest {
         format!("{head}.{}", method(leaf))
-    } else if command.contains(" -k ") {
+    } else if k {
         // pytest -k: the test's own name; a class (`TestCls::test_a`) is not
         // part of a `-k` word, and a parameter id (spaces, brackets) cannot
         // be one, so its test function selects (the node id, when it
@@ -580,13 +583,17 @@ pub fn go_test_name(name: &str) -> bool {
 /// name, no pattern the user wrote.
 pub fn go_package_selection(sel: &str) -> bool {
     let first = sel.trim_start_matches("./").split('/').next().unwrap_or("");
-    !sel.contains("::") && !sel.starts_with('^') && !go_test_name(first)
+    // A pattern (`(TestA|TestB)`, `.*Foo`) is the user's, not a path.
+    let path = sel
+        .chars()
+        .all(|c| c.is_alphanumeric() || "_-./~".contains(c));
+    path && !sel.contains("::") && !go_test_name(first)
 }
 
 /// A Go selection's test without its package: after the first `::` when
 /// a test name follows (a package path has no `::`; a subtest name may:
 /// `pkg::TestTable/a::b`).
-fn go_test_part(filter: &str) -> &str {
+pub fn go_test_part(filter: &str) -> &str {
     match filter.split_once("::") {
         Some((_, rest)) if go_test_name(rest.split('/').next().unwrap_or("")) => rest,
         _ => filter,
@@ -875,6 +882,24 @@ mod filter_tests {
         assert_eq!(f(k, "test_calc_more.py"), "test_calc_more.py");
         assert_eq!(f(k, "tests.test_calc.TestCalc"), "TestCalc");
         assert_eq!(f(k, "test_add"), "test_add");
+    }
+
+    /// Review of #137: the runner decides the filter. `docker exec -t`
+    /// runs pytest, not Jest; a dotted name is narrowed only for pytest
+    /// (unittest's `-k` matches the whole dotted id); a Go pattern with
+    /// regex characters is no package.
+    #[test]
+    fn the_runner_decides_the_filter() {
+        use super::{Runner, framework_filter as f, runner};
+        let dk = "docker exec -t c pytest -k \"$PROVA_FILTER\"";
+        assert_eq!(runner(dk), Runner::Pytest);
+        assert_eq!(f(dk, "tests/test_calc.py::test_add[1]"), "test_add[1]");
+        let make = "make test ARGS=\"-k $PROVA_FILTER\"";
+        assert_eq!(f(make, "tests.test_x.TestCls"), "tests.test_x.TestCls");
+        let ut = "python -m unittest -k \"$PROVA_FILTER\"";
+        assert_eq!(f(ut, "pkg.mod.Class.test_x"), "pkg.mod.Class.test_x");
+        let go = "go test -run \"$PROVA_FILTER\" ./...";
+        assert_eq!(f(go, "(TestA|TestB)"), r"^\(TestA\|TestB\)$");
     }
 
     /// Round 13 (Java, C#): a parameterized case named as prova shows it

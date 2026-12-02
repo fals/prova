@@ -89,28 +89,32 @@ What follows from the rules above, so it is not a surprise:
   failures, not passes; with no place printed, which of two same-named tests
   a result belongs to can depend on what was printed. Verbose output or the
   native stream `prova adopt` proposes avoids both.
-- **A selection is checked only when it names a test in full**: with its
-  module, file or package (`analysis::tests::x`,
-  `tests/test_calc.py::test_ok`, `example.com/m/pkg::TestParse`), as a Go
-  subtest (`TestTable/x`) or package (`example.com/m/pkg`, which runs every
-  test and needs one of the package's), or as a dotted .NET name
-  (`Calc.CalcTests.Adds`). The selected test, or a test in a selected Rust
-  module (`analysis::tests`, `analysis::`), pytest or .NET class, or
-  Vitest or Jest `describe` block, must have run, not been skipped. A bare
-  name (`parse`) or a file is only the framework's filter and is not
-  checked. A name may leave out the start of its module, package,
-  namespace or path (`tests::x`, `test_calc.py::test_ok`, `pkg::TestParse`,
-  `calc.test.ts::adds`, `CalcTests.Adds`, `Nested.Adds` for a nested
-  class), and then also names a test of that name under a longer path. A
-  `describe` block names the tests whose full name starts with it and
-  ` > `, as `-t` matches them, so a title holding ` > ` counts too; an
-  `it.each` template is selected by its cases' names (`muls 1`). A .NET
-  test named in prose (xUnit `DisplayName`), or with other characters than
-  a dotted name has (a generic's `<T>`), is known by that name: a run that
-  has one is not checked against a dotted selection. Behind a wrapper that
-  hides `go test -run`, a Go package whose path reads like a Vitest file
-  under a test-named directory (`module TestMod`, package `y.ts`) is taken
-  for that file.
+- **A selection is checked only when it names a test or its place**: a
+  test with its module, file or package (`analysis::tests::x`,
+  `tests/test_calc.py::test_ok`, `example.com/m/pkg::TestParse`), a Go
+  subtest (`TestTable/x`), a dotted .NET name (`Calc.CalcTests.Adds`), a
+  Go package (`example.com/m/pkg`: `go test -run` cannot select a package,
+  so every package's tests run), or a pytest file, module or class by its
+  path or printed name (`tests/test_calc.py`, `tests.test_calc.TestCalc`).
+  The selected test, or a test in the selected Rust module
+  (`analysis::tests`, `analysis::`), pytest or .NET class, Go package or
+  pytest file, or Vitest or Jest `describe` block, must have run, not been
+  skipped. A bare name (`parse`) or any other file is only the framework's
+  filter and is not checked. A name may leave out the start of its module,
+  package, namespace or path (`tests::x`, `test_calc.py::test_ok`,
+  `pkg::TestParse`, `calc.test.ts::adds`, `CalcTests.Adds`, `Nested.Adds`
+  for a nested class), and then also names a test of that name under a
+  longer path. A `describe` block names the tests whose full name starts
+  with it and ` > `, as `-t` matches them, so a title holding ` > ` counts
+  too; an `it.each` template is selected by its cases' names (`muls 1`),
+  not by its own (`muls`). A .NET test named in prose (xUnit
+  `DisplayName`), or with other characters than a dotted name has (a
+  generic's `<T>`), is known by that name: a run that has one is not
+  checked against a dotted selection. The runner is read from the select
+  command (`go test -run`, `pytest`, `-t`, `-Dtest=`,
+  `FullyQualifiedName`); behind a wrapper that hides it, a Go package
+  whose path reads like a Vitest file under a test-named directory
+  (`module TestMod`, package `y.ts`) is taken for that file.
 - **Very large outputs take time to record**, in proportion to their
   results (about 15 s for 100,000 passing `go test -v` results, about 1 s
   for 5,000 failing ones; experiments `go-text-ingest` and

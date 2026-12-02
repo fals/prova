@@ -2466,6 +2466,28 @@ fn selection_ran(
                     .is_some_and(|(h, _)| h == pkg || h.ends_with(&format!("/{pkg}")))
         }));
     }
+    // A pytest file, module or class by its path or prova's printed name
+    // (`tests/test_x.py`, `tests.test_x.TestCls`): `-k` gets only its last
+    // part, so one of its own tests must have run.
+    if runner == Runner::Pytest && !sel.contains("::") {
+        let dotted =
+            sel.contains('.') && sel.chars().all(|c| c.is_alphanumeric() || "_.".contains(c));
+        let place = match sel.strip_suffix(".py") {
+            Some(file) => Some(file.replace('/', ".")),
+            None => dotted.then(|| sel.to_owned()),
+        };
+        if let Some(place) = place {
+            return Some(results.iter().any(|(d, o)| {
+                ran(o)
+                    && d.split_once("::")
+                        .is_some_and(|(h, _)| at_parts(h, &place, &["."], &["."]))
+            }));
+        }
+    }
+    // A Go subtest named with `::`, without its package (`TestTable/a::b`):
+    // the part of a name after its package.
+    let go_bare =
+        runner == Runner::Go && sel.contains("::") && crate::config::go_test_part(sel) == sel;
     // The selection's file says Vitest or Jest when the command does not.
     let js = match runner {
         Runner::Js => true,
@@ -2490,7 +2512,13 @@ fn selection_ran(
         if dotted {
             names_dotted(d, sel, deep)
         } else {
-            names_the_selection(d, sel, deep, js)
+            if go_bare {
+                d.split_once("::").is_some_and(|(_, r)| {
+                    names_comparable(&comparable(r), &comparable(sel), deep, false)
+                })
+            } else {
+                names_the_selection(d, sel, deep, js)
+            }
         }
     };
     let itself: Vec<&Outcome> = results
@@ -4605,6 +4633,39 @@ mod selection_tests {
         let nested = [("Calc.CalcTests+Nested.Adds", Passed)];
         assert_eq!(ran("Nested.Adds", &nested), Some(true));
         assert_eq!(ran("ested.Adds", &nested), Some(false));
+    }
+
+    /// Review of #137: a pytest file, module or class by prova's printed
+    /// name is checked (another module's `TestCls` ran for `-k TestCls`),
+    /// and a Go subtest named with `::` may come without its package.
+    #[test]
+    fn a_pytest_place_and_a_bare_go_subtest_are_checked() {
+        use Outcome::Passed;
+        use Runner::{Go, Pytest};
+        let other = [("tests.other.TestCls::test_a", Passed)];
+        let mine = [("tests.test_x.TestCls::test_a", Passed)];
+        assert_eq!(
+            ran_with(Pytest, "tests.test_x.TestCls", &other),
+            Some(false)
+        );
+        assert_eq!(ran_with(Pytest, "tests.test_x.TestCls", &mine), Some(true));
+        assert_eq!(ran_with(Pytest, "tests.test_x", &mine), Some(true));
+        assert_eq!(ran_with(Pytest, "tests/test_x.py", &mine), Some(true));
+        assert_eq!(ran_with(Pytest, "test_x.py", &mine), Some(true));
+        assert_eq!(ran_with(Pytest, "tests/test_x.py", &other), Some(false));
+        assert_eq!(ran_with(Pytest, "test_add", &mine), None);
+        // `-k test_skiponly.py` also ran another directory's file.
+        let skip = [
+            ("tests.test_skiponly::t", Outcome::Skipped),
+            ("other2.test_skiponly::t", Passed),
+        ];
+        assert_eq!(
+            ran_with(Pytest, "tests/test_skiponly.py", &skip),
+            Some(false)
+        );
+        let sub = [("example.com/gp/a::TestTable/a::b", Passed)];
+        assert_eq!(ran_with(Go, "TestTable/a::b", &sub), Some(true));
+        assert_eq!(ran_with(Go, "TestTable/a::c", &sub), Some(false));
     }
 
     /// Issue #89: busy over the window, but the CPU was used earlier in it.
