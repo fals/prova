@@ -2288,13 +2288,14 @@ fn comparable(name: &str) -> String {
 }
 
 /// `display` against `sel`, both as `comparable` names: the selected test
-/// itself, one of its subtests, or one of its parameterized cases. A
+/// itself, one of its subtests, one of its parameterized cases, or a test
+/// under a selected module or class (issue #133: `analysis::tests`). A
 /// pytest selection that gives only the end of the module path
 /// (`test_calc.py::test_ok`) names the module's tail.
 fn names_comparable(display: &str, sel: &str) -> bool {
     let whole = |d: &str, s: &str| {
         d == s
-            || ["/", "[", "("]
+            || ["/", "[", "(", "::"]
                 .iter()
                 .any(|p| d.strip_prefix(s).is_some_and(|r| r.starts_with(p)))
     };
@@ -4069,6 +4070,31 @@ mod selection_tests {
             "src/a.test.js::math > ops > adds"
         ));
         assert!(in_selection("m::TestTable", "m::TestTable/x"));
+    }
+
+    /// Issue #133: `--select analysis::tests` ran the 23 tests of that
+    /// module and the run said the selected test did not run.
+    #[test]
+    fn a_module_selection_names_the_tests_under_it() {
+        let t = "analysis::tests::usual_time";
+        assert!(names_the_selection(t, "analysis::tests"));
+        assert!(names_the_selection(t, "analysis"));
+        assert!(in_selection(t, "analysis::tests"));
+        // A pytest class names its methods.
+        let m = "tests.test_calc::TestCalc::test_ok";
+        assert!(names_the_selection(m, "tests/test_calc.py::TestCalc"));
+        assert!(in_selection(m, "tests/test_calc.py::TestCalc"));
+        assert!(!names_the_selection(
+            "tests.test_calc::TestCalcMore::test_ok",
+            "tests/test_calc.py::TestCalc"
+        ));
+        // A longer name is another module, not one under it.
+        assert!(!names_the_selection(
+            "analysis::tests_more::x",
+            "analysis::tests"
+        ));
+        assert!(!names_the_selection("analysis::testsx", "analysis::tests"));
+        assert!(!in_selection("analysis::tests_more::x", "analysis::tests"));
     }
 
     /// Issue #89: busy over the window, but the CPU was used earlier in it.
