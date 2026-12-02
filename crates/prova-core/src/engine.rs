@@ -2322,12 +2322,12 @@ fn js_test(sel: &str) -> bool {
 }
 
 /// Whether `sel` is in `name` as whole parts: where a part starts (at the
-/// start or after `sep`) and where one ends (at the end or before one of
-/// `after`).
-fn at_parts(name: &str, sel: &str, sep: &str, after: &[&str]) -> bool {
+/// start or after one of `seps`) and where one ends (at the end or before
+/// one of `after`).
+fn at_parts(name: &str, sel: &str, seps: &[&str], after: &[&str]) -> bool {
     name.match_indices(sel).any(|(i, _)| {
         let rest = &name[i + sel.len()..];
-        (i == 0 || name[..i].ends_with(sep))
+        (i == 0 || seps.iter().any(|p| name[..i].ends_with(p)))
             && (rest.is_empty() || after.iter().any(|p| rest.starts_with(p)))
     })
 }
@@ -2343,8 +2343,8 @@ fn names_comparable(display: &str, sel: &str, deep: bool, js: bool) -> bool {
     let module = sel.strip_suffix("::");
     if module_path(display) && module_path(module.unwrap_or(sel)) {
         return match module {
-            Some(m) => deep && at_parts(display, m, "::", &["::"]),
-            None => at_parts(display, sel, "::", if deep { &["::"] } else { &[] }),
+            Some(m) => deep && at_parts(display, m, &["::"], &["::"]),
+            None => at_parts(display, sel, &["::"], if deep { &["::"] } else { &[] }),
         };
     }
     if module.is_some() {
@@ -2388,7 +2388,7 @@ fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
         && !s.contains('[')
     {
         let head = d.split("::").next().unwrap_or_default();
-        return at_parts(head, &s.replace("::", "."), ".", &["."]);
+        return at_parts(head, &s.replace("::", "."), &["."], &["."]);
     }
     // A selection without a package or file (`TestTable/x`) names the
     // part of the display after it.
@@ -2425,9 +2425,14 @@ fn names_dotted(display: &str, sel: &str, deep: bool) -> bool {
     }
     let ((name, case), (sel_name, sel_case)) = (split(display), split(sel));
     if !sel_case.is_empty() {
-        return case == sel_case && at_parts(name, sel_name, ".", &[]);
+        return case == sel_case && at_parts(name, sel_name, &[".", "+"], &[]);
     }
-    at_parts(name, sel_name, ".", if deep { &[".", "+"] } else { &[] })
+    at_parts(
+        name,
+        sel_name,
+        &[".", "+"],
+        if deep { &[".", "+"] } else { &[] },
+    )
 }
 
 /// Whether the test a selection names in full ran: `None` for a bare name,
@@ -2437,6 +2442,14 @@ fn names_dotted(display: &str, sel: &str, deep: bool) -> bool {
 fn selection_ran(sel: &str, results: &[(String, Outcome)]) -> Option<bool> {
     let dotted = dotted_selection(sel, results);
     if !(sel.contains("::") || go_subtest_selection(sel) || dotted) {
+        return None;
+    }
+    // A file that ran (`TestUtils/calc.test.ts`) is the framework's filter
+    // too, though its directory is named like a Go test.
+    if results
+        .iter()
+        .any(|(d, _)| d.split_once("::").is_some_and(|(file, _)| file == sel))
+    {
         return None;
     }
     let names = |d: &str, deep: bool| {
@@ -4511,6 +4524,18 @@ mod selection_tests {
         let dirs = [("Examples/demo.test.ts::adds", Passed)];
         assert_eq!(ran("Examples/demo.test.ts", &dirs), None);
         assert_eq!(ran("Testing/x", &dirs), None);
+    }
+
+    /// Review of candidate 7: a JS file under a directory named like a Go
+    /// test is a file, and a .NET name may start at a nested class.
+    #[test]
+    fn a_file_or_nested_class_selection_is_what_ran() {
+        use Outcome::Passed;
+        let js = [("TestUtils/calc.test.ts::adds", Passed)];
+        assert_eq!(ran("TestUtils/calc.test.ts", &js), None);
+        let nested = [("Calc.CalcTests+Nested.Adds", Passed)];
+        assert_eq!(ran("Nested.Adds", &nested), Some(true));
+        assert_eq!(ran("ested.Adds", &nested), Some(false));
     }
 
     /// Issue #89: busy over the window, but the CPU was used earlier in it.
