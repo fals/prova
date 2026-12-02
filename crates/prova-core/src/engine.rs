@@ -1399,7 +1399,8 @@ fn observe_child(
                 .filter(|(k, _)| !sup.superseded.contains(*k))
                 .map(|(k, o)| (key_display(k).to_owned(), *o))
                 .collect();
-            if selection_ran(sel, &results) == Some(false) {
+            let runner = crate::config::runner(&spec.command.raw());
+            if selection_ran(sel, &results, runner) == Some(false) {
                 let mut others: Vec<String> = results
                     .into_iter()
                     .filter(|(_, o)| *o != Outcome::Skipped)
@@ -2268,16 +2269,9 @@ fn all_failures_quarantined(
 /// A bare Go subtest selection (`TestTable/x`): a test function, then a
 /// subtest. A path (`tests/test_calc.py`) is a file, not a subtest.
 fn go_subtest_selection(sel: &str) -> bool {
-    let first = sel.split('/').next().unwrap_or("");
-    // Go names a test `Test` and then no lowercase letter (`TestFiles`,
-    // `Test_x`): `Tests/a.test.ts` is a directory, `TestFiles/a.go` a
-    // subtest named like a file.
-    sel.contains('/')
-        && ["Test", "Example", "Fuzz", "Benchmark"].iter().any(|p| {
-            first
-                .strip_prefix(p)
-                .is_some_and(|r| !r.starts_with(|c: char| c.is_lowercase()))
-        })
+    // `Tests/a.test.ts` is a directory, `TestFiles/a.go` a subtest named
+    // like a file.
+    sel.contains('/') && crate::config::go_test_name(sel.split('/').next().unwrap_or(""))
 }
 
 /// A test name the way frameworks compare them: Go writes spaces in a
@@ -2321,6 +2315,13 @@ fn js_test(sel: &str) -> bool {
         .is_some_and(|(file, _)| JS_FILES.iter().any(|e| file.ends_with(e)))
 }
 
+/// A Vitest or Jest file as the selection (`TestUtils/calc.test.ts`), not
+/// a Go package named like one when the command runs `go test`.
+fn js_file_selection(sel: &str, runner: crate::config::Runner) -> bool {
+    use crate::config::Runner;
+    matches!(runner, Runner::Js | Runner::Other) && JS_FILES.iter().any(|e| sel.ends_with(e))
+}
+
 /// Whether `sel` is in `name` as whole parts: where a part starts (at the
 /// start or after one of `seps`) and where one ends (at the end or before
 /// one of `after`).
@@ -2350,7 +2351,15 @@ fn names_comparable(display: &str, sel: &str, deep: bool, js: bool) -> bool {
     if module.is_some() {
         return false;
     }
-    let after: &[&str] = if js { &[] } else { &["/", "[", "("] };
+    // A Vitest or Jest name is free text: `/`, `[` and `(` in it are not
+    // subtests or cases; a `describe` block names the tests whose full
+    // name starts with it and ` > ` (`comparable` wrote it `_>_`), as `-t`
+    // matches them.
+    let after: &[&str] = match (js, deep) {
+        (true, false) => &[],
+        (true, true) => &["_>_"],
+        (false, _) => &["/", "[", "("],
+    };
     let whole = |d: &str, s: &str| {
         d == s
             || after
@@ -2362,7 +2371,8 @@ fn names_comparable(display: &str, sel: &str, deep: bool, js: bool) -> bool {
     }
     match (display.split_once("::"), sel.split_once("::")) {
         (Some((dh, dr)), Some((sh, sr))) if !sh.contains('/') => {
-            (dh == sh || dh.ends_with(&format!(".{sh}"))) && whole(dr, sr)
+            (dh == sh || dh.ends_with(&format!(".{sh}")) || dh.ends_with(&format!("/{sh}")))
+                && whole(dr, sr)
         }
         _ => false,
     }
@@ -2373,8 +2383,8 @@ fn names_comparable(display: &str, sel: &str, deep: bool, js: bool) -> bool {
 /// in a selected module or class. A parent that ran is not its subtest: a
 /// subtest that does not exist leaves only the parent (round 17:
 /// `TestTable/x` passed on the parent alone).
-fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
-    let (d, s, js) = (comparable(display), comparable(sel), js_test(sel));
+fn names_the_selection(display: &str, sel: &str, deep: bool, js: bool) -> bool {
+    let (d, s) = (comparable(display), comparable(sel));
     if names_comparable(&d, &s, deep, js) {
         return true;
     }
@@ -2439,7 +2449,29 @@ fn names_dotted(display: &str, sel: &str, deep: bool) -> bool {
 /// which is only the framework's own filter. A test that has the selected
 /// name, ran or skipped, is the one selected: a module or class of the
 /// same name does not stand in for it. A skipped test did not run.
-fn selection_ran(sel: &str, results: &[(String, Outcome)]) -> Option<bool> {
+fn selection_ran(
+    sel: &str,
+    results: &[(String, Outcome)],
+    runner: crate::config::Runner,
+) -> Option<bool> {
+    use crate::config::Runner;
+    let ran = |o: &Outcome| *o != Outcome::Skipped;
+    // A Go package (`example.com/m/pkg`, `./pkg`, or the end of its path):
+    // one of its tests must have run.
+    if runner == Runner::Go && crate::config::go_package_selection(sel) {
+        let pkg = sel.trim_start_matches("./");
+        return Some(results.iter().any(|(d, o)| {
+            ran(o)
+                && d.split_once("::")
+                    .is_some_and(|(h, _)| h == pkg || h.ends_with(&format!("/{pkg}")))
+        }));
+    }
+    // The selection's file says Vitest or Jest when the command does not.
+    let js = match runner {
+        Runner::Js => true,
+        Runner::Other => js_test(sel),
+        _ => false,
+    };
     let dotted = dotted_selection(sel, results);
     if !(sel.contains("::") || go_subtest_selection(sel) || dotted) {
         return None;
@@ -2447,7 +2479,7 @@ fn selection_ran(sel: &str, results: &[(String, Outcome)]) -> Option<bool> {
     // A Vitest or Jest file that ran (`TestUtils/calc.test.ts`) is the
     // framework's filter too, though its directory is named like a Go test;
     // a Go package path never ends like a file (`TestMod/y`).
-    if JS_FILES.iter().any(|e| sel.ends_with(e))
+    if js_file_selection(sel, runner)
         && results
             .iter()
             .any(|(d, _)| d.split_once("::").is_some_and(|(file, _)| file == sel))
@@ -2458,10 +2490,9 @@ fn selection_ran(sel: &str, results: &[(String, Outcome)]) -> Option<bool> {
         if dotted {
             names_dotted(d, sel, deep)
         } else {
-            names_the_selection(d, sel, deep)
+            names_the_selection(d, sel, deep, js)
         }
     };
-    let ran = |o: &Outcome| *o != Outcome::Skipped;
     let itself: Vec<&Outcome> = results
         .iter()
         .filter(|(d, _)| names(d, false))
@@ -2485,7 +2516,7 @@ fn in_selection(t: &str, sel: &str) -> bool {
         return names_dotted(t, sel, true);
     }
     if sel.contains("::") && t.contains("::") {
-        return names_the_selection(&t.to_lowercase(), &sel.to_lowercase(), true)
+        return names_the_selection(&t.to_lowercase(), &sel.to_lowercase(), true, js_test(sel))
             || parent(&td, &sd);
     }
     // A file as the selection (`test_fixtures.py`, `tests/test_fixtures.py`):
@@ -4153,13 +4184,22 @@ mod xml_report_tests {
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{in_selection, names_the_selection, selection_ran};
+    use super::{in_selection, selection_ran};
+    use crate::config::Runner;
     use crate::model::Outcome;
 
+    fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
+        super::names_the_selection(display, sel, deep, super::js_test(sel))
+    }
+
     fn ran(sel: &str, results: &[(&str, Outcome)]) -> Option<bool> {
+        ran_with(Runner::Other, sel, results)
+    }
+
+    fn ran_with(runner: Runner, sel: &str, results: &[(&str, Outcome)]) -> Option<bool> {
         let r: Vec<(String, Outcome)> =
             results.iter().map(|(d, o)| ((*d).to_owned(), *o)).collect();
-        selection_ran(sel, &r)
+        selection_ran(sel, &r, runner)
     }
 
     /// Round 17: pytest prints a node id (`tests/test_calc.py::test_ok`);
@@ -4369,15 +4409,39 @@ mod selection_tests {
         ));
     }
 
-    /// RC 0.3.5: prova keeps a Vitest or Jest name flat (`Calc > adds`),
-    /// so a `describe` block cannot be told from a title holding ` > `
-    /// (`it("Fake > title")` passed a selected block `Fake` that does
-    /// not exist): a block is not a test the selection can name.
+    /// Issue #137: a `describe` block names the tests whose full name
+    /// starts with it, as Vitest's and Jest's own `-t` matches them (a
+    /// title holding ` > ` is matched by `-t` the same way); a Go package
+    /// names its tests; a pytest module named like a TypeScript file is
+    /// pytest's when the command runs pytest.
     #[test]
-    fn a_describe_block_is_not_told_from_a_title() {
+    fn a_block_or_package_names_its_tests() {
         use Outcome::Passed;
-        let r = [("src/d.test.ts::Fake > title", Passed)];
-        assert_eq!(ran("src/d.test.ts::Fake", &r), Some(false));
+        use Runner::{Go, Js, Pytest};
+        let r = [
+            ("src/calc.test.ts::Calc > adds", Passed),
+            ("src/calc.test.ts::CalcMore > muls", Passed),
+        ];
+        assert_eq!(ran_with(Js, "src/calc.test.ts::Calc", &r), Some(true));
+        assert_eq!(ran_with(Js, "src/calc.test.ts::Cal", &r), Some(false));
+        assert_eq!(ran_with(Js, "calc.test.ts::Calc", &r), Some(true));
+        let go = [
+            ("example.com/gp/a::TestTable", Passed),
+            ("example.com/gp/b::TestX", Passed),
+        ];
+        assert_eq!(ran_with(Go, "example.com/gp/a", &go), Some(true));
+        assert_eq!(ran_with(Go, "./a", &go), Some(true));
+        assert_eq!(ran_with(Go, "example.com/gp/zz", &go), Some(false));
+        assert_eq!(ran_with(Go, "a::TestTable", &go), Some(true));
+        assert_eq!(ran_with(Go, "b::TestTable", &go), Some(false));
+        assert_eq!(ran_with(Go, "TestTable", &go), None);
+        let sub = [("example.com/gp/a::TestTable/a::b", Passed)];
+        assert_eq!(
+            ran_with(Go, "example.com/gp/a::TestTable/a::b", &sub),
+            Some(true)
+        );
+        let py = [("tests.ts::test_p[1]", Passed)];
+        assert_eq!(ran_with(Pytest, "tests.ts::test_p", &py), Some(true));
     }
 
     /// RC 0.3.5: `::` in a .NET theory's argument turned the check off.
