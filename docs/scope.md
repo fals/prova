@@ -100,6 +100,8 @@ What follows from the rules above, so it is not a surprise:
   then also names a test of that name under a longer path. A Vitest or Jest
   `describe` block is not a test prova can tell from a title holding ` > `:
   select its tests, or the block by its bare name.
+  A .NET test named in prose (xUnit `DisplayName`) is known by that name:
+  a run that has one is not checked against a dotted selection.
 - **Very large outputs take time to record**, in proportion to their
   results (about 15 s for 100,000 passing `go test -v` results, about 1 s
   for 5,000 failing ones; experiments `go-text-ingest` and

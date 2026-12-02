@@ -2376,27 +2376,24 @@ fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
             .is_some_and(|(_, r)| names_comparable(r, &s, deep))
 }
 
-/// Whether a display name is of a Vitest or Jest test (`src/a.test.ts::x`).
+/// Whether a display name is of a Vitest or Jest test: a file path
+/// (`src/a.test.ts::x`, `calc.test.ts::x`), not a pytest module whose name
+/// ends like one (`tests.ts::test_p`).
 fn js_test(display: &str) -> bool {
     display.split_once("::").is_some_and(|(file, _)| {
         [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
             .iter()
             .any(|e| file.ends_with(e))
+            && (file.contains('/') || file.contains(".test.") || file.contains(".spec."))
     })
 }
 
 /// A .NET name is dotted (`Calc.CalcTests.Adds`, a nested class with `+`,
-/// a case `Param(x: 1)`), unlike a file (`Calc.cs`).
+/// a case `Param(x: 1)`). A method may be named like a file extension
+/// (`Tests.rs`).
 fn dotted_name(sel: &str) -> bool {
     let (name, case) = sel.find('(').map_or((sel, ""), |i| sel.split_at(i));
-    let file = name.rsplit_once('.').is_some_and(|(_, ext)| {
-        [
-            "cs", "fs", "vb", "java", "kt", "py", "js", "ts", "go", "rs", "rb",
-        ]
-        .contains(&ext)
-    });
     name.contains('.')
-        && !file
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || "_.+".contains(c))
@@ -4425,8 +4422,8 @@ mod selection_tests {
         let nested = [("Calc.CalcTests+Nested.Adds", Passed)];
         assert_eq!(ran("Calc.CalcTests", &nested), Some(true));
         let dotnet = [("Calc.CalcTests.Adds", Passed)];
-        assert_eq!(ran("Calc.cs", &dotnet), None);
-        assert_eq!(ran("CalcTest.java", &dotnet), None);
+        // A file is no .NET test: nothing could have run for it.
+        assert_eq!(ran("Calc.cs", &dotnet), Some(false));
         let case = [("Calc.CalcTests.Param(x: 2)", Passed)];
         assert_eq!(ran("Calc.CalcTests.Param(x: 1)", &case), Some(false));
         assert_eq!(ran("Calc.CalcTests.Param(x: 2)", &case), Some(true));
@@ -4446,6 +4443,20 @@ mod selection_tests {
             "Calc.CalcTests.Adds"
         ));
         assert!(in_selection("Calc.CalcTests.Adds", "Calc.CalcTests"));
+    }
+
+    /// Candidate 3's probe: a pytest module `tests/ts.py` read as a
+    /// TypeScript file, and a .NET method `rs` read as a Rust file.
+    #[test]
+    fn a_module_or_method_named_like_a_file_is_not_one() {
+        use Outcome::Passed;
+        let py = [("tests.ts::test_p[1]", Passed)];
+        assert_eq!(ran("tests/ts.py::test_p", &py), Some(true));
+        let dotnet = [("Calc3.Tests.rs_slow", Passed)];
+        assert_eq!(ran("Calc3.Tests.rs", &dotnet), Some(false));
+        // A Vitest file at the root still keeps its names free text.
+        let js = [("calc.test.ts::adds[x]", Passed)];
+        assert_eq!(ran("calc.test.ts::adds", &js), Some(false));
     }
 
     /// Issue #89: busy over the window, but the CPU was used earlier in it.
