@@ -170,3 +170,38 @@ fn verify_names_a_filter_that_reached_nothing() {
     assert!(out.contains("did not reach the framework"), "{out}");
     assert!(!out.contains("raise the level"), "{out}");
 }
+
+/// RC 0.3.6 probe: `tests/test_api.py` after the file became the package
+/// `tests/test_api/`. `-k test_api.py` ran the package's own `test_api.py`,
+/// and prova passed the selection. The lines are pytest 9.2's own output
+/// for that run (`python -m pytest -v -rfE -k test_api.py`).
+#[test]
+fn a_pytest_file_selection_is_not_passed_by_a_package_of_its_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = workspace("pyfilepkg");
+    let fake = d.join("pytest");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\n{WORK_SH}cat <<'OUT'\n\
+============================= test session starts ==============================\n\
+platform linux -- Python 3.15.2, pytest-9.2.0, pluggy-1.7.0\n\
+cachedir: .pytest_cache\n\
+rootdir: {}\n\
+collecting ... collected 3 items / 2 deselected / 1 selected\n\
+\n\
+tests/test_api/test_api.py::test_get PASSED                              [100%]\n\
+\n\
+======================= 1 passed, 2 deselected in 0.01s ========================\n\
+OUT\n",
+            d.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    suite(&d, "py", "./pytest -v -rfE -k {filter}");
+    let o = prova(&d, &["run", "py", "--select", "tests/test_api.py"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+}

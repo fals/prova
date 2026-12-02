@@ -2472,14 +2472,29 @@ fn selection_ran(
     if runner == Runner::Pytest && !sel.contains("::") {
         let dotted =
             sel.contains('.') && sel.chars().all(|c| c.is_alphanumeric() || "_.".contains(c));
-        let place = match sel.strip_suffix(".py") {
-            Some(file) => Some(file.replace('/', ".")),
-            None => dotted.then(|| sel.to_owned()),
-        };
+        let file = sel
+            .strip_suffix(".py")
+            .map(|f| f.trim_start_matches("./").replace('/', "."));
+        let place = file.clone().or_else(|| dotted.then(|| sel.to_owned()));
         if let Some(place) = place {
+            // A file's module holds classes (`Test*`, CapWords), not the
+            // modules of a package named like it (`tests/test_api/`).
+            let in_file = |h: &str| {
+                h.match_indices(place.as_str()).any(|(i, _)| {
+                    let rest = &h[i + place.len()..];
+                    (i == 0 || h[..i].ends_with('.'))
+                        && (rest.is_empty()
+                            || rest
+                                .strip_prefix('.')
+                                .is_some_and(|c| c.starts_with(char::is_uppercase)))
+                })
+            };
             return Some(results.iter().any(|(d, o)| {
                 ran(o)
                     && d.split_once("::").is_some_and(|(h, t)| {
+                        if file.is_some() {
+                            return in_file(h);
+                        }
                         // The module or class, or the test written dotted
                         // (`tests.test_x.test_func`) and its cases.
                         at_parts(h, &place, &["."], &["."])
@@ -4680,6 +4695,30 @@ mod selection_tests {
         let sub = [("example.com/gp/a::TestTable/a::b", Passed)];
         assert_eq!(ran_with(Go, "TestTable/a::b", &sub), Some(true));
         assert_eq!(ran_with(Go, "TestTable/a::c", &sub), Some(false));
+    }
+
+    /// RC 0.3.6 probe: `tests/test_api.py` (split into the package
+    /// `tests/test_api/`) passed on `-k test_api.py` running the package's
+    /// own `test_api.py`. A file's module holds classes, not modules.
+    #[test]
+    fn a_pytest_file_is_not_a_package_of_its_name() {
+        use Outcome::Passed;
+        use Runner::Pytest;
+        let pkg = [("tests.test_api.test_api::test_get", Passed)];
+        assert_eq!(ran_with(Pytest, "tests/test_api.py", &pkg), Some(false));
+        assert_eq!(ran_with(Pytest, "test_api.py", &pkg), Some(true));
+        let class = [("tests.test_api.TestGet.TestNested::test_ok", Passed)];
+        assert_eq!(ran_with(Pytest, "tests/test_api.py", &class), Some(true));
+        assert_eq!(ran_with(Pytest, "./tests/test_api.py", &class), Some(true));
+        // Known by its capital: a lowercase class is not one, and a
+        // capitalised module of a package of the file's name is taken for
+        // one (docs/scope.md).
+        let lower = [("tests.test_api.apiTests::test_ok", Passed)];
+        assert_eq!(ran_with(Pytest, "tests/test_api.py", &lower), Some(false));
+        let upper = [("tests.test_api.TestFoo::test_ok", Passed)];
+        assert_eq!(ran_with(Pytest, "tests/test_api.py", &upper), Some(true));
+        // A package by its dotted name names its modules.
+        assert_eq!(ran_with(Pytest, "tests.test_api", &pkg), Some(true));
     }
 
     /// Issue #89: busy over the window, but the CPU was used earlier in it.
