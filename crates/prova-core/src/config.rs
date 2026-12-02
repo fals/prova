@@ -310,29 +310,50 @@ pub enum Runner {
     Other,
 }
 
-/// Whether a command calls one of `programs` (`pytest`, `venv/bin/pytest`,
-/// `python -m pytest`, `npx jest`, inside a wrapper's quoted argument too),
-/// not a word that holds its name (`cd pytest-plugin`, `test:pytest`).
-fn calls(command: &str, programs: &[&str]) -> bool {
+/// A command line's words, cut at whitespace, quotes and shell operators
+/// (a wrapper's quoted argument is cut too).
+fn loose_words(command: &str) -> impl Iterator<Item = &str> {
     command
         .split(|c: char| c.is_whitespace() || "\"';&|()".contains(c))
-        .any(|w| w.rsplit('/').next().is_some_and(|p| programs.contains(&p)))
+        .filter(|w| !w.is_empty())
+}
+
+/// Whether a command calls pytest as a program (`pytest`, `venv/bin/pytest`,
+/// `python -m pytest`, inside a wrapper's quoted argument too), not a word
+/// that holds its name (`cd pytest-plugin`, `test:pytest`).
+fn calls_pytest(command: &str) -> bool {
+    loose_words(command).any(|w| matches!(w.rsplit('/').next(), Some("pytest" | "py.test")))
+}
+
+/// Whether the filter is given to one of `options` (`-t "$PROVA_FILTER"`,
+/// `--testNamePattern=$PROVA_FILTER`): docker's own `-t` is followed by
+/// something else.
+fn filter_option(command: &str, options: &[&str]) -> bool {
+    let words: Vec<&str> = loose_words(command).collect();
+    words.iter().enumerate().any(|(i, w)| {
+        options.iter().any(|o| {
+            // `-t X`, `--opt=X`, `--opt="X"` (cut at the quote).
+            let value = match w.strip_prefix(o) {
+                Some("") | Some("=") => words.get(i + 1).copied(),
+                Some(r) => r.strip_prefix('='),
+                None => None,
+            };
+            value.is_some_and(|v| v.contains("PROVA_FILTER"))
+        })
+    })
 }
 
 pub fn runner(command: &str) -> Runner {
-    let name_pattern = command.contains(" -t ") || command.contains("--testNamePattern");
     if command.contains(" -run ") || command.contains(" -run=") {
         Runner::Go
     } else if command.contains("FullyQualifiedName") {
         Runner::Vstest
-    } else if name_pattern && calls(command, &["jest", "vitest"]) {
-        // Before pytest: `jest --roots pytest -t ...` runs Jest.
+    } else if filter_option(command, &["-t", "--testNamePattern"]) {
+        // pytest has no `-t`: `jest --roots pytest -t ...`, `npm test --
+        // -t ...` run Jest; `docker exec -t c pytest -k ...` runs pytest.
         Runner::Js
-    } else if calls(command, &["pytest", "py.test"]) {
-        // Before `-t` alone: `docker exec -t c pytest -k ...` runs pytest.
+    } else if calls_pytest(command) {
         Runner::Pytest
-    } else if name_pattern {
-        Runner::Js
     } else if command.contains("-Dtest=") {
         Runner::Surefire
     } else {
@@ -928,6 +949,21 @@ mod filter_tests {
         let roots = "npx jest --ci --roots pytest -t \"$PROVA_FILTER\"";
         assert_eq!(runner(roots), Runner::Js);
         assert_eq!(runner("docker exec -t c pytest -k x"), Runner::Pytest);
+        // The option the filter is given to says it: Jest behind `npm
+        // test`, and docker's own `-t` before pytest.
+        let npm = "npm test -- --roots pytest -t \"$PROVA_FILTER\"";
+        assert_eq!(runner(npm), Runner::Js);
+        let dk =
+            "docker run -t -v \"$PWD\":/jest -w /jest img python -m pytest -k \"$PROVA_FILTER\"";
+        assert_eq!(runner(dk), Runner::Pytest);
+        assert_eq!(
+            runner("docker run -t img pytest \"$PROVA_FILTER\""),
+            Runner::Pytest
+        );
+        assert_eq!(
+            runner("npx jest --testNamePattern=\"$PROVA_FILTER\""),
+            Runner::Js
+        );
     }
 
     /// Round 13 (Java, C#): a parameterized case named as prova shows it
