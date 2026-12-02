@@ -2312,7 +2312,7 @@ fn module_path(name: &str) -> bool {
 /// `analysis::tests`). A pytest
 /// selection that gives only the end of the module path
 /// (`test_calc.py::test_ok`) names the module's tail.
-fn names_comparable(display: &str, sel: &str, deep: bool) -> bool {
+fn names_comparable(display: &str, sel: &str, deep: bool, js: bool) -> bool {
     // A module named with its separator (`engine::`) names its tests only.
     if let Some(module) = sel.strip_suffix("::") {
         return deep && module_path(module) && display.starts_with(sel);
@@ -2321,7 +2321,7 @@ fn names_comparable(display: &str, sel: &str, deep: bool) -> bool {
     // Go subtests or parameterized cases, and prova keeps it flat
     // (`Calc > adds`), so a `describe` block cannot be told from a title
     // that holds ` > `.
-    let after: &[&str] = match (js_test(display), deep && module_path(sel)) {
+    let after: &[&str] = match (js, deep && module_path(sel)) {
         (true, _) => &[],
         (false, false) => &["/", "[", "("],
         (false, true) => &["/", "[", "(", "::"],
@@ -2349,8 +2349,8 @@ fn names_comparable(display: &str, sel: &str, deep: bool) -> bool {
 /// not its subtest: a subtest that does not exist leaves only the parent
 /// (round 17: `TestTable/x` passed on the parent alone).
 fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
-    let (d, s) = (comparable(display), comparable(sel));
-    if names_comparable(&d, &s, deep) {
+    let (d, s, js) = (comparable(display), comparable(sel), js_test(sel));
+    if names_comparable(&d, &s, deep, js) {
         return true;
     }
     // A pytest node id that ends at a class (`tests/test_calc.py::TestCalc`)
@@ -2373,18 +2373,17 @@ fn names_the_selection(display: &str, sel: &str, deep: bool) -> bool {
     // part of the display after it.
     !s.contains("::")
         && d.split_once("::")
-            .is_some_and(|(_, r)| names_comparable(r, &s, deep))
+            .is_some_and(|(_, r)| names_comparable(r, &s, deep, js))
 }
 
-/// Whether a display name is of a Vitest or Jest test: a file path
-/// (`src/a.test.ts::x`, `calc.test.ts::x`), not a pytest module whose name
-/// ends like one (`tests.ts::test_p`).
-fn js_test(display: &str) -> bool {
-    display.split_once("::").is_some_and(|(file, _)| {
+/// Whether a selection names a Vitest or Jest test: by its file
+/// (`src/a.test.ts::x`, `checks.ts::x`). The test's own name cannot say:
+/// a pytest module may be named like one (`tests.test.ts::test_p`).
+fn js_test(sel: &str) -> bool {
+    sel.split_once("::").is_some_and(|(file, _)| {
         [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".mts", ".cts"]
             .iter()
             .any(|e| file.ends_with(e))
-            && (file.contains('/') || file.contains(".test.") || file.contains(".spec."))
     })
 }
 
@@ -2465,7 +2464,7 @@ fn in_selection(t: &str, sel: &str) -> bool {
     }
     if sel.contains("::") && t.contains("::") {
         return names_the_selection(t, sel, true)
-            || names_comparable(&td, &sd, true)
+            || names_comparable(&td, &sd, true, js_test(sel))
             || parent(&td, &sd);
     }
     // A file as the selection (`test_fixtures.py`, `tests/test_fixtures.py`):
@@ -4454,6 +4453,14 @@ mod selection_tests {
         assert_eq!(ran("tests/ts.py::test_p", &py), Some(true));
         let dotnet = [("Calc3.Tests.rs_slow", Passed)];
         assert_eq!(ran("Calc3.Tests.rs", &dotnet), Some(false));
+        let pkg = [("tests.test.ts::test_p[1]", Passed)];
+        assert_eq!(ran("tests/test/ts.py::test_p", &pkg), Some(true));
+        let root = [
+            ("checks.ts::adds[x]", Passed),
+            ("checks.ts::subs(x)", Passed),
+        ];
+        assert_eq!(ran("checks.ts::adds", &root), Some(false));
+        assert_eq!(ran("checks.ts::subs", &root), Some(false));
         // A Vitest file at the root still keeps its names free text.
         let js = [("calc.test.ts::adds[x]", Passed)];
         assert_eq!(ran("calc.test.ts::adds", &js), Some(false));
