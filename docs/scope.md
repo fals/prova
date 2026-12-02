@@ -100,9 +100,14 @@ What follows from the rules above, so it is not a surprise:
   The selected test, or a test in the selected Rust module
   (`analysis::tests`, `analysis::`), pytest or .NET class, Go package or
   pytest file, or Vitest or Jest `describe` block, must have run, not been
-  skipped. A bare name (`parse`) or any other file is only the framework's
-  filter and is not checked. A name may leave out the start of its module,
-  package, namespace or path (`tests::x`, `test_calc.py::test_ok`,
+  skipped. A pytest file names its tests and the classes in it, known by
+  a capital (pytest's `Test*`): a lowercase class is not counted, and in a
+  package named like the file, a module whose own name and package names
+  are all capitalised (`Integration/TestSvc.py`) is taken for a class. A
+  file from `./` is the one at the rootdir. A bare name (`parse`) or any
+  other file is only the framework's filter and is not checked. A name
+  may leave out the start of its module, package, namespace or path
+  (`tests::x`, `test_calc.py::test_ok`,
   `pkg::TestParse`, `calc.test.ts::adds`, `CalcTests.Adds`, `Nested.Adds`
   for a nested class), and then also names a test of that name under a
   longer path. A `describe` block names the tests whose full name starts
