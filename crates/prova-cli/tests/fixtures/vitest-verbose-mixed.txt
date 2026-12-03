@@ -1,0 +1,13 @@
+ ↓ src/off.test.ts > a
+ ✓ src/calc.test.ts > Calc > adds 1ms
+ ✓ src/calc.test.ts > Calc > subs 0ms
+ ✓ src/calc.test.ts > CalcMore > muls 0ms
+ ✓ src/calc.test.ts > x_slow 0ms
+ ✓ src/calc.test.ts > parse::ok 0ms
+ ↓ src/calc.test.ts > skipme
+ ✓ src/calc.test.ts > skipme more 0ms
+
+ Test Files  1 passed | 1 skipped (2)
+      Tests  6 passed | 2 skipped (8)
+   Start at  16:59:07
+   Duration  291ms (transform 36ms, setup 0ms, collect 35ms, tests 2ms, environment 0ms, prepare 151ms)

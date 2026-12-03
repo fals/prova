@@ -392,3 +392,211 @@ fn a_trx_file_does_not_hide_another_frameworks_tests() {
     let out = text(&o);
     assert_eq!(o.status.code(), Some(0), "{out}");
 }
+
+/// A project script running `dotnet test --logger trx` beside another
+/// framework, the way the 0.3.7 release-candidate probe found it: the
+/// script hides the runner, and a dotted selection of the other framework
+/// was checked against the TRX file's tests only, so it failed though its
+/// tests ran and passed. The script copies real files: xUnit's TRX
+/// (fixtures/junit/xunit-displayname.trx) and Surefire's report
+/// (fixtures/junit/surefire-calc-more.xml).
+fn script_beside_a_trx(d: &Path, more: &str) {
+    script_beside(d, "xunit-displayname.trx", more);
+}
+
+fn script_beside(d: &Path, trx: &str, more: &str) {
+    let fx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit"
+    );
+    suite(
+        d,
+        "w",
+        &format!(
+            "{WORK_SH}mkdir -p TestResults && cp '{fx}/{trx}' TestResults/r.trx; {more}echo ./all.sh {{filter}} >/dev/null"
+        ),
+    );
+}
+
+#[test]
+fn a_java_class_beside_a_trx_file_is_checked_by_its_own_results() {
+    let d = workspace("trxjava");
+    let fx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit"
+    );
+    script_beside_a_trx(
+        &d,
+        &format!(
+            "mkdir -p target/surefire-reports && cp '{fx}/surefire-calc-more.xml' target/surefire-reports/TEST-calc.CalcTestMore.xml; "
+        ),
+    );
+    let o = prova(&d, &["run", "w", "--select", "calc.CalcTestMore"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    // Neither framework ran a test of this name: `Adds` is no method of
+    // the TRX file's class (issue #138), whatever the script ran beside it.
+    for sel in ["calc.CalcTestGone", "Calc3.Tests.Adds"] {
+        let o = prova(&d, &["run", "w", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{sel}: {out}");
+        assert!(out.contains("that test did not run"), "{sel}: {out}");
+    }
+}
+
+/// pytest 9.2's own `-v` lines (`-k TestKX`, then `-k TestK`, which also
+/// matches `TestKX`), printed by the script after the TRX is written.
+fn pytest_beside_a_trx(d: &Path, lines: &str) {
+    script_beside_a_trx(
+        d,
+        &format!(
+            "printf '============================= test session starts ==============================\\nplatform linux -- Python 3.15.2, pytest-9.2.0, pluggy-1.7.0\\nrootdir: {}\\ncollecting ... collected 3 items\\n\\n{lines}\\n'; ",
+            d.display()
+        ),
+    );
+}
+
+#[test]
+fn a_pytest_class_beside_a_trx_file_is_checked_by_its_own_results() {
+    let d = workspace("trxpytest");
+    pytest_beside_a_trx(
+        &d,
+        "tests/test_mix.py::TestKX::test_a PASSED                                 [100%%]\\n\\n======================= 1 passed, 2 deselected in 0.16s ========================",
+    );
+    for sel in [
+        "tests.test_mix.TestKX",
+        "tests.test_mix",
+        "test_mix.py",
+        "tests/test_mix.py::TestKX",
+    ] {
+        let o = prova(&d, &["run", "w", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(0), "{sel}: {out}");
+    }
+}
+
+#[test]
+fn a_skipped_pytest_class_beside_a_trx_file_still_did_not_run() {
+    let d = workspace("trxpyskip");
+    pytest_beside_a_trx(
+        &d,
+        "tests/test_mix.py::TestK::test_a SKIPPED (off)                           [ 50%%]\\ntests/test_mix.py::TestKX::test_a PASSED                                 [100%%]\\n\\n================== 1 passed, 1 skipped, 1 deselected in 0.12s ==================",
+    );
+    let o = prova(&d, &["run", "w", "--select", "tests.test_mix.TestK"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+}
+
+/// xUnit's `DisplayName = "Add::fast"` reads like a place and its test
+/// (`Mix.T.Add` and `fast`): beside a script it passed `Mix.T.Add`, whose
+/// test was skipped (fixtures/junit/xunit-displayname-colon.trx, 0.3.7
+/// release-candidate probe), alone and beside a line in pytest's `-v`
+/// format.
+#[test]
+fn a_display_name_holding_colons_does_not_pass_a_skipped_test() {
+    let d = workspace("trxcolon");
+    for more in [
+        "",
+        "printf 'tests/test_mix.py::TestKX::test_a PASSED                                 [100%%]\\n'; ",
+    ] {
+        script_beside(&d, "xunit-displayname-colon.trx", more);
+        let o = prova(&d, &["run", "w", "--select", "Mix.T.Add"]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{more}: {out}");
+        assert!(out.contains("that test did not run"), "{more}: {out}");
+    }
+}
+
+/// The same display name when the selected method did not run at all: no
+/// TRX case names `Mix.T.Add`, so the results of another framework are
+/// looked at, and `Mix.T.Add::fast`, a .NET name with no place or class,
+/// is none of them (fixtures/junit/xunit-displayname-colon-only.trx).
+#[test]
+fn a_display_name_holding_colons_is_no_other_frameworks_test() {
+    let d = workspace("trxcolononly");
+    script_beside(&d, "xunit-displayname-colon-only.trx", "");
+    let o = prova(&d, &["run", "w", "--select", "Mix.T.Add"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+}
+
+/// A Vitest file reads dotted (`calc.test.ts`) but is only Vitest's own
+/// filter: a script that runs it beside `dotnet test` passes when it
+/// passes (Vitest 3.2.4's own lines, tests/fixtures/vitest-verbose-mixed.txt).
+#[test]
+fn a_vitest_file_beside_a_trx_file_is_its_own_filter() {
+    let d = workspace("trxvitest");
+    let lines = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/vitest-verbose-mixed.txt"
+    );
+    script_beside_a_trx(&d, &format!("cat '{lines}'; "));
+    let o = prova(&d, &["run", "w", "--select", "calc.test.ts"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+}
+
+/// A JUnit 5 class whose only tests that ran are in a `@Nested` class
+/// (`calc.OnlyNestedTest$Inner`) ran, as in a Maven suite alone; its own
+/// `@Disabled` test did not (fixtures/junit/surefire-nested.xml).
+#[test]
+fn a_java_class_run_by_its_nested_class_beside_a_trx_file_ran() {
+    let d = workspace("trxnested");
+    let fx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit"
+    );
+    script_beside_a_trx(
+        &d,
+        &format!(
+            "mkdir -p target/surefire-reports && cp '{fx}/surefire-nested.xml' 'target/surefire-reports/TEST-calc.OnlyNestedTest$Inner.xml'; "
+        ),
+    );
+    let o = prova(&d, &["run", "w", "--select", "calc.OnlyNestedTest"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    let o = prova(&d, &["run", "w", "--select", "calc.OnlyNestedTest.outer"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+}
+
+/// A .NET method named like a JavaScript extension (`Mix.T.js`) is no
+/// Vitest or Jest file: behind a script it is checked against the TRX
+/// file, where it was skipped (fixtures/junit/xunit-js-method.trx, 0.3.7
+/// release-candidate probe).
+#[test]
+fn a_dotnet_method_named_js_is_no_javascript_file() {
+    for (trx, sel) in [
+        ("xunit-js-method.trx", "Mix.T.js"),
+        // Shaped like a Vitest file, too (xunit-test-file-shaped.trx).
+        ("xunit-test-file-shaped.trx", "Ns.test.ts"),
+        // A class, whose only test was skipped (xunit-js-class.trx).
+        ("xunit-js-class.trx", "Web.ts"),
+    ] {
+        let d = workspace("trxjsmethod");
+        script_beside(&d, trx, "");
+        let o = prova(&d, &["run", "w", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{sel}: {out}");
+        assert!(out.contains("that test did not run"), "{sel}: {out}");
+    }
+}
+
+/// A Vitest file named without `.test.` (`calc.ts`, run through an
+/// `include` glob) is Vitest's own filter beside a TRX file that has no
+/// such name (tests/fixtures/vitest-verbose-bare-file.txt).
+#[test]
+fn a_vitest_file_without_test_in_its_name_beside_a_trx_file_is_its_own_filter() {
+    let d = workspace("trxvitestbare");
+    let lines = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/vitest-verbose-bare-file.txt"
+    );
+    script_beside_a_trx(&d, &format!("cat '{lines}'; "));
+    let o = prova(&d, &["run", "w", "--select", "calc.ts"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+}

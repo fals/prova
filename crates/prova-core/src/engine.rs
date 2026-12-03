@@ -290,6 +290,10 @@ struct Supervisor<'a> {
     /// Lifecycle keys of results re-keyed under another name (a Go test
     /// once its package is known): their outcome is the new key's.
     superseded: std::collections::BTreeSet<String>,
+    /// Lifecycle keys of results with a place of their own or an enclosing
+    /// class (`tests/x.py`, `calc.CalcTest`), which no .NET result has: a
+    /// `DisplayName` may hold `::` but stays a bare name.
+    placed: std::collections::BTreeSet<String>,
     /// The run's test phase, from its first test event (ADR 0026 §2).
     phase: Option<Phase>,
     /// From the first output line to the end: the phase of a run whose
@@ -527,6 +531,16 @@ impl Supervisor<'_> {
                 ..
             } => {
                 self.running.remove(&test.unique());
+                // Not a place prova made up for a name (`(ambiguous in this
+                // run, …)`), which a .NET result may get.
+                if !test.path.is_empty()
+                    || test
+                        .file
+                        .as_deref()
+                        .is_some_and(|f| !f.is_empty() && !f.starts_with('('))
+                {
+                    self.placed.insert(test.unique());
+                }
                 // A test executed again after a pass and failing (Go's
                 // `-count=N`) is a later attempt: the failure is recorded.
                 let mut ok = self
@@ -910,6 +924,7 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
         )),
         container_noted: false,
         superseded: Default::default(),
+        placed: Default::default(),
         phase: None,
         whole: None,
         one_test_procs: BTreeMap::new(),
@@ -1408,14 +1423,43 @@ fn observe_child(
             let runner = crate::config::runner(&spec.command.raw());
             // A TRX file names every .NET test that ran by its method; a
             // suite may run other frameworks beside it.
+            // A Vitest or Jest file (`calc.ts`) reads dotted too; a .NET
+            // method or class may be named like an extension (`Mix.T.js`,
+            // `Web.ts`): the TRX file says which.
+            let js_file = js_file_selection(sel, runner)
+                && !by_method.iter().any(|(c, _)| names_dotted(c, sel, true));
             let dotnet = runner == crate::config::Runner::Vstest
-                || (runner == crate::config::Runner::Other && dotted_name(sel));
-            let checked = if dotnet && !by_method.is_empty() {
-                &by_method
-            } else {
-                &results
-            };
-            if selection_ran(sel, checked, runner) == Some(false) {
+                || (runner == crate::config::Runner::Other && dotted_name(sel) && !js_file);
+            let trx = dotnet && !by_method.is_empty();
+            let checked = if trx { &by_method } else { &results };
+            let mut ran = selection_ran(sel, checked, runner);
+            // A script that runs .NET beside another framework hides the
+            // runner: a dotted selection that no test of the TRX file has
+            // may be that framework's (a Java class, a pytest module or
+            // file). Its results have a place or an enclosing class and are
+            // named `place::test` (`calc.CalcTest::adds`, a nested
+            // `calc.CalcTest$Inner::deep`, `tests.test_x.TestCls::test_a`):
+            // checked by pytest's rule for such names, so one of the place's
+            // own tests must have run (0.3.7 release-candidate probe).
+            if trx
+                && ran == Some(false)
+                && runner == crate::config::Runner::Other
+                && !by_method.iter().any(|(c, _)| names_dotted(c, sel, true))
+            {
+                let placed: Vec<(String, Outcome)> = sup
+                    .lifecycle
+                    .outcomes()
+                    .iter()
+                    .filter(|(k, _)| !sup.superseded.contains(*k) && sup.placed.contains(*k))
+                    .map(|(k, o)| (key_display(k).replace('$', "."), *o))
+                    .collect();
+                if !placed.is_empty()
+                    && selection_ran(sel, &placed, crate::config::Runner::Pytest) == Some(true)
+                {
+                    ran = Some(true);
+                }
+            }
+            if ran == Some(false) {
                 let mut others: Vec<String> = results
                     .into_iter()
                     .filter(|(_, o)| *o != Outcome::Skipped)

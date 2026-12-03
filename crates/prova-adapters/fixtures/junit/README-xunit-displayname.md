@@ -53,3 +53,36 @@ name carries the case's arguments (`Sq(2)`).
 `[DataTestMethod] [DataRow(1, 2)] [DataRow(3, 4, DisplayName = "three four")] Add(int a, int b)`:
 the row without a display name is `Add (1,2)`, the other `three four`,
 and neither's `TestMethod` has its arguments.
+
+`xunit-displayname-colon.trx` is the unedited TRX file of
+
+```sh
+dotnet test X/X.csproj --logger "trx;LogFileName=/w/cap/add.trx" \
+  --filter "FullyQualifiedName~Mix.T.Add"
+```
+
+(.NET SDK 9.0.321, same packages) on a class `Mix.T` with
+`[Fact(Skip = "off")] Add()` and `[Fact(DisplayName = "Add::fast")]
+AddFast()`: the selected method is skipped, and the test that ran has a
+display name holding `::`, which reads like a place and its test
+(release-candidate probe of 0.3.7).
+
+`xunit-displayname-colon-only.trx` is the same project's TRX for
+`--filter "FullyQualifiedName~Mix.T.AddFast"`: only the test shown as
+`Add::fast` ran, and `Mix.T.Add` is in no case of the file.
+
+`xunit-js-method.trx` is the unedited TRX of
+`--filter "FullyQualifiedName~Mix.T.js"` on a class `Mix.T` with
+`[Fact(Skip = "off")] js()` and `[Fact(DisplayName = "js more")] jsMore()`:
+a method whose dotted name ends like a JavaScript file (`Mix.T.js`).
+
+`xunit-test-file-shaped.trx` is the unedited TRX of
+`--filter "FullyQualifiedName~Ns.test.ts"` on a class `Ns.test` with
+`[Fact(Skip = "off")] ts()` and `[Fact(DisplayName = "ts more")] tsMore()`:
+a .NET name shaped like a Vitest file (`Ns.test.ts`).
+
+`xunit-js-class.trx` is the unedited TRX of
+`--filter "FullyQualifiedName~Web.ts"` on classes `Web.ts`
+(`[Fact(Skip = "off")] Run()`) and `Web.tsMore`
+(`[Fact(DisplayName = "ts more pretty")] Pretty()`): a .NET class named
+like a JavaScript file.
