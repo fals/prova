@@ -1,0 +1,6 @@
+ ✓ src2/calc.ts > adds 1ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  17:33:35
+   Duration  264ms (transform 18ms, setup 0ms, collect 12ms, tests 1ms, environment 0ms, prepare 81ms)
