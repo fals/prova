@@ -1,0 +1,27 @@
+An issue was encountered verifying workloads. For more information, run "dotnet workload update".
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  Calc.Tests -> /w/bin/Debug/net9.0/Calc.Tests.dll
+Test run for /w/bin/Debug/net9.0/Calc.Tests.dll (.NETCoreApp,Version=v9.0)
+VSTest version 17.14.2 (x64)
+
+Starting test execution, please wait...
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.8.2+699d445a1a (64-bit .NET 9.0.23)
+[xUnit.net 00:00:00.03]   Discovering: Calc.Tests
+[xUnit.net 00:00:00.05]   Discovered:  Calc.Tests
+[xUnit.net 00:00:00.06]   Starting:    Calc.Tests
+[xUnit.net 00:00:00.08]     prod(x: 1) [SKIP]
+[xUnit.net 00:00:00.08]       off
+[xUnit.net 00:00:00.08]   Finished:    Calc.Tests
+  Passed sums(x: 2) [1 ms]
+  Passed sums(x: 1) [< 1 ms]
+  Skipped prod(x: 1) [1 ms]
+  Passed prod(x: 2) [< 1 ms]
+Results File: /w/TestResults/_704ed374ffbb_2026-12-03_12_51_26.trx
+
+Test Run Successful.
+Total tests: 4
+     Passed: 3
+    Skipped: 1
+ Total time: 0.3253 Seconds

@@ -100,6 +100,11 @@ pub struct ExitReport {
     /// Tests reported passed whose pass is known to be false (their harness
     /// never reported): recorded as errored, so history does not count them.
     pub not_passed: Vec<String>,
+    /// Every test of a TRX file by its class and method in the code, with
+    /// its outcome: what a selection is checked against when there is one,
+    /// whatever name the test was shown under (an xUnit `DisplayName`,
+    /// issue #138). The shown name stays the test's identity.
+    pub by_method: Vec<(String, Outcome)>,
 }
 
 /// Observer that sees nothing: a level-0 run.
@@ -1275,6 +1280,7 @@ fn observe_child(
     }
 
     let report = observer.on_exit(Path::new(store.root()), started_ms);
+    let by_method = report.by_method;
     let from_files = report.events.iter().any(|e| {
         matches!(
             e,
@@ -1400,7 +1406,16 @@ fn observe_child(
                 .map(|(k, o)| (key_display(k).to_owned(), *o))
                 .collect();
             let runner = crate::config::runner(&spec.command.raw());
-            if selection_ran(sel, &results, runner) == Some(false) {
+            // A TRX file names every .NET test that ran by its method; a
+            // suite may run other frameworks beside it.
+            let dotnet = runner == crate::config::Runner::Vstest
+                || (runner == crate::config::Runner::Other && dotted_name(sel));
+            let checked = if dotnet && !by_method.is_empty() {
+                &by_method
+            } else {
+                &results
+            };
+            if selection_ran(sel, checked, runner) == Some(false) {
                 let mut others: Vec<String> = results
                     .into_iter()
                     .filter(|(_, o)| *o != Outcome::Skipped)

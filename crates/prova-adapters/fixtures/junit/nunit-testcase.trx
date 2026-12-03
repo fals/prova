@@ -1,0 +1,81 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="96ab3739-4fc8-462b-b9e0-407e683c9819" name="@11f90e07629e 2026-12-03 12:54:26" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times creation="2026-12-03T12:54:26.9906964+00:00" queuing="2026-12-03T12:54:26.9906965+00:00" start="2026-12-03T12:54:26.6291842+00:00" finish="2026-12-03T12:54:26.9941276+00:00" />
+  <TestSettings name="default" id="fb63d6de-e265-45f8-8961-43cfc84c0e5c">
+    <Deployment runDeploymentRoot="_11f90e07629e_2026-12-03_12_54_26" />
+  </TestSettings>
+  <Results>
+    <UnitTestResult executionId="03f4b751-ce95-46fb-ac25-38a0d6f0ddc0" testId="7216e1bf-0160-6748-ec8b-14a5597ac17a" testName="Str(&quot;x(y)&quot;)" computerName="11f90e07629e" duration="00:00:00.0000860" startTime="2026-12-03T12:54:26.9094041+00:00" endTime="2026-12-03T12:54:26.9094902+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="03f4b751-ce95-46fb-ac25-38a0d6f0ddc0" />
+    <UnitTestResult executionId="49f32404-1d66-47f8-af15-b4edabe9900a" testId="ab3bf6ec-2757-a83c-f2d8-8a31c0a81b94" testName="SqSkipMore" computerName="11f90e07629e" duration="00:00:00.0000280" startTime="2026-12-03T12:54:26.9086460+00:00" endTime="2026-12-03T12:54:26.9086744+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="49f32404-1d66-47f8-af15-b4edabe9900a" />
+    <UnitTestResult executionId="6141e79a-6b9e-43c1-b390-ed647c49a596" testId="fea0ae32-e6db-4f44-6410-4b32bbc9eae5" testName="SqSkip(1)" computerName="11f90e07629e" duration="00:00:00.0000020" startTime="2026-12-03T12:54:26.9086117+00:00" endTime="2026-12-03T12:54:26.9086134+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="NotExecuted" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="6141e79a-6b9e-43c1-b390-ed647c49a596">
+      <Output>
+        <StdOut>off</StdOut>
+        <ErrorInfo>
+          <Message>off</Message>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="3966f397-2f59-4595-8522-e050278bba47" testId="e6942ea3-4e30-7c27-1545-02023a631115" testName="Sq(1)" computerName="11f90e07629e" duration="00:00:00.0008060" startTime="2026-12-03T12:54:26.9060829+00:00" endTime="2026-12-03T12:54:26.9068671+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="NotExecuted" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="3966f397-2f59-4595-8522-e050278bba47">
+      <Output>
+        <StdOut>off</StdOut>
+        <ErrorInfo>
+          <Message>off</Message>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="ffba41bd-ec2b-4b22-869a-553e88a09f20" testId="50317d67-4036-47e4-300a-2c69b626224b" testName="Str(&quot;a.b&quot;)" computerName="11f90e07629e" duration="00:00:00.0007110" startTime="2026-12-03T12:54:26.9086844+00:00" endTime="2026-12-03T12:54:26.9093952+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="ffba41bd-ec2b-4b22-869a-553e88a09f20" />
+    <UnitTestResult executionId="547ccb90-0191-4cbf-9b65-3ae748369060" testId="0bc96604-93a1-0d57-a322-ee990edc7402" testName="Sq(2)" computerName="11f90e07629e" duration="00:00:00.0007080" startTime="2026-12-03T12:54:26.9073711+00:00" endTime="2026-12-03T12:54:26.9080790+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="547ccb90-0191-4cbf-9b65-3ae748369060" />
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="SqSkipMore" storage="/w/bin/debug/net9.0/nu.tests.dll" id="ab3bf6ec-2757-a83c-f2d8-8a31c0a81b94">
+      <Execution id="49f32404-1d66-47f8-af15-b4edabe9900a" />
+      <TestMethod codeBase="/w/bin/Debug/net9.0/Nu.Tests.dll" adapterTypeName="executor://nunit3testexecutor/" className="Nu2.CalcTests" name="SqSkipMore" />
+    </UnitTest>
+    <UnitTest name="Str(&quot;a.b&quot;)" storage="/w/bin/debug/net9.0/nu.tests.dll" id="50317d67-4036-47e4-300a-2c69b626224b">
+      <Execution id="ffba41bd-ec2b-4b22-869a-553e88a09f20" />
+      <TestMethod codeBase="/w/bin/Debug/net9.0/Nu.Tests.dll" adapterTypeName="executor://nunit3testexecutor/" className="Nu2.CalcTests" name="Str(&quot;a.b&quot;)" />
+    </UnitTest>
+    <UnitTest name="SqSkip(1)" storage="/w/bin/debug/net9.0/nu.tests.dll" id="fea0ae32-e6db-4f44-6410-4b32bbc9eae5">
+      <Execution id="6141e79a-6b9e-43c1-b390-ed647c49a596" />
+      <TestMethod codeBase="/w/bin/Debug/net9.0/Nu.Tests.dll" adapterTypeName="executor://nunit3testexecutor/" className="Nu2.CalcTests" name="SqSkip(1)" />
+    </UnitTest>
+    <UnitTest name="Sq(1)" storage="/w/bin/debug/net9.0/nu.tests.dll" id="e6942ea3-4e30-7c27-1545-02023a631115">
+      <Execution id="3966f397-2f59-4595-8522-e050278bba47" />
+      <TestMethod codeBase="/w/bin/Debug/net9.0/Nu.Tests.dll" adapterTypeName="executor://nunit3testexecutor/" className="Nu2.CalcTests" name="Sq(1)" />
+    </UnitTest>
+    <UnitTest name="Sq(2)" storage="/w/bin/debug/net9.0/nu.tests.dll" id="0bc96604-93a1-0d57-a322-ee990edc7402">
+      <Execution id="547ccb90-0191-4cbf-9b65-3ae748369060" />
+      <TestMethod codeBase="/w/bin/Debug/net9.0/Nu.Tests.dll" adapterTypeName="executor://nunit3testexecutor/" className="Nu2.CalcTests" name="Sq(2)" />
+    </UnitTest>
+    <UnitTest name="Str(&quot;x(y)&quot;)" storage="/w/bin/debug/net9.0/nu.tests.dll" id="7216e1bf-0160-6748-ec8b-14a5597ac17a">
+      <Execution id="03f4b751-ce95-46fb-ac25-38a0d6f0ddc0" />
+      <TestMethod codeBase="/w/bin/Debug/net9.0/Nu.Tests.dll" adapterTypeName="executor://nunit3testexecutor/" className="Nu2.CalcTests" name="Str(&quot;x(y)&quot;)" />
+    </UnitTest>
+  </TestDefinitions>
+  <TestEntries>
+    <TestEntry testId="7216e1bf-0160-6748-ec8b-14a5597ac17a" executionId="03f4b751-ce95-46fb-ac25-38a0d6f0ddc0" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="ab3bf6ec-2757-a83c-f2d8-8a31c0a81b94" executionId="49f32404-1d66-47f8-af15-b4edabe9900a" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="fea0ae32-e6db-4f44-6410-4b32bbc9eae5" executionId="6141e79a-6b9e-43c1-b390-ed647c49a596" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="e6942ea3-4e30-7c27-1545-02023a631115" executionId="3966f397-2f59-4595-8522-e050278bba47" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="50317d67-4036-47e4-300a-2c69b626224b" executionId="ffba41bd-ec2b-4b22-869a-553e88a09f20" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="0bc96604-93a1-0d57-a322-ee990edc7402" executionId="547ccb90-0191-4cbf-9b65-3ae748369060" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+  </TestEntries>
+  <TestLists>
+    <TestList name="Results Not in a List" id="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestList name="All Loaded Results" id="19431567-8539-422a-85d7-44ee4e166bda" />
+  </TestLists>
+  <ResultSummary outcome="Completed">
+    <Counters total="6" executed="4" passed="4" failed="0" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+    <Output>
+      <StdOut>NUnit Adapter 4.6.0.0: Test execution started
+Running selected tests in /w/bin/Debug/net9.0/Nu.Tests.dll
+   NUnit3TestExecutor discovered 6 of 6 NUnit test cases using Current Discovery mode, Non-Explicit run
+Sq(1): off
+SqSkip(1): off
+NUnit Adapter 4.6.0.0: Test execution complete
+Test 'Sq(1)' was skipped in the test run.
+Test 'SqSkip(1)' was skipped in the test run.
+</StdOut>
+    </Output>
+  </ResultSummary>
+</TestRun>

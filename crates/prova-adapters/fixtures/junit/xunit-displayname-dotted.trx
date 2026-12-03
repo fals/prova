@@ -1,0 +1,34 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="0fa88a16-33fc-4419-866e-9de9af6a6a14" name="@30611f5af309 2026-12-03 12:14:53" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times creation="2026-12-03T12:14:53.3947109+00:00" queuing="2026-12-03T12:14:53.3947109+00:00" start="2026-12-03T12:14:53.0716184+00:00" finish="2026-12-03T12:14:53.3971055+00:00" />
+  <TestSettings name="default" id="8f19de89-2992-48ce-ac7d-d6ebf0a4b44b">
+    <Deployment runDeploymentRoot="_30611f5af309_2026-12-03_12_14_53" />
+  </TestSettings>
+  <Results>
+    <UnitTestResult executionId="8e666d37-7175-43ae-b410-9b25a7d6dd7c" testId="80cbe5a0-fb2c-770d-941d-3a5ac3c7f77f" testName="Calc3.Tests.Muls.v2" computerName="30611f5af309" duration="00:00:00.0011199" startTime="2026-12-03T12:14:53.3406793+00:00" endTime="2026-12-03T12:14:53.3406878+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="8e666d37-7175-43ae-b410-9b25a7d6dd7c" />
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="Calc3.Tests.Muls.v2" storage="/w/bin/debug/net9.0/calc.tests.dll" id="80cbe5a0-fb2c-770d-941d-3a5ac3c7f77f">
+      <Execution id="8e666d37-7175-43ae-b410-9b25a7d6dd7c" />
+      <TestMethod codeBase="/w/bin/Debug/net9.0/Calc.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Calc3.Tests" name="MulsV2" />
+    </UnitTest>
+  </TestDefinitions>
+  <TestEntries>
+    <TestEntry testId="80cbe5a0-fb2c-770d-941d-3a5ac3c7f77f" executionId="8e666d37-7175-43ae-b410-9b25a7d6dd7c" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+  </TestEntries>
+  <TestLists>
+    <TestList name="Results Not in a List" id="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestList name="All Loaded Results" id="19431567-8539-422a-85d7-44ee4e166bda" />
+  </TestLists>
+  <ResultSummary outcome="Completed">
+    <Counters total="1" executed="1" passed="1" failed="0" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+    <Output>
+      <StdOut>[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.8.2+699d445a1a (64-bit .NET 9.0.23)
+[xUnit.net 00:00:00.03]   Discovering: Calc.Tests
+[xUnit.net 00:00:00.05]   Discovered:  Calc.Tests
+[xUnit.net 00:00:00.05]   Starting:    Calc.Tests
+[xUnit.net 00:00:00.08]   Finished:    Calc.Tests
+</StdOut>
+    </Output>
+  </ResultSummary>
+</TestRun>
