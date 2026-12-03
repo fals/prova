@@ -70,3 +70,8 @@ display name holding `::`, which reads like a place and its test
 `xunit-displayname-colon-only.trx` is the same project's TRX for
 `--filter "FullyQualifiedName~Mix.T.AddFast"`: only the test shown as
 `Add::fast` ran, and `Mix.T.Add` is in no case of the file.
+
+`xunit-js-method.trx` is the unedited TRX of
+`--filter "FullyQualifiedName~Mix.T.js"` on a class `Mix.T` with
+`[Fact(Skip = "off")] js()` and `[Fact(DisplayName = "js more")] jsMore()`:
+a method whose dotted name ends like a JavaScript file (`Mix.T.js`).

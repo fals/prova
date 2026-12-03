@@ -129,7 +129,10 @@ What follows from the rules above, so it is not a surprise:
   that runs .NET beside another framework, a dotted selection that no
   test of the TRX file has passes when a test with a place or class
   (`calc.CalcTest::adds`, `tests.test_x.TestCls::test_a`, a Go package's
-  `calc::TestAdd`) in the selected place ran. The runner is
+  `calc::TestAdd`) in the selected place ran; a name the TRX file has too
+  is the .NET one, so it fails when its .NET tests were all skipped. A
+  Vitest or Jest file read there is one named `*.test.*` or `*.spec.*`
+  (`calc.test.ts`). The runner is
   read from the select
   command (`go test -run`, `pytest`, `-t`, `-Dtest=`,
   `FullyQualifiedName`); behind a wrapper that hides it, a Go package

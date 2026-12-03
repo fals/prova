@@ -1423,11 +1423,12 @@ fn observe_child(
             let runner = crate::config::runner(&spec.command.raw());
             // A TRX file names every .NET test that ran by its method; a
             // suite may run other frameworks beside it.
-            // A Vitest or Jest file (`calc.test.ts`) reads dotted too.
+            // A Vitest or Jest file (`calc.test.ts`) reads dotted too; a
+            // .NET method may be named like an extension (`Mix.T.js`).
+            let js_file = js_file_selection(sel, runner)
+                && [".test.", ".spec."].iter().any(|m| sel.contains(m));
             let dotnet = runner == crate::config::Runner::Vstest
-                || (runner == crate::config::Runner::Other
-                    && dotted_name(sel)
-                    && !js_file_selection(sel, runner));
+                || (runner == crate::config::Runner::Other && dotted_name(sel) && !js_file);
             let trx = dotnet && !by_method.is_empty();
             let checked = if trx { &by_method } else { &results };
             let mut ran = selection_ran(sel, checked, runner);

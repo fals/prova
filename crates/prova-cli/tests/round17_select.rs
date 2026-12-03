@@ -562,3 +562,17 @@ fn a_java_class_run_by_its_nested_class_beside_a_trx_file_ran() {
     assert_eq!(o.status.code(), Some(1), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
 }
+
+/// A .NET method named like a JavaScript extension (`Mix.T.js`) is no
+/// Vitest or Jest file: behind a script it is checked against the TRX
+/// file, where it was skipped (fixtures/junit/xunit-js-method.trx, 0.3.7
+/// release-candidate probe).
+#[test]
+fn a_dotnet_method_named_js_is_no_javascript_file() {
+    let d = workspace("trxjsmethod");
+    script_beside(&d, "xunit-js-method.trx", "");
+    let o = prova(&d, &["run", "w", "--select", "Mix.T.js"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+}
