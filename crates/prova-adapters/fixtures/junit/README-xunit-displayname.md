@@ -75,3 +75,8 @@ display name holding `::`, which reads like a place and its test
 `--filter "FullyQualifiedName~Mix.T.js"` on a class `Mix.T` with
 `[Fact(Skip = "off")] js()` and `[Fact(DisplayName = "js more")] jsMore()`:
 a method whose dotted name ends like a JavaScript file (`Mix.T.js`).
+
+`xunit-test-file-shaped.trx` is the unedited TRX of
+`--filter "FullyQualifiedName~Ns.test.ts"` on a class `Ns.test` with
+`[Fact(Skip = "off")] ts()` and `[Fact(DisplayName = "ts more")] tsMore()`:
+a .NET name shaped like a Vitest file (`Ns.test.ts`).

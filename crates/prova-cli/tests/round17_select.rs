@@ -569,10 +569,32 @@ fn a_java_class_run_by_its_nested_class_beside_a_trx_file_ran() {
 /// release-candidate probe).
 #[test]
 fn a_dotnet_method_named_js_is_no_javascript_file() {
-    let d = workspace("trxjsmethod");
-    script_beside(&d, "xunit-js-method.trx", "");
-    let o = prova(&d, &["run", "w", "--select", "Mix.T.js"]);
+    for (trx, sel) in [
+        ("xunit-js-method.trx", "Mix.T.js"),
+        // Shaped like a Vitest file, too (xunit-test-file-shaped.trx).
+        ("xunit-test-file-shaped.trx", "Ns.test.ts"),
+    ] {
+        let d = workspace("trxjsmethod");
+        script_beside(&d, trx, "");
+        let o = prova(&d, &["run", "w", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{sel}: {out}");
+        assert!(out.contains("that test did not run"), "{sel}: {out}");
+    }
+}
+
+/// A Vitest file named without `.test.` (`calc.ts`, run through an
+/// `include` glob) is Vitest's own filter beside a TRX file that has no
+/// such name (tests/fixtures/vitest-verbose-bare-file.txt).
+#[test]
+fn a_vitest_file_without_test_in_its_name_beside_a_trx_file_is_its_own_filter() {
+    let d = workspace("trxvitestbare");
+    let lines = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/vitest-verbose-bare-file.txt"
+    );
+    script_beside_a_trx(&d, &format!("cat '{lines}'; "));
+    let o = prova(&d, &["run", "w", "--select", "calc.ts"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
-    assert!(out.contains("that test did not run"), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
 }

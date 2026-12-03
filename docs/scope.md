@@ -130,9 +130,9 @@ What follows from the rules above, so it is not a surprise:
   test of the TRX file has passes when a test with a place or class
   (`calc.CalcTest::adds`, `tests.test_x.TestCls::test_a`, a Go package's
   `calc::TestAdd`) in the selected place ran; a name the TRX file has too
-  is the .NET one, so it fails when its .NET tests were all skipped. A
-  Vitest or Jest file read there is one named `*.test.*` or `*.spec.*`
-  (`calc.test.ts`). The runner is
+  is the .NET one, so it fails when its .NET tests were all skipped, and
+  a name ending like a JavaScript file (`calc.ts`, `Mix.T.js`) is a
+  Vitest or Jest file unless a test of the TRX file has it. The runner is
   read from the select
   command (`go test -run`, `pytest`, `-t`, `-Dtest=`,
   `FullyQualifiedName`); behind a wrapper that hides it, a Go package
