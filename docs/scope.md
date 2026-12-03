@@ -121,9 +121,9 @@ What follows from the rules above, so it is not a surprise:
   name (a generic class or method; a `DisplayName` with no TRX file; an
   NUnit `TestName` such as `Skipped more` or `Go::fast`) is not checked
   against a dotted selection, and neither is a selection written with a
-  space before its arguments (`Row (1,2)`). Microsoft.Testing.Platform's `--report-trx`
-  file gives a test's shown name as its method, so there a `DisplayName`
-  or a data row (`Row (1)`) is named otherwise too. An MSTest data
+  space before its arguments (`Row (1,2)`). Microsoft.Testing.Platform's
+  `--report-trx` file gives a test's shown name as its method, so there a
+  `DisplayName` or a data row (`Row (1)`) is named otherwise too. An MSTest data
   row with a `DisplayName` has no arguments in its TRX file: select it by
   its method, since a selection by its arguments fails. Behind a script
   that runs .NET beside another framework, a dotted selection that no
@@ -132,8 +132,8 @@ What follows from the rules above, so it is not a surprise:
   `calc::TestAdd`) in the selected place ran; a name the TRX file has too
   is the .NET one, so it fails when its .NET tests were all skipped, and
   a name ending like a JavaScript file (`calc.ts`, `Mix.T.js`) is a
-  Vitest or Jest file unless the TRX file has it as a test, class or
-  namespace. The runner is
+  Vitest or Jest file, only that framework's filter and not checked,
+  unless the TRX file has it as a test, class or namespace. The runner is
   read from the select
   command (`go test -run`, `pytest`, `-t`, `-Dtest=`,
   `FullyQualifiedName`); behind a wrapper that hides it, a Go package
