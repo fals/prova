@@ -401,6 +401,10 @@ fn a_trx_file_does_not_hide_another_frameworks_tests() {
 /// (fixtures/junit/xunit-displayname.trx) and Surefire's report
 /// (fixtures/junit/surefire-calc-more.xml).
 fn script_beside_a_trx(d: &Path, more: &str) {
+    script_beside(d, "xunit-displayname.trx", more);
+}
+
+fn script_beside(d: &Path, trx: &str, more: &str) {
     let fx = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../prova-adapters/fixtures/junit"
@@ -409,7 +413,7 @@ fn script_beside_a_trx(d: &Path, more: &str) {
         d,
         "w",
         &format!(
-            "{WORK_SH}mkdir -p TestResults && cp '{fx}/xunit-displayname.trx' TestResults/r.trx; {more}echo ./all.sh {{filter}} >/dev/null"
+            "{WORK_SH}mkdir -p TestResults && cp '{fx}/{trx}' TestResults/r.trx; {more}echo ./all.sh {{filter}} >/dev/null"
         ),
     );
 }
@@ -479,6 +483,66 @@ fn a_skipped_pytest_class_beside_a_trx_file_still_did_not_run() {
         "tests/test_mix.py::TestK::test_a SKIPPED (off)                           [ 50%%]\\ntests/test_mix.py::TestKX::test_a PASSED                                 [100%%]\\n\\n================== 1 passed, 1 skipped, 1 deselected in 0.12s ==================",
     );
     let o = prova(&d, &["run", "w", "--select", "tests.test_mix.TestK"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+}
+
+/// xUnit's `DisplayName = "Add::fast"` reads like a place and its test
+/// (`Mix.T.Add` and `fast`): beside a script it passed `Mix.T.Add`, whose
+/// test was skipped (fixtures/junit/xunit-displayname-colon.trx, 0.3.7
+/// release-candidate probe), alone and beside pytest.
+#[test]
+fn a_display_name_holding_colons_does_not_pass_a_skipped_test() {
+    let d = workspace("trxcolon");
+    for more in [
+        "",
+        "printf 'tests/test_mix.py::TestKX::test_a PASSED                                 [100%%]\\n'; ",
+    ] {
+        script_beside(&d, "xunit-displayname-colon.trx", more);
+        let o = prova(&d, &["run", "w", "--select", "Mix.T.Add"]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{more}: {out}");
+        assert!(out.contains("that test did not run"), "{more}: {out}");
+    }
+}
+
+/// A Vitest file reads dotted (`calc.test.ts`) but is only Vitest's own
+/// filter: a script that runs it beside `dotnet test` passes when it
+/// passes (Vitest 3.2.4's own lines, tests/fixtures/vitest-verbose-mixed.txt).
+#[test]
+fn a_vitest_file_beside_a_trx_file_is_its_own_filter() {
+    let d = workspace("trxvitest");
+    let lines = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/vitest-verbose-mixed.txt"
+    );
+    script_beside_a_trx(&d, &format!("cat '{lines}'; "));
+    let o = prova(&d, &["run", "w", "--select", "calc.test.ts"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+}
+
+/// A JUnit 5 class whose only tests that ran are in a `@Nested` class
+/// (`calc.OnlyNestedTest$Inner`) ran, as in a Maven suite alone; its own
+/// `@Disabled` test did not (fixtures/junit/surefire-nested.xml).
+#[test]
+fn a_java_class_run_by_its_nested_class_beside_a_trx_file_ran() {
+    let d = workspace("trxnested");
+    let fx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit"
+    );
+    script_beside_a_trx(
+        &d,
+        &format!(
+            "mkdir -p target/surefire-reports && cp '{fx}/surefire-nested.xml' 'target/surefire-reports/TEST-calc.OnlyNestedTest$Inner.xml'; "
+        ),
+    );
+    let o = prova(&d, &["run", "w", "--select", "calc.OnlyNestedTest"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    let o = prova(&d, &["run", "w", "--select", "calc.OnlyNestedTest.outer"]);
     let out = text(&o);
     assert_eq!(o.status.code(), Some(1), "{out}");
     assert!(out.contains("that test did not run"), "{out}");

@@ -53,3 +53,16 @@ name carries the case's arguments (`Sq(2)`).
 `[DataTestMethod] [DataRow(1, 2)] [DataRow(3, 4, DisplayName = "three four")] Add(int a, int b)`:
 the row without a display name is `Add (1,2)`, the other `three four`,
 and neither's `TestMethod` has its arguments.
+
+`xunit-displayname-colon.trx` is the unedited TRX file of
+
+```sh
+dotnet test X/X.csproj --logger "trx;LogFileName=/w/cap/add.trx" \
+  --filter "FullyQualifiedName~Mix.T.Add"
+```
+
+(.NET SDK 9.0.321, same packages) on a class `Mix.T` with
+`[Fact(Skip = "off")] Add()` and `[Fact(DisplayName = "Add::fast")]
+AddFast()`: the selected method is skipped, and the test that ran has a
+display name holding `::`, which reads like a place and its test
+(release-candidate probe of 0.3.7).

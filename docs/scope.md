@@ -119,7 +119,8 @@ What follows from the rules above, so it is not a surprise:
   shown under (a `DisplayName`); an NUnit `TestName` is the method name
   the TRX file gives. A run that has a test named otherwise than a dotted
   name (a generic class or method; a `DisplayName` with no TRX file; an
-  NUnit `TestName` with a space) is not checked against a dotted
+  NUnit `TestName` such as `Skipped more` or `Go::fast`) is not checked
+  against a dotted
   selection, and neither is a selection written with a space before its
   arguments (`Row (1,2)`). Microsoft.Testing.Platform's `--report-trx`
   file gives a test's shown name as its method, so there a `DisplayName`
