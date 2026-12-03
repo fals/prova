@@ -132,7 +132,8 @@ What follows from the rules above, so it is not a surprise:
   `calc::TestAdd`) in the selected place ran; a name the TRX file has too
   is the .NET one, so it fails when its .NET tests were all skipped, and
   a name ending like a JavaScript file (`calc.ts`, `Mix.T.js`) is a
-  Vitest or Jest file unless a test of the TRX file has it. The runner is
+  Vitest or Jest file unless the TRX file has it as a test, class or
+  namespace. The runner is
   read from the select
   command (`go test -run`, `pytest`, `-t`, `-Dtest=`,
   `FullyQualifiedName`); behind a wrapper that hides it, a Go package

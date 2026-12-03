@@ -80,3 +80,9 @@ a method whose dotted name ends like a JavaScript file (`Mix.T.js`).
 `--filter "FullyQualifiedName~Ns.test.ts"` on a class `Ns.test` with
 `[Fact(Skip = "off")] ts()` and `[Fact(DisplayName = "ts more")] tsMore()`:
 a .NET name shaped like a Vitest file (`Ns.test.ts`).
+
+`xunit-js-class.trx` is the unedited TRX of
+`--filter "FullyQualifiedName~Web.ts"` on classes `Web.ts`
+(`[Fact(Skip = "off")] Run()`) and `Web.tsMore`
+(`[Fact(DisplayName = "ts more pretty")] Pretty()`): a .NET class named
+like a JavaScript file.

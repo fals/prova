@@ -1424,10 +1424,10 @@ fn observe_child(
             // A TRX file names every .NET test that ran by its method; a
             // suite may run other frameworks beside it.
             // A Vitest or Jest file (`calc.ts`) reads dotted too; a .NET
-            // method may be named like an extension (`Mix.T.js`): the TRX
-            // file says which.
+            // method or class may be named like an extension (`Mix.T.js`,
+            // `Web.ts`): the TRX file says which.
             let js_file = js_file_selection(sel, runner)
-                && !by_method.iter().any(|(c, _)| names_dotted(c, sel, false));
+                && !by_method.iter().any(|(c, _)| names_dotted(c, sel, true));
             let dotnet = runner == crate::config::Runner::Vstest
                 || (runner == crate::config::Runner::Other && dotted_name(sel) && !js_file);
             let trx = dotnet && !by_method.is_empty();

@@ -573,6 +573,8 @@ fn a_dotnet_method_named_js_is_no_javascript_file() {
         ("xunit-js-method.trx", "Mix.T.js"),
         // Shaped like a Vitest file, too (xunit-test-file-shaped.trx).
         ("xunit-test-file-shaped.trx", "Ns.test.ts"),
+        // A class, whose only test was skipped (xunit-js-class.trx).
+        ("xunit-js-class.trx", "Web.ts"),
     ] {
         let d = workspace("trxjsmethod");
         script_beside(&d, trx, "");
