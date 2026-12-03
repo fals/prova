@@ -1429,7 +1429,9 @@ fn observe_child(
                     .filter(|(k, _)| !sup.superseded.contains(*k))
                     .filter(|(k, _)| {
                         let (place, name) = k.split_once('\u{1f}').unwrap_or(("", k));
-                        !place.is_empty() || name.contains("::")
+                        // Not a place prova made up for a name (`(ambiguous
+                        // in this run, …)`), which a .NET result may get.
+                        (!place.is_empty() && !place.starts_with('(')) || name.contains("::")
                     })
                     .map(|(k, o)| (key_display(k).to_owned(), *o))
                     .collect();

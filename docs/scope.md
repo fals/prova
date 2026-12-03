@@ -127,9 +127,9 @@ What follows from the rules above, so it is not a surprise:
   row with a `DisplayName` has no arguments in its TRX file: select it by
   its method, since a selection by its arguments fails. Behind a script
   that runs .NET beside another framework, a dotted selection that no
-  test of the TRX file has passes when a test of that framework in the
-  selected place ran (`calc.CalcTest::adds`,
-  `tests.test_x.TestCls::test_a`). The runner is
+  test of the TRX file has passes when a test with a place or class
+  (`calc.CalcTest::adds`, `tests.test_x.TestCls::test_a`, a Go package's
+  `calc::TestAdd`) in the selected place ran. The runner is
   read from the select
   command (`go test -run`, `pytest`, `-t`, `-Dtest=`,
   `FullyQualifiedName`); behind a wrapper that hides it, a Go package
