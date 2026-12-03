@@ -392,3 +392,94 @@ fn a_trx_file_does_not_hide_another_frameworks_tests() {
     let out = text(&o);
     assert_eq!(o.status.code(), Some(0), "{out}");
 }
+
+/// A project script running `dotnet test --logger trx` beside another
+/// framework, the way the 0.3.7 release-candidate probe found it: the
+/// script hides the runner, and a dotted selection of the other framework
+/// was checked against the TRX file's tests only, so it failed though its
+/// tests ran and passed. The script copies real files: xUnit's TRX
+/// (fixtures/junit/xunit-displayname.trx) and Surefire's report
+/// (fixtures/junit/surefire-calc-more.xml).
+fn script_beside_a_trx(d: &Path, more: &str) {
+    let fx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit"
+    );
+    suite(
+        d,
+        "w",
+        &format!(
+            "{WORK_SH}mkdir -p TestResults && cp '{fx}/xunit-displayname.trx' TestResults/r.trx; {more}echo ./all.sh {{filter}} >/dev/null"
+        ),
+    );
+}
+
+#[test]
+fn a_java_class_beside_a_trx_file_is_checked_by_its_own_results() {
+    let d = workspace("trxjava");
+    let fx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit"
+    );
+    script_beside_a_trx(
+        &d,
+        &format!(
+            "mkdir -p target/surefire-reports && cp '{fx}/surefire-calc-more.xml' target/surefire-reports/TEST-calc.CalcTestMore.xml; "
+        ),
+    );
+    let o = prova(&d, &["run", "w", "--select", "calc.CalcTestMore"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    // Neither framework ran a test of this name: `Adds` is no method of
+    // the TRX file's class (issue #138), whatever the script ran beside it.
+    for sel in ["calc.CalcTestGone", "Calc3.Tests.Adds"] {
+        let o = prova(&d, &["run", "w", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{sel}: {out}");
+        assert!(out.contains("that test did not run"), "{sel}: {out}");
+    }
+}
+
+/// pytest 9.2's own `-v` lines (`-k TestKX`, then `-k TestK`, which also
+/// matches `TestKX`), printed by the script after the TRX is written.
+fn pytest_beside_a_trx(d: &Path, lines: &str) {
+    script_beside_a_trx(
+        d,
+        &format!(
+            "printf '============================= test session starts ==============================\\nplatform linux -- Python 3.15.2, pytest-9.2.0, pluggy-1.7.0\\nrootdir: {}\\ncollecting ... collected 3 items\\n\\n{lines}\\n'; ",
+            d.display()
+        ),
+    );
+}
+
+#[test]
+fn a_pytest_class_beside_a_trx_file_is_checked_by_its_own_results() {
+    let d = workspace("trxpytest");
+    pytest_beside_a_trx(
+        &d,
+        "tests/test_mix.py::TestKX::test_a PASSED                                 [100%%]\\n\\n======================= 1 passed, 2 deselected in 0.16s ========================",
+    );
+    for sel in [
+        "tests.test_mix.TestKX",
+        "tests.test_mix",
+        "test_mix.py",
+        "tests/test_mix.py::TestKX",
+    ] {
+        let o = prova(&d, &["run", "w", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(0), "{sel}: {out}");
+    }
+}
+
+#[test]
+fn a_skipped_pytest_class_beside_a_trx_file_still_did_not_run() {
+    let d = workspace("trxpyskip");
+    pytest_beside_a_trx(
+        &d,
+        "tests/test_mix.py::TestK::test_a SKIPPED (off)                           [ 50%%]\\ntests/test_mix.py::TestKX::test_a PASSED                                 [100%%]\\n\\n================== 1 passed, 1 skipped, 1 deselected in 0.12s ==================",
+    );
+    let o = prova(&d, &["run", "w", "--select", "tests.test_mix.TestK"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+}

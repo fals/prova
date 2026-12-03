@@ -118,11 +118,18 @@ What follows from the rules above, so it is not a surprise:
   case's arguments (`Sum(x: 1)`, `Row(1,2)`), whatever name they were
   shown under (a `DisplayName`); an NUnit `TestName` is the method name
   the TRX file gives. A run that has a test named otherwise than a dotted
-  name (a generic class or method; a `DisplayName` with no TRX file) is
-  not checked against a dotted selection, and neither is a selection
-  written with a space before its arguments (`Row (1,2)`). An MSTest data
+  name (a generic class or method; a `DisplayName` with no TRX file; an
+  NUnit `TestName` with a space) is not checked against a dotted
+  selection, and neither is a selection written with a space before its
+  arguments (`Row (1,2)`). Microsoft.Testing.Platform's `--report-trx`
+  file gives a test's shown name as its method, so there a `DisplayName`
+  or a data row (`Row (1)`) is named otherwise too. An MSTest data
   row with a `DisplayName` has no arguments in its TRX file: select it by
-  its method, since a selection by its arguments fails. The runner is
+  its method, since a selection by its arguments fails. Behind a script
+  that runs .NET beside another framework, a dotted selection that no
+  test of the TRX file has passes when a test of that framework in the
+  selected place ran (`calc.CalcTest::adds`,
+  `tests.test_x.TestCls::test_a`). The runner is
   read from the select
   command (`go test -run`, `pytest`, `-t`, `-Dtest=`,
   `FullyQualifiedName`); behind a wrapper that hides it, a Go package

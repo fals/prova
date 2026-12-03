@@ -1410,12 +1410,36 @@ fn observe_child(
             // suite may run other frameworks beside it.
             let dotnet = runner == crate::config::Runner::Vstest
                 || (runner == crate::config::Runner::Other && dotted_name(sel));
-            let checked = if dotnet && !by_method.is_empty() {
-                &by_method
-            } else {
-                &results
-            };
-            if selection_ran(sel, checked, runner) == Some(false) {
+            let trx = dotnet && !by_method.is_empty();
+            let checked = if trx { &by_method } else { &results };
+            let mut ran = selection_ran(sel, checked, runner);
+            // A script that runs .NET beside another framework hides the
+            // runner: a dotted selection may be that framework's (a Java
+            // class, a pytest module or file). Its results carry a place or
+            // an enclosing class, which .NET results never do, and are
+            // named `place::test` (`calc.CalcTest::adds`,
+            // `tests.test_x.TestCls::test_a`): checked by pytest's rule for
+            // such names, so one of the place's own tests must have run
+            // (0.3.7 release-candidate probe).
+            if trx && ran == Some(false) && runner == crate::config::Runner::Other {
+                let placed: Vec<(String, Outcome)> = sup
+                    .lifecycle
+                    .outcomes()
+                    .iter()
+                    .filter(|(k, _)| !sup.superseded.contains(*k))
+                    .filter(|(k, _)| {
+                        let (place, name) = k.split_once('\u{1f}').unwrap_or(("", k));
+                        !place.is_empty() || name.contains("::")
+                    })
+                    .map(|(k, o)| (key_display(k).to_owned(), *o))
+                    .collect();
+                if !placed.is_empty()
+                    && selection_ran(sel, &placed, crate::config::Runner::Pytest) == Some(true)
+                {
+                    ran = Some(true);
+                }
+            }
+            if ran == Some(false) {
                 let mut others: Vec<String> = results
                     .into_iter()
                     .filter(|(_, o)| *o != Outcome::Skipped)
