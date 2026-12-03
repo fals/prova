@@ -113,10 +113,17 @@ What follows from the rules above, so it is not a surprise:
   longer path. A `describe` block names the tests whose full name starts
   with it and ` > `, as `-t` matches them, so a title holding ` > ` counts
   too; an `it.each` template is selected by its cases' names (`muls 1`),
-  not by its own (`muls`). A .NET test named in prose (xUnit
-  `DisplayName`), or with other characters than a dotted name has (a
-  generic's `<T>`), is known by that name: a run that has one is not
-  checked against a dotted selection. The runner is read from the select
+  not by its own (`muls`). A .NET selection in a run with a TRX file is
+  checked against the tests that file lists, by class and method with a
+  case's arguments (`Sum(x: 1)`, `Row(1,2)`), whatever name they were
+  shown under (a `DisplayName`); an NUnit `TestName` is the method name
+  the TRX file gives. A run that has a test named otherwise than a dotted
+  name (a generic class or method; a `DisplayName` with no TRX file) is
+  not checked against a dotted selection, and neither is a selection
+  written with a space before its arguments (`Row (1,2)`). An MSTest data
+  row with a `DisplayName` has no arguments in its TRX file: select it by
+  its method, since a selection by its arguments fails. The runner is
+  read from the select
   command (`go test -run`, `pytest`, `-t`, `-Dtest=`,
   `FullyQualifiedName`); behind a wrapper that hides it, a Go package
   whose path reads like a Vitest file under a test-named directory

@@ -23,6 +23,11 @@ pub struct Case {
     /// Body of the final `<failure>`/`<error>` (stack trace, captured
     /// output), unclipped: kept as the failing test's own output.
     pub output: Option<String>,
+    /// TRX only: the test by its class and method in the code
+    /// (`TestMethod`), with a case's arguments, where its name is another
+    /// (a `DisplayName`, issue #138); otherwise its name. A selection is
+    /// checked against these.
+    pub code_name: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -181,6 +186,7 @@ fn parse_junit(xml: &str) -> Result<(Vec<Case>, Vec<String>), ParseError> {
                     )),
                 }],
                 output: None,
+                code_name: None,
             });
         }
     };
@@ -212,6 +218,7 @@ fn parse_junit(xml: &str) -> Result<(Vec<Case>, Vec<String>), ParseError> {
             },
             attempts,
             output: c.final_body,
+            code_name: None,
         });
     };
 
@@ -396,11 +403,35 @@ fn trx_name(class: Option<&str>, test_name: &str) -> String {
     }
 }
 
+/// A TRX case by its class and method in the code, with its case's
+/// arguments: what a selection names. NUnit's method carries the arguments
+/// (`Sq(2)`); MSTest writes a data row `Row (1,2)`; an xUnit `DisplayName`
+/// replaces the name, keeping a theory case's arguments (`sums(x: 1)`),
+/// and parentheses inside a display name are no arguments.
+fn code_name(def: Option<&(String, Option<String>)>, name: &str) -> String {
+    let Some((class, Some(method))) = def.filter(|d| !d.0.is_empty()) else {
+        return name.to_owned();
+    };
+    let code = format!("{class}.{method}");
+    if method.contains('(') {
+        return code;
+    }
+    let (head, args) = name.split_at(name.find('(').unwrap_or(name.len()));
+    let own = head.trim_end() == code;
+    if args.ends_with(')') && (own || !head.ends_with(' ')) {
+        format!("{code}{args}")
+    } else {
+        code
+    }
+}
+
 fn parse_trx(xml: &str) -> Result<Vec<Case>, ParseError> {
     let mut r = Reader::from_str(xml);
     // (test id, case with the bare testName as key)
     let mut out: Vec<(Option<String>, Case)> = Vec::new();
-    let mut classes: std::collections::HashMap<String, String> = Default::default();
+    // test id -> (class, method)
+    let mut classes: std::collections::HashMap<String, (String, Option<String>)> =
+        Default::default();
     let mut def_id: Option<String> = None;
     let mut cur: Option<(Option<String>, String, Outcome, Option<u64>)> = None;
     let mut in_message = false;
@@ -418,6 +449,7 @@ fn parse_trx(xml: &str) -> Result<Vec<Case>, ParseError> {
                     message: clip(msg),
                 }],
                 output: (c.2.is_failure() && !msg.trim().is_empty()).then(|| msg.trim().to_owned()),
+                code_name: None,
             },
         ));
     };
@@ -435,7 +467,10 @@ fn parse_trx(xml: &str) -> Result<Vec<Case>, ParseError> {
                     b"UnitTest" => def_id = attr(e, b"id").filter(|_| !empty),
                     b"TestMethod" => {
                         if let (Some(id), Some(class)) = (def_id.as_ref(), attr(e, b"className")) {
-                            classes.insert(id.clone(), trx_class(&class).to_owned());
+                            classes.insert(
+                                id.clone(),
+                                (trx_class(&class).to_owned(), attr(e, b"name")),
+                            );
                         }
                     }
                     b"UnitTestResult" => {
@@ -481,8 +516,9 @@ fn parse_trx(xml: &str) -> Result<Vec<Case>, ParseError> {
     Ok(out
         .into_iter()
         .map(|(id, mut case)| {
-            let class = id.and_then(|i| classes.get(&i).map(String::as_str));
-            case.key.name = trx_name(class, &case.key.name);
+            let def = id.and_then(|i| classes.get(&i));
+            case.key.name = trx_name(def.map(|d| d.0.as_str()), &case.key.name);
+            case.code_name = Some(code_name(def, &case.key.name));
             case
         })
         .collect())
@@ -685,6 +721,83 @@ mod tests {
         if let Ok(c) = partial {
             assert_eq!(c.len(), 1);
         }
+    }
+
+    #[test]
+    fn an_xunit_display_name_keeps_the_method_it_runs() {
+        // Issue #138, xUnit's own TRX: the name stays the display name,
+        // the method comes from `TestMethod`.
+        let cases = parse(&fixture("xunit-displayname.trx")).unwrap();
+        let names: Vec<(&str, Option<&str>)> = cases
+            .iter()
+            .map(|c| (c.key.name.as_str(), c.code_name.as_deref()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (
+                    "Calc3.Tests.adds two numbers",
+                    Some("Calc3.Tests.AddsPretty")
+                ),
+                ("Calc3.Tests.Adds_slow", Some("Calc3.Tests.Adds_slow")),
+            ]
+        );
+        let dotted = parse(&fixture("xunit-displayname-dotted.trx")).unwrap();
+        assert_eq!(dotted[0].key.name, "Calc3.Tests.Muls.v2");
+        assert_eq!(dotted[0].code_name.as_deref(), Some("Calc3.Tests.MulsV2"));
+        // A theory's case keeps its arguments with its method.
+        let theory = parse(&fixture("xunit-displayname-theory.trx")).unwrap();
+        let mut codes: Vec<_> = theory
+            .iter()
+            .filter_map(|c| c.code_name.as_deref())
+            .collect();
+        codes.sort();
+        assert_eq!(codes, ["Calc3.Tests.Sum(x: 1)", "Calc3.Tests.Sum(x: 2)"]);
+        // MSTest writes a data row `Param (1,2)`: the method's own name.
+        let row = parse(
+            r#"<TestRun xmlns="x"><Results><UnitTestResult testId="1" testName="Param (1,2)" outcome="Passed" /></Results><TestDefinitions><UnitTest name="Param" id="1"><TestMethod className="Ms.CalcTests" name="Param" /></UnitTest></TestDefinitions></TestRun>"#,
+        )
+        .unwrap();
+        assert_eq!(row[0].code_name.as_deref(), Some("Ms.CalcTests.Param(1,2)"));
+        // MSTest gives a display-named row no arguments (docs/scope.md).
+        let rows = parse(&fixture("mstest-datarow-displayname.trx")).unwrap();
+        let mut codes: Vec<_> = rows.iter().filter_map(|c| c.code_name.as_deref()).collect();
+        codes.sort();
+        assert_eq!(codes, ["Ms3.CalcTests.Add", "Ms3.CalcTests.Add(1,2)"]);
+        // NUnit's method name carries the case's arguments already.
+        let nunit = parse(&fixture("nunit-testcase.trx")).unwrap();
+        let mut codes: Vec<_> = nunit
+            .iter()
+            .filter_map(|c| c.code_name.as_deref())
+            .collect();
+        codes.sort();
+        assert_eq!(
+            codes,
+            [
+                "Nu2.CalcTests.Sq(1)",
+                "Nu2.CalcTests.Sq(2)",
+                "Nu2.CalcTests.SqSkip(1)",
+                "Nu2.CalcTests.SqSkipMore",
+                "Nu2.CalcTests.Str(\"a.b\")",
+                "Nu2.CalcTests.Str(\"x(y)\")",
+            ]
+        );
+        // Parentheses inside a display name are no case's arguments.
+        let prose = parse(
+            r#"<TestRun xmlns="x"><Results><UnitTestResult testId="1" testName="adds (two) numbers" outcome="Passed" /></Results><TestDefinitions><UnitTest name="adds (two) numbers" id="1"><TestMethod className="Calc3.Tests" name="AddsTwo" /></UnitTest></TestDefinitions></TestRun>"#,
+        )
+        .unwrap();
+        assert_eq!(prose[0].code_name.as_deref(), Some("Calc3.Tests.AddsTwo"));
+        // A theory's case and an NUnit name are the code's own.
+        let own = parse(&fixture("results.trx")).unwrap();
+        assert!(
+            own.iter()
+                .all(|c| c.code_name.as_ref() == Some(&c.key.name)),
+            "{own:?}"
+        );
+        // A JUnit report has no method apart from its name.
+        let junit = parse(&fixture("surefire.xml")).unwrap();
+        assert!(junit.iter().all(|c| c.code_name.is_none()));
     }
 
     #[test]

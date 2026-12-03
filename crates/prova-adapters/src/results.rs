@@ -231,6 +231,9 @@ impl ResultFiles {
                 continue;
             }
             for case in cases {
+                if let (Some(code), Some(last)) = (&case.code_name, case.attempts.last()) {
+                    report.by_method.push((code.clone(), last.outcome));
+                }
                 if let Some(out) = &case.output {
                     report.test_outputs.push((case.key.clone(), out.clone()));
                 }

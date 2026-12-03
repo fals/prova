@@ -205,3 +205,190 @@ OUT\n",
     assert_eq!(o.status.code(), Some(1), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
 }
+
+/// Issue #138: an xUnit `DisplayName` ("adds two numbers") turned the
+/// dotted check off, so `Calc3.Tests.Adds` passed when only `Adds_slow` and
+/// the display-named `AddsPretty` ran. The TRX is xUnit's own
+/// (prova-adapters fixtures/junit/xunit-displayname.trx).
+#[test]
+fn an_xunit_display_name_does_not_turn_the_selection_check_off() {
+    let d = workspace("xunitdisplay");
+    let trx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit/xunit-displayname.trx"
+    );
+    suite(
+        &d,
+        "d",
+        &format!(
+            "{WORK_SH}mkdir -p TestResults && cp '{trx}' TestResults/r.trx && echo dotnet test --filter FullyQualifiedName~{{filter}} >/dev/null"
+        ),
+    );
+    let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.Adds"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+    // The display-named test itself is selected by its method.
+    let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.AddsPretty"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+}
+
+/// Issue #138: an xUnit `DisplayName` that reads like a dotted name
+/// (`Calc3.Tests.Muls.v2`) passed `Calc3.Tests.Muls` as a class of it,
+/// though only the method `MulsV2` ran.
+#[test]
+fn an_xunit_display_name_is_not_read_as_a_class() {
+    let d = workspace("xunitdotted");
+    let trx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit/xunit-displayname-dotted.trx"
+    );
+    suite(
+        &d,
+        "d",
+        &format!(
+            "{WORK_SH}mkdir -p TestResults && cp '{trx}' TestResults/r.trx && echo dotnet test --filter FullyQualifiedName~{{filter}} >/dev/null"
+        ),
+    );
+    let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.Muls"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+    let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.MulsV2"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+}
+
+/// Issue #138 review: an xUnit theory with a `DisplayName` names its cases
+/// `sums(x: 1)`; one case is selected by its method and arguments.
+#[test]
+fn an_xunit_display_named_theory_case_is_selected_by_its_method() {
+    let d = workspace("xunittheory");
+    let trx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit/xunit-displayname-theory.trx"
+    );
+    suite(
+        &d,
+        "d",
+        &format!(
+            "{WORK_SH}mkdir -p TestResults && cp '{trx}' TestResults/r.trx && echo dotnet test --filter FullyQualifiedName~{{filter}} >/dev/null"
+        ),
+    );
+    for (sel, code) in [
+        ("Calc3.Tests.Sum", 0),
+        ("Calc3.Tests.Sum(x: 1)", 0),
+        ("Calc3.Tests.Sum(x: 3)", 1),
+    ] {
+        let o = prova(&d, &["run", "d", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(code), "{sel}: {out}");
+    }
+}
+
+/// Issue #138 probe: `Target` shown as `Calc3.Tests.TargetMore` (its
+/// `DisplayName`) and skipped, next to the real `TargetMore` that passed.
+/// The selected method did not run.
+#[test]
+fn a_display_name_taken_from_another_test_does_not_pass_its_selection() {
+    let d = workspace("xunitcollision");
+    let trx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit/xunit-displayname-collision.trx"
+    );
+    suite(
+        &d,
+        "d",
+        &format!(
+            "{WORK_SH}mkdir -p TestResults && cp '{trx}' TestResults/r.trx && echo dotnet test --filter FullyQualifiedName~{{filter}} >/dev/null"
+        ),
+    );
+    let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.Target"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
+    let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.TargetMore"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+}
+
+/// Issue #138 probe: with the console logger beside TRX, the cases come
+/// by their display names (`Skipped prod(x: 1)`). A skipped case, and a
+/// case that does not exist, are not passes. Console and TRX are one real
+/// run's (prova-adapters fixtures/junit/xunit-displayname-console.*).
+#[test]
+fn display_named_cases_beside_the_console_are_checked_by_their_method() {
+    let d = workspace("xunitconsole");
+    let f = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit/xunit-displayname-console"
+    );
+    suite(
+        &d,
+        "d",
+        &format!(
+            "{WORK_SH}cat '{f}.txt'; mkdir -p TestResults && cp '{f}.trx' TestResults/r.trx && echo dotnet test --filter FullyQualifiedName~{{filter}} >/dev/null"
+        ),
+    );
+    for (sel, code) in [
+        ("Calc3.Tests.Prod(x: 1)", 1),
+        ("Calc3.Tests.Sum(x: 3)", 1),
+        ("Calc3.Tests.Sum(x: 1)", 0),
+        ("Calc3.Tests.Prod", 0),
+    ] {
+        let o = prova(&d, &["run", "d", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(code), "{sel}: {out}");
+    }
+}
+
+/// Issue #138 probe: NUnit's TRX names a case's method with its arguments
+/// (`Sq(2)`); a case that ran passes its selection, an ignored one not.
+#[test]
+fn an_nunit_case_is_checked_by_its_method_and_arguments() {
+    let d = workspace("nunitcase");
+    let trx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit/nunit-testcase.trx"
+    );
+    suite(
+        &d,
+        "d",
+        &format!(
+            "{WORK_SH}mkdir -p TestResults && cp '{trx}' TestResults/r.trx && echo dotnet test --filter FullyQualifiedName~{{filter}} >/dev/null"
+        ),
+    );
+    for (sel, code) in [
+        ("Nu2.CalcTests.Sq(2)", 0),
+        ("Nu2.CalcTests.Sq(1)", 1),
+        ("Nu2.CalcTests.Sq", 0),
+        ("Nu2.CalcTests.SqSkip", 1),
+    ] {
+        let o = prova(&d, &["run", "d", "--select", sel]);
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(code), "{sel}: {out}");
+    }
+}
+
+/// Issue #138 review: a suite that runs Go beside a .NET project (a TRX
+/// file) selects a Go test by its package; the TRX file's tests are not
+/// the only ones that ran. The Go lines are `go test -v`'s own.
+#[test]
+fn a_trx_file_does_not_hide_another_frameworks_tests() {
+    let d = workspace("trxmixed");
+    let trx = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prova-adapters/fixtures/junit/xunit-displayname.trx"
+    );
+    suite(
+        &d,
+        "m",
+        &format!(
+            "{WORK_SH}printf '=== RUN   TestAdd\\n--- PASS: TestAdd (0.00s)\\nPASS\\nok  \\texample.com/calc\\t0.012s\\n'; mkdir -p TestResults && cp '{trx}' TestResults/r.trx; echo make test T={{filter}} >/dev/null"
+        ),
+    );
+    let o = prova(&d, &["run", "m", "--select", "example.com/calc::TestAdd"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{out}");
+}
