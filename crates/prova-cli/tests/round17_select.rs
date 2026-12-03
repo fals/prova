@@ -491,7 +491,8 @@ fn a_skipped_pytest_class_beside_a_trx_file_still_did_not_run() {
 /// xUnit's `DisplayName = "Add::fast"` reads like a place and its test
 /// (`Mix.T.Add` and `fast`): beside a script it passed `Mix.T.Add`, whose
 /// test was skipped (fixtures/junit/xunit-displayname-colon.trx, 0.3.7
-/// release-candidate probe), alone and beside pytest.
+/// release-candidate probe), alone and beside a line in pytest's `-v`
+/// format.
 #[test]
 fn a_display_name_holding_colons_does_not_pass_a_skipped_test() {
     let d = workspace("trxcolon");
@@ -505,6 +506,20 @@ fn a_display_name_holding_colons_does_not_pass_a_skipped_test() {
         assert_eq!(o.status.code(), Some(1), "{more}: {out}");
         assert!(out.contains("that test did not run"), "{more}: {out}");
     }
+}
+
+/// The same display name when the selected method did not run at all: no
+/// TRX case names `Mix.T.Add`, so the results of another framework are
+/// looked at, and `Mix.T.Add::fast`, a .NET name with no place or class,
+/// is none of them (fixtures/junit/xunit-displayname-colon-only.trx).
+#[test]
+fn a_display_name_holding_colons_is_no_other_frameworks_test() {
+    let d = workspace("trxcolononly");
+    script_beside(&d, "xunit-displayname-colon-only.trx", "");
+    let o = prova(&d, &["run", "w", "--select", "Mix.T.Add"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("that test did not run"), "{out}");
 }
 
 /// A Vitest file reads dotted (`calc.test.ts`) but is only Vitest's own
