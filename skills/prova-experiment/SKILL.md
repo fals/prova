@@ -65,7 +65,11 @@ prova exp new <name> --hypothesis "<what you expect and why>" \
   Commit anything else first (for example the files `prova init` wrote):
   a candidate is the whole working tree, so uncommitted files become part
   of every candidate's difference.
-- `--better higher` for accuracy, throughput, hit rate.
+- `--better higher` for accuracy, throughput, hit rate. A metric or
+  guardrail named like a rate (`*_per_s`, `hz`, `throughput`) must say its
+  direction; a metric reported in a unit like `MB/s` while lower counts as
+  better gets a caveat. Report each metric in one unit: two units, across
+  trials or within one, void the comparison.
 - `--guardrail mem_kb` (or `NAME:higher`) rejects a change that makes that
   metric worse, whatever the primary metric does. Every trial of both arms
   must report it, as often as the other arm and in one unit: a candidate

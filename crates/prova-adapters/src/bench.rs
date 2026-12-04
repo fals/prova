@@ -76,10 +76,23 @@ pub fn counts(output: &str) -> Vec<(String, usize)> {
     by.into_iter().collect()
 }
 
+/// The unit of a metric one output reported in several units.
+pub const MIXED: &str = "mixed:";
+
 fn median_per_metric(raw: Vec<Metric>) -> Vec<Metric> {
     let mut by: BTreeMap<String, (Vec<f64>, Option<String>)> = BTreeMap::new();
     for (name, v, unit) in raw {
         let e = by.entry(name).or_insert_with(|| (Vec::new(), unit.clone()));
+        // One output reporting a metric in two units (`80 ms` and `0.08 s`,
+        // or a unit on some lines only) has no median: say so in the unit,
+        // which the experiment then refuses (RC 0.3.8 candidate 6).
+        if e.1 != unit && !e.1.as_deref().is_some_and(|u| u.starts_with(MIXED)) {
+            e.1 = Some(format!(
+                "{MIXED} {} and {}",
+                e.1.as_deref().unwrap_or("no unit"),
+                unit.as_deref().unwrap_or("no unit")
+            ));
+        }
         e.0.push(v);
     }
     by.into_iter()
@@ -356,6 +369,19 @@ fn benchmarkdotnet(lines: &[&str], out: &mut Vec<Metric>) {
 
 #[cfg(test)]
 mod tests {
+    /// RC 0.3.8 candidate 6: `80 ms` and `0.08 s` in one trial were
+    /// averaged as numbers. A metric one output reports in two units is
+    /// marked so, and the experiment refuses it.
+    #[test]
+    fn a_metric_in_two_units_in_one_output_is_marked_mixed() {
+        let out = "{\"metric\":\"lat\",\"value\":80,\"unit\":\"ms\"}\n{\"metric\":\"lat\",\"value\":0.08,\"unit\":\"s\"}\n{\"metric\":\"n\",\"value\":1}\n{\"metric\":\"n\",\"value\":2}\n";
+        let m = super::parse(out);
+        let lat = m.iter().find(|x| x.0 == "lat").unwrap();
+        assert_eq!(lat.2.as_deref(), Some("mixed: ms and s"));
+        let n = m.iter().find(|x| x.0 == "n").unwrap();
+        assert_eq!(n.2, None, "one unit (none) is not mixed");
+    }
+
     use super::*;
 
     fn fixture(name: &str) -> String {

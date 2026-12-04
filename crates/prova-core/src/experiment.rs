@@ -1112,25 +1112,38 @@ fn run_trial(
         }
     });
     let limit = Duration::from_millis(p.kill_after_ms);
+    // The exit is timed where the process is reaped, not at the next poll:
+    // a 5 ms poll put wall_ms in 5 ms steps, and an interval of steps can
+    // miss the true change (RC 0.3.8 candidate 6: +2.4% [+2.3%, +2.4%] for
+    // a true +1.4%).
+    let (etx, erx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = child.wait();
+        let _ = etx.send((r, Instant::now()));
+    });
     let mut text = String::new();
-    let status = loop {
+    let (status, ended) = loop {
         while let Ok(line) = rx.try_recv() {
             writeln!(log, "{line}")?;
             text.push_str(&line);
             text.push('\n');
         }
-        if let Some(s) = child.try_wait()? {
-            break Some(s);
+        if let Ok((r, at)) = erx.try_recv() {
+            break (Some(r?), at);
         }
         if start.elapsed() > limit {
             process::kill_group(pgid);
-            let _ = child.wait();
+            let at = erx.recv().map_or_else(|_| Instant::now(), |(_, at)| at);
             writeln!(log, "prova: killed after {}ms", p.kill_after_ms)?;
-            break None;
+            break (None, at);
         }
-        std::thread::sleep(Duration::from_millis(5));
+        // Waits for output or the exit, whichever comes first.
+        match erx.recv_timeout(Duration::from_millis(5)) {
+            Ok((r, at)) => break (Some(r?), at),
+            Err(_) => continue,
+        }
     };
-    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let wall_ms = ended.duration_since(start).as_secs_f64() * 1000.0;
     // Bounded drain of remaining stdout.
     let until = Instant::now() + Duration::from_secs(1);
     while let Ok(line) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -1649,6 +1662,15 @@ fn work_comparison(
                 .collect::<rusqlite::Result<_>>()?;
             let distinct: std::collections::BTreeSet<&str> =
                 units.iter().map(|(_, u)| u.as_str()).collect();
+            // The metric parsers mark an output that reported one metric in
+            // several units as `mixed: a and b` (prova-adapters bench.rs).
+            if let Some(mixed) = distinct.iter().find(|u| u.starts_with("mixed:")) {
+                let reason = format!(
+                    "{metric} was reported in more than one unit within a trial ({}): values in different units have no median, so the comparison is void (report one unit)",
+                    mixed.trim_start_matches("mixed:").trim()
+                );
+                return end_void(store, &exp, comparison, &cand_name, &reason);
+            }
             if distinct.len() > 1 {
                 let of = |base: bool| {
                     let u: Vec<String> = units
@@ -1755,6 +1777,32 @@ fn work_comparison(
                 caveats.push(format!(
                     "{others} other experiment(s) measured {} on this baseline: across them one lucky ACCEPT is likelier",
                     p.metric
+                ));
+            }
+        }
+        // A rate (MB/s, ops/s, Hz) where the protocol says lower is better:
+        // usually a forgotten --better higher, which reverses the verdict
+        // (RC 0.3.8 candidate 6: a 2x slowdown read "1.99x better").
+        for (metric, better) in std::iter::once((&p.metric, p.better))
+            .chain(p.guardrails.iter().map(|g| (&g.metric, g.better)))
+        {
+            if better != Better::Lower {
+                continue;
+            }
+            let unit: Option<String> = store
+                .conn()
+                .query_row(
+                    "SELECT MAX(unit) FROM samples WHERE comparison = ?1 AND metric = ?2",
+                    params![comparison, metric],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(u) = unit
+                && (u.ends_with("/s") || u.eq_ignore_ascii_case("hz"))
+            {
+                caveats.push(format!(
+                    "{metric} is reported in {u}, a rate, and this protocol counts lower as better: if higher is better, this verdict is reversed"
                 ));
             }
         }
