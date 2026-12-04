@@ -758,8 +758,10 @@ fn wall_time_is_not_rounded_to_a_poll() {
         .collect();
     assert_eq!(walls.len(), 12, "{t}");
     let min = walls.iter().copied().fold(f64::INFINITY, f64::min);
+    // A 5 ms poll can never read less than 5 ms; a timed reap reads about
+    // 1 ms here, with room for a slow runner (review of #160).
     assert!(
-        min < 4.5,
+        min < 5.0,
         "a trial that exits at once took {min} ms: {walls:?}"
     );
 }

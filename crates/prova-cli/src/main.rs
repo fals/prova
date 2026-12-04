@@ -1032,20 +1032,52 @@ fn warn_unfrozen_oracle_paths(p: &experiment::Protocol, root: &Path) {
 /// "1.99x better" (RC 0.3.8 candidate 6), so its direction must be said.
 fn looks_like_rate(metric: &str) -> bool {
     let m = metric.to_ascii_lowercase();
-    [
-        "per_s",
-        "per_sec",
-        "per_second",
-        ".hz",
-        "_hz",
-        "/s",
-        "qps",
-        "rps",
-    ]
-    .iter()
-    .any(|end| m.ends_with(end))
-        || m == "hz"
-        || m.contains("throughput")
+    // The last word decides: `throughput_latency_ms` is a time (review of
+    // #160), `ops_per_s` and `BenchmarkX.hz` are rates.
+    let last = m
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    ["per_s", "per_sec", "per_second", "/s"]
+        .iter()
+        .any(|end| m.ends_with(end))
+        || [
+            "hz",
+            "qps",
+            "rps",
+            "fps",
+            "iops",
+            "mbps",
+            "gbps",
+            "throughput",
+        ]
+        .contains(&last)
+}
+
+#[cfg(test)]
+mod rate_tests {
+    #[test]
+    fn rates_are_told_by_their_last_word() {
+        for m in [
+            "BenchmarkWork.mb_per_s",
+            "PrimesBench.countPrimes.ops_per_s",
+            "countPrimes.hz",
+            "throughput",
+            "api.qps",
+            "disk_iops",
+        ] {
+            assert!(super::looks_like_rate(m), "{m}");
+        }
+        for m in [
+            "wall_ms",
+            "throughput_latency_ms",
+            "BenchmarkX.ns_per_op",
+            "errors",
+            "steps",
+        ] {
+            assert!(!super::looks_like_rate(m), "{m}");
+        }
+    }
 }
 
 fn parse_guardrails(list: &[String]) -> Result<Vec<experiment::Guardrail>> {
@@ -2074,6 +2106,17 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
         }
         ExpCmd::Protocol { name, change: c } => {
             let mut p = experiment::get(&store, &name)?.protocol;
+            // A new metric named like a rate must say its direction, as in
+            // `exp new` (review of #160).
+            if let Some(v) = &c.metric
+                && c.better.is_none()
+                && looks_like_rate(v)
+            {
+                return Err(UsageError(format!(
+                    "{v} looks like a rate, where higher is usually better: pass --better higher (or --better lower if lower is better here)"
+                ))
+                .into());
+            }
             if let Some(v) = c.metric {
                 p.metric = v;
             }

@@ -1133,14 +1133,22 @@ fn run_trial(
         }
         if start.elapsed() > limit {
             process::kill_group(pgid);
-            let at = erx.recv().map_or_else(|_| Instant::now(), |(_, at)| at);
+            // Bounded (ADR 0004): a child stuck in the kernel is not waited
+            // for longer than this.
+            let at = erx
+                .recv_timeout(Duration::from_secs(5))
+                .map_or_else(|_| Instant::now(), |(_, at)| at);
             writeln!(log, "prova: killed after {}ms", p.kill_after_ms)?;
             break (None, at);
         }
-        // Waits for output or the exit, whichever comes first.
+        // Waits up to 5 ms for the exit; output is drained at the top.
         match erx.recv_timeout(Duration::from_millis(5)) {
             Ok((r, at)) => break (Some(r?), at),
-            Err(_) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            // The waiter is gone without an answer: the exit is unknown.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break (None, Instant::now());
+            }
         }
     };
     let wall_ms = ended.duration_since(start).as_secs_f64() * 1000.0;
