@@ -1123,7 +1123,10 @@ fn a_verdict_without_oracle_or_spec_carries_a_caveat_and_a_careful_next() {
         "{t}"
     );
     assert!(
-        t.contains("next: keep it once its correctness is checked (tests, or an --oracle)"),
+        // It is already the best: say so, and how to undo it (RC 0.3.8 cold
+        // agent: "keep it" beside a decision that had kept it).
+        t.contains("next: it is the best now, but only its speed was checked: run the tests")
+            && t.contains("prova exp best e <label>"),
         "{t}"
     );
     let r = json(&prova(&d, &["exp", "status", "e", "--json"]));

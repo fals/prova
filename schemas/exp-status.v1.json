@@ -338,6 +338,14 @@
           ],
           "format": "double"
         },
+        "estimate": {
+          "description": "The relative change the test estimates (Hodges-Lehmann shift over\nthe baseline median), same sign as `change`, always inside\n`change_ci`: the number the verdict gives. `change` (of the medians)\ncan differ from it, and on skewed samples fall outside the interval.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "in_verdict": {
           "description": "Whether this test decided the verdict (primary and guardrails).",
           "type": "boolean"

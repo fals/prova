@@ -1399,11 +1399,16 @@ fn upsert_guard_hook(path: &Path) -> Result<Section> {
     } else {
         match serde_json::from_str(&text) {
             Ok(v @ serde_json::Value::Object(_)) => v,
-            _ => {
+            Ok(_) => {
                 return Ok(Section::Skipped(
                     "not a JSON object; add the `prova guard` hook by hand (see skill prova-test)"
                         .to_owned(),
                 ));
+            }
+            Err(e) => {
+                return Ok(Section::Skipped(format!(
+                    "invalid JSON ({e}), left as it is; fix it, then run `prova init` again or add the `prova guard` hook by hand (see skill prova-test)"
+                )));
             }
         }
     };

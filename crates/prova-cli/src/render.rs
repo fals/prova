@@ -1020,6 +1020,27 @@ fn print_columns(rows: &[Vec<String>]) {
     }
 }
 
+/// "better" or "worse" for a metric with a direction that moved, unless a
+/// test says the move is noise: p (adjusted, when it is) of at least 0.05,
+/// or an interval of the change that holds 0 (RC 0.3.8: a guardrail at
+/// p=0.39 read "better").
+fn direction(m: &prova_core::exp_view::MetricRow) -> Option<&'static str> {
+    let (better, d) = (m.better?, m.difference?);
+    if d == 0.0 {
+        return None;
+    }
+    if let Some(t) = &m.test {
+        // The p the verdict used: Holm-adjusted for the primary metric.
+        let noise = t.p_adjusted.unwrap_or(t.p) >= 0.05
+            || t.change_ci.is_some_and(|(lo, hi)| lo <= 0.0 && hi >= 0.0);
+        if noise {
+            return None;
+        }
+    }
+    let good = (d < 0.0) == (better == prova_core::experiment::Better::Lower);
+    Some(if good { "better" } else { "worse" })
+}
+
 /// Every metric of a comparison (ADR 0039): role, medians, change, and the
 /// test once decided; descriptive only before.
 fn metric_table(c: &prova_core::experiment::ComparisonReport) {
@@ -1066,7 +1087,10 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
         };
         // The change of medians (the verdict's "improved +x%" is the same
         // number with positive = better: the word says which way it went).
-        let mut change = match (m.change, m.difference) {
+        // Once tested, the test's estimate: the verdict's number, inside the
+        // interval printed next to it (review of #151).
+        let estimate = m.test.as_ref().and_then(|t| t.estimate);
+        let mut change = match (estimate.or(m.change), m.difference) {
             (Some(c), _) => pct(c),
             // A baseline median of 0 has no relative change: the difference.
             (None, Some(d)) => format!(
@@ -1079,11 +1103,9 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
         if let Some((lo, hi)) = m.test.as_ref().and_then(|t| t.change_ci) {
             change.push_str(&format!(" [{}, {}]", pct(lo), pct(hi)));
         }
-        if let (Some(better), Some(d)) = (m.better, m.difference)
-            && d != 0.0
-        {
-            let good = (d < 0.0) == (better == prova_core::experiment::Better::Lower);
-            change.push_str(if good { " better" } else { " worse" });
+        if let Some(word) = direction(m) {
+            change.push(' ');
+            change.push_str(word);
         }
         let mut row = vec![
             m.metric.clone(),
@@ -1356,8 +1378,8 @@ pub fn experiment_with_next(
                 if r.protocol.oracle.is_none() && r.protocol.specs.is_empty() =>
             {
                 format!(
-                    "keep it once its correctness is checked (tests, or an --oracle); try the next idea, or `prova exp revalidate {}`",
-                    r.experiment
+                    "it is the best now, but only its speed was checked: run the tests (or add an --oracle); if they fail, put the earlier best back with `prova exp best {} <label> --reason \"...\"`; then try the next idea, or `prova exp revalidate {}`",
+                    r.experiment, r.experiment
                 )
             }
             ("decided", Some("accept")) => format!(
@@ -1366,6 +1388,10 @@ pub fn experiment_with_next(
             ),
             ("decided", _) => format!(
                 "discard it; record another candidate: prova exp candidate {}",
+                r.experiment
+            ),
+            ("cancelled", _) => format!(
+                "no verdict, it was cancelled; to measure it again: prova exp run {}",
                 r.experiment
             ),
             _ => format!(
@@ -1420,6 +1446,62 @@ mod tests {
             super::clean("\u{1b}[31m-   x\u{1b}(B\u{1b}[m done\u{7}"),
             "-   x done"
         );
+    }
+}
+
+#[cfg(test)]
+mod direction_tests {
+    use prova_core::exp_view::{MetricRow, MetricTest, Role};
+    use prova_core::experiment::Better;
+
+    fn row(difference: f64, test: Option<MetricTest>) -> MetricRow {
+        MetricRow {
+            metric: "m".into(),
+            unit: None,
+            role: Role::Guardrail,
+            better: Some(Better::Lower),
+            n_baseline: 5,
+            n_candidate: 5,
+            baseline_median: Some(100.0),
+            candidate_median: Some(100.0 + difference),
+            baseline_mad: Some(1.0),
+            candidate_mad: Some(1.0),
+            change: Some(difference / 100.0),
+            difference: Some(difference),
+            test,
+        }
+    }
+
+    fn test(p: f64, ci: Option<(f64, f64)>) -> MetricTest {
+        MetricTest {
+            p,
+            p_adjusted: None,
+            change_ci: ci,
+            estimate: None,
+            confidence: Some(0.95),
+            in_verdict: true,
+        }
+    }
+
+    /// RC 0.3.8 probe: a guardrail at p=0.39 whose interval holds 0 read
+    /// "-0.7% [-1.8%, +0.8%] better".
+    #[test]
+    fn noise_gets_no_direction() {
+        let d = |r: &MetricRow| super::direction(r);
+        assert_eq!(d(&row(-0.7, Some(test(0.39, Some((-0.018, 0.008)))))), None);
+        assert_eq!(d(&row(2.0, Some(test(0.3, None)))), None);
+        assert_eq!(
+            d(&row(-5.0, Some(test(0.01, Some((-0.06, -0.04)))))),
+            Some("better")
+        );
+        assert_eq!(d(&row(5.0, Some(test(0.01, None)))), Some("worse"));
+        // Raw p below 0.05 but Holm-adjusted above: inconclusive, no word.
+        let mut adjusted = test(0.03, Some((-0.06, -0.04)));
+        adjusted.p_adjusted = Some(0.09);
+        assert_eq!(d(&row(-5.0, Some(adjusted))), None);
+        // Before a verdict the word describes the medians.
+        assert_eq!(d(&row(-5.0, None)), Some("better"));
+        assert_eq!(d(&row(0.0, None)), None);
     }
 }
 
