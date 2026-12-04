@@ -59,6 +59,11 @@ pub struct MetricTest {
     /// baseline median), same sign as `change`; None when the baseline
     /// median is 0 (a relative change of nothing has no meaning).
     pub change_ci: Option<(f64, f64)>,
+    /// The relative change the test estimates (Hodges-Lehmann shift over
+    /// the baseline median), same sign as `change`, always inside
+    /// `change_ci`: the number the verdict gives. `change` (of the medians)
+    /// can differ from it, and on skewed samples fall outside the interval.
+    pub estimate: Option<f64>,
     /// Confidence level of `change_ci`.
     pub confidence: Option<f64>,
     /// Whether this test decided the verdict (primary and guardrails).
@@ -137,6 +142,7 @@ pub fn metric_rows(
                         p: m.p,
                         p_adjusted: None,
                         change_ci: relative.then_some(m.improvement_ci),
+                        estimate: relative.then_some(m.improvement),
                         confidence: relative.then_some(m.confidence),
                         in_verdict: false,
                     })
@@ -177,14 +183,19 @@ fn stored_test(
     let p = m["p"].as_f64()?;
     let ci = m["improvement_ci"].as_array();
     let bounds = ci.and_then(|ci| Some((ci.first()?.as_f64()?, ci.get(1)?.as_f64()?)));
-    let change_ci = bounds.filter(|_| relative).map(|(lo, hi)| match better {
-        Some(Better::Lower) => (-hi, -lo),
-        _ => (lo, hi),
-    });
+    let lower = better == Some(Better::Lower);
+    let change_ci = bounds
+        .filter(|_| relative)
+        .map(|(lo, hi)| if lower { (-hi, -lo) } else { (lo, hi) });
+    let estimate = m["improvement"]
+        .as_f64()
+        .filter(|_| relative)
+        .map(|i| if lower { -i } else { i });
     Some(MetricTest {
         p,
         p_adjusted: m["p_adjusted"].as_f64(),
         change_ci,
+        estimate,
         confidence: m["confidence"].as_f64().filter(|_| relative),
         in_verdict: true,
     })

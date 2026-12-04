@@ -3,9 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # One temporary directory for the tests, emptied first: they leave their
-# workspaces behind (round 16: /tmp's inodes ran out). Outside the repository.
-rm -rf /tmp/prova-suite-ci && mkdir -p /tmp/prova-suite-ci
-export TMPDIR=/tmp/prova-suite-ci
+# workspaces behind (round 16: /tmp's inodes ran out). Outside the repository,
+# one per checkout: a second worktree's run would empty it under this one.
+d="/tmp/prova-suite-ci-$(basename "$PWD")"
+rm -rf "${d:?}" && mkdir -p "$d"
+export TMPDIR="$d"
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --no-fail-fast

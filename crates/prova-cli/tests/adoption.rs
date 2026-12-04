@@ -463,6 +463,9 @@ fn init_installs_the_guard_hook_and_keeps_other_settings() {
     let o = prova(&broken, &["init"]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stderr(&o).contains("settings.json"), "{}", stderr(&o));
+    // Said as what it is (RC 0.3.8 probe: "not a JSON object" for a
+    // truncated file).
+    assert!(stderr(&o).contains("invalid JSON"), "{}", stderr(&o));
     assert_eq!(
         std::fs::read_to_string(broken.join(".claude/settings.json")).unwrap(),
         "{ // comment\n}"

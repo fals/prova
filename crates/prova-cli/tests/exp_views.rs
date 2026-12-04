@@ -141,9 +141,25 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     }
     assert!(row(&out, "wall_ms").contains("primary"), "{out}");
     assert!(row(&out, "wall_ms").contains("p="), "{out}");
-    // The verdict says "improved +x%"; the table's change is the same number
-    // with its sign, and says which way is better (cold agent, #147).
-    assert!(row(&out, "wall_ms").contains("better"), "{out}");
+    // The table's change says which way is better (cold agent, #147), and
+    // the verdict gives the same change with the same sign and the unit
+    // (RC 0.3.8 cold agent: "+97.5%, positive = better" over "-97.5% better").
+    let wall = row(&out, "wall_ms");
+    assert!(wall.contains("better"), "{out}");
+    let change = wall
+        .split_whitespace()
+        .find(|w| w.ends_with('%'))
+        .unwrap_or_else(|| panic!("no change in {wall}"));
+    let reason = out
+        .lines()
+        .find(|l| l.starts_with("reason:"))
+        .unwrap_or_else(|| panic!("no reason:\n{out}"));
+    assert!(
+        reason.contains(&format!("improved: {change}")),
+        "{change} in {reason}"
+    );
+    assert!(reason.contains(" ms -> "), "medians in ms: {reason}");
+    assert!(!reason.contains("positive = better"), "{reason}");
     // No relative change of a zero baseline: the difference instead.
     let allocs = row(&out, "allocs");
     assert!(allocs.contains("+1 from 0"), "{allocs}:\n{out}");
@@ -184,10 +200,15 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     assert!(m["test"]["p"].is_number(), "{s}");
     let p = &metrics[0];
     assert_eq!(p["role"], "primary", "{s}");
-    // The change lies inside its interval: both have the sign of the change.
-    let (c, ci) = (p["change"].as_f64().unwrap(), &p["test"]["change_ci"]);
+    // The test's estimate lies inside its interval, both with the sign of
+    // the change of medians.
+    let (c, ci) = (
+        p["test"]["estimate"].as_f64().unwrap(),
+        &p["test"]["change_ci"],
+    );
     let (lo, hi) = (ci[0].as_f64().unwrap(), ci[1].as_f64().unwrap());
     assert!(c < 0.0 && lo <= c && c <= hi, "{c} in [{lo}, {hi}]: {s}");
+    assert!(p["change"].as_f64().unwrap() < 0.0, "{s}");
     assert_eq!(p["test"]["in_verdict"], true, "{s}");
     assert!(p["test"]["p_adjusted"].is_number(), "{s}");
     assert_eq!(
@@ -332,7 +353,52 @@ fn a_comparison_without_a_verdict_shows_medians_and_no_test() {
     assert!(done["comparison"]["metrics"][0]["test"].is_null(), "{done}");
     let out = text(&prova(&d, &["exp", "status", "e"]));
     assert!(out.contains("cancelled, no verdict"), "{out}");
+    // Nothing failed: the next step is not a failure log (RC 0.3.8 probe).
+    assert!(!out.contains("read what failed"), "{out}");
+    assert!(out.contains("next: no verdict, it was cancelled"), "{out}");
     assert!(row(&out, "transfer_bytes").contains("14.80 GB"), "{out}");
     let l = text(&prova(&d, &["exp", "list"]));
     assert!(l.contains("CANCELLED"), "{l}");
+}
+
+/// Review of #151: a primary metric whose baseline median is 0 has no
+/// relative change. The verdict says so at once instead of extending the
+/// comparison to its maximum trials (more trials cannot change that), and
+/// does not accept a move from 0 as a percentage (RC 0.3.8 probe).
+#[test]
+fn a_zero_baseline_primary_is_not_accepted_and_stops_at_its_trials() {
+    let d = repo("zero", "0.01");
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "allocs",
+            "--better",
+            "higher",
+            "--trials",
+            "5",
+            "--max-trials",
+            "9",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    std::fs::write(d.join("allocs"), "3").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("REJECT"), "{out}");
+    assert!(out.contains("baseline median of 0"), "{out}");
+    assert!(!out.contains("+300"), "no percentage of 0: {out}");
+    let s = json(&prova(&d, &["exp", "status", "e", "--json"]));
+    let m = &s["comparison"]["metrics"][0];
+    assert_eq!(m["metric"], "allocs", "{s}");
+    assert_eq!(m["n_candidate"], 5, "not extended to the maximum: {s}");
 }
