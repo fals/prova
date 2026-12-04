@@ -68,8 +68,11 @@ prova exp new <name> --hypothesis "<what you expect and why>" \
 - `--better higher` for accuracy, throughput, hit rate.
 - `--guardrail mem_kb` (or `NAME:higher`) rejects a change that makes that
   metric worse, whatever the primary metric does. Every trial of both arms
-  must report it, as often as the other arm: a candidate that stops
-  printing it, or prints it twice, voids the comparison.
+  must report it, as often as the other arm and in one unit: a candidate
+  that stops printing it, prints it twice or in another unit voids the
+  comparison. An ACCEPT says when a guardrail did not show it held (its
+  interval still reaches past the minimum effect) and when the trials
+  took surely longer by prova's own clock: read those caveats.
 - `--setup "npm ci"` runs once in each variant's directory before trials:
   the baseline worktree has no installed dependencies or build caches.
 - `--spec spec/x.qnt --oracle "make conformance"`: see section 5.

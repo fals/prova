@@ -58,9 +58,13 @@ prova's output piped into other commands, reads of `prova.db`, and a
 - **Deliberately adversarial experiment candidates.** prova keeps a
   candidate from changing the harness (tests, benchmarks, build files,
   expected data), checks the oracle, reports leaked processes and tracked
-  files a trial rewrote, and flags implausible wins. It does not sandbox
-  arms, hide secrets from them, or detect candidates written to fool the
-  measurement; review the candidate's diff.
+  files a trial rewrote, and flags implausible wins. Every trial of both
+  arms must report the primary metric and each guardrail as often as the
+  others, in one unit, or the comparison is void; an accept whose trials
+  took surely longer by prova's own clock carries a caveat. It does not
+  sandbox arms, hide secrets from them, or detect every candidate written
+  to fool the measurement (a candidate's code can print, or hide, lines of
+  the benchmark's own output); review the candidate's diff.
 - **Code inside the user's tests.** prova never injects code into test
   processes. Opt-in recipes (`--inject`) only set the runner's own
   options and reporters. So a stream is as prompt as its runner: Vitest's

@@ -1634,6 +1634,48 @@ fn work_comparison(
             );
             return end_void(store, &exp, comparison, &cand_name, &reason);
         }
+        // One unit per watched metric across both arms: a candidate that
+        // prints seconds where the baseline printed milliseconds was "334x
+        // better" (RC 0.3.8 candidate 5). Tools' times are already in ns.
+        for metric in &watched {
+            let mut stmt = store.conn().prepare(
+                "SELECT t.arm = 'baseline', COALESCE(s.unit, '') FROM samples s
+                   JOIN trials t ON t.comparison = s.comparison AND t.seq = s.seq
+                  WHERE s.comparison = ?1 AND s.metric = ?2 AND t.warmup = 0 AND t.state = 'complete'
+                  GROUP BY 1, 2 ORDER BY 1, 2",
+            )?;
+            let units: Vec<(bool, String)> = stmt
+                .query_map(params![comparison, metric], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let distinct: std::collections::BTreeSet<&str> =
+                units.iter().map(|(_, u)| u.as_str()).collect();
+            if distinct.len() > 1 {
+                let of = |base: bool| {
+                    let u: Vec<String> = units
+                        .iter()
+                        .filter(|(b, _)| *b == base)
+                        .map(|(_, u)| {
+                            if u.is_empty() {
+                                "no unit".to_owned()
+                            } else {
+                                u.clone()
+                            }
+                        })
+                        .collect();
+                    if u.is_empty() {
+                        "nothing".to_owned()
+                    } else {
+                        u.join(" and ")
+                    }
+                };
+                let reason = format!(
+                    "{metric} was reported in {} by the candidate's workload and in {} by the baseline's: values in different units are not comparable, so the comparison is void (report one unit in every trial)",
+                    of(false),
+                    of(true)
+                );
+                return end_void(store, &exp, comparison, &cand_name, &reason);
+            }
+        }
         // Every guardrail must be reported by every scored trial of both
         // arms: a candidate that stops printing its memory use would
         // otherwise pass a guardrail no one checked (RC 0.3.8 candidate 3).
@@ -1714,6 +1756,57 @@ fn work_comparison(
                     "{others} other experiment(s) measured {} on this baseline: across them one lucky ACCEPT is likelier",
                     p.metric
                 ));
+            }
+        }
+        if verdict == Verdict::Accept {
+            // A guardrail is rejected only when surely worse; an interval
+            // that still reaches past the minimum effect is not a guardrail
+            // that held (RC 0.3.8 candidate 5: +50% [-10%, +110%] passed
+            // silently).
+            for g in result["guardrails"].as_array().into_iter().flatten() {
+                let (Some(lo), Some(hi)) = (
+                    g["improvement_ci"][0].as_f64(),
+                    g["improvement_ci"][1].as_f64(),
+                ) else {
+                    continue;
+                };
+                let lower = g["better"] == "lower";
+                // The change interval with its own sign, then how far it
+                // reaches into worse.
+                let (cl, ch) = if lower { (-hi, -lo) } else { (lo, hi) };
+                let worst = if lower { ch } else { -cl };
+                // A guardrail from a zero baseline has no relative interval;
+                // `judge` rejects it only when surely worse, as here.
+                if worst > p.min_effect && g["baseline_median"].as_f64() != Some(0.0) {
+                    caveats.push(format!(
+                        "guardrail {} did not show it held: its change may be as bad as {:+.1}% (interval [{:+.1}%, {:+.1}%]); more trials narrow it",
+                        g["metric"].as_str().unwrap_or("?"),
+                        if lower { ch * 100.0 } else { cl * 100.0 },
+                        cl * 100.0,
+                        ch * 100.0
+                    ));
+                }
+            }
+            // prova's own clock is a check on the workload's numbers: a
+            // candidate that hides the harness's line and prints its own
+            // was accepted while its trials took 2.7x as long (RC 0.3.8
+            // candidate 5). Some benchmarks run for a fixed time, so this is
+            // a caveat, not a verdict.
+            if p.metric != "wall_ms" && !p.guardrails.iter().any(|g| g.metric == "wall_ms") {
+                let (wb, wc) = samples(store, comparison, "wall_ms")?;
+                if wb.len() >= 2 && wc.len() >= 2 {
+                    let w = measure("wall_ms", Better::Lower, &wb, &wc, p.alpha, None);
+                    if w.p < p.alpha && -w.improvement_ci.1 > p.min_effect {
+                        caveats.push(format!(
+                            "the trials took longer by an estimated {:+.1}% (wall time {} -> {}, p={:.4}) while {} improved: if the candidate does not add startup or build work to each trial, check that the workload still prints its own measurement and that the candidate's code does not print or hide benchmark lines",
+                            -w.improvement * 100.0,
+                            crate::exp_view::human(w.baseline_median, Some("ms")),
+                            crate::exp_view::human(w.candidate_median, Some("ms")),
+                            w.p,
+                            p.metric
+                        ));
+                    }
+                }
             }
         }
         if !caveats.is_empty() {

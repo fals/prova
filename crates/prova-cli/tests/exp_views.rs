@@ -71,6 +71,8 @@ fn repo(name: &str, delay: &str) -> PathBuf {
              sleep $(cat delay)\n\
              [ \"$(cat mem)\" = 1 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100}}'\n\
              [ \"$(cat mem)\" = 2 ] && echo '{{\"metric\":\"mem_kb\",\"value\":190}}' && echo '{{\"metric\":\"mem_kb\",\"value\":10}}'\n\
+             [ \"$(cat mem)\" = 3 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100,\"unit\":\"MB\"}}'\n\
+             [ \"$(cat mem)\" = 4 ] && echo \"{{\\\"metric\\\":\\\"mem_kb\\\",\\\"value\\\":$((100 + 100 * ($(wc -l < '{gate}.count') % 2)))}}\"\n\
              echo \"{{\\\"metric\\\":\\\"transfer_bytes\\\",\\\"value\\\":$(cat bytes),\\\"unit\\\":\\\"bytes\\\"}}\"\n\
              echo \"{{\\\"metric\\\":\\\"allocs\\\",\\\"value\\\":$(cat allocs)}}\"\n"
         ),
@@ -540,6 +542,89 @@ fn a_guardrail_no_trial_reports_voids_the_comparison() {
         out.contains(
             "guardrail rss_kb was reported in 0 of 5 baseline and 0 of 5 candidate trials"
         ),
+        "{out}"
+    );
+}
+
+/// RC 0.3.8 candidate 5: a candidate printing its value in seconds where
+/// the baseline printed milliseconds was "334x better". A watched metric in
+/// two units voids the comparison.
+#[test]
+fn a_metric_in_two_units_voids_the_comparison() {
+    let d = repo("units", "0.3");
+    new_exp(&d, "5");
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    std::fs::write(d.join("mem"), "3").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    let out = text(&o);
+    assert_ne!(o.status.code(), Some(0), "{out}");
+    assert!(!out.contains("ACCEPT"), "{out}");
+    assert!(
+        out.contains(
+            "mem_kb was reported in MB by the candidate's workload and in no unit by the baseline's"
+        ),
+        "{out}"
+    );
+}
+
+/// RC 0.3.8 candidate 5: a candidate that hid the harness's line and
+/// printed its own was accepted while its trials took 2.7x as long. prova's
+/// own wall time is a check: an ACCEPT whose trials got surely slower says
+/// so. Here the primary (bytes) improves while every trial sleeps longer.
+#[test]
+fn an_accept_whose_trials_got_slower_says_so() {
+    let d = repo("slower", "0.05");
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "transfer_bytes",
+            "--trials",
+            "5",
+            "--max-trials",
+            "10",
+            "--warmup",
+            "1",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    std::fs::write(d.join("delay"), "0.3").unwrap();
+    std::fs::write(d.join("bytes"), "2200000000").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    let out = text(&o);
+    assert!(out.contains("ACCEPT"), "{out}");
+    assert!(out.contains("caveat: the trials took longer"), "{out}");
+}
+
+/// RC 0.3.8 candidate 5: a guardrail at +50% [-10%, +110%] (not surely
+/// worse) passed with nothing said. An ACCEPT whose guardrail interval
+/// still reaches past the minimum effect says the guardrail did not show
+/// it held.
+#[test]
+fn an_accept_with_an_unsettled_guardrail_says_so() {
+    let d = repo("unsettled", "0.3");
+    new_exp(&d, "5");
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    // The candidate alternates 100 and 200 by the parity of the shared
+    // trial counter; with this protocol's fixed order (warmup, then
+    // alternating arms) its median stays 100 and p stays above alpha, so
+    // the verdict is ACCEPT with an unsettled guardrail.
+    std::fs::write(d.join("mem"), "4").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    let out = text(&o);
+    assert!(out.contains("ACCEPT"), "{out}");
+    assert!(
+        out.contains("caveat: guardrail mem_kb did not show it held"),
         "{out}"
     );
 }
