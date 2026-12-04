@@ -458,7 +458,7 @@ pub fn judge(
         pct(cl),
         pct(ch),
         if capped {
-            " (bound cut at -100%: the interval of differences reaches the whole baseline median, so it bounds how large the change may be only on the other side; it does not mean the candidate takes no time)"
+            " (bound cut at -100%: the interval reaches the whole baseline median, so only its other bound is informative; it does not mean the candidate takes no time)"
         } else {
             ""
         },
@@ -1810,7 +1810,7 @@ fn work_comparison(
                 && is_rate_unit(&u)
             {
                 caveats.push(format!(
-                    "{metric} is reported in {}, a rate, and this protocol counts lower as better for it: if higher is better, its result is reversed",
+                    "{metric} is reported in {}, a rate, and lower is better in this protocol: if higher is better for it, its result is reversed",
                     u.trim()
                 ));
             }
@@ -2314,7 +2314,7 @@ fn is_rate_unit(unit: &str) -> bool {
         .any(|end| u.ends_with(end))
         || matches!(
             u.as_str(),
-            "rps" | "qps" | "tps" | "fps" | "iops" | "ops" | "bps" | "mbps" | "gbps"
+            "rps" | "qps" | "tps" | "fps" | "iops" | "bps" | "kbps" | "mbps" | "gbps"
         )
 }
 
@@ -3266,7 +3266,8 @@ mod tests {
         ] {
             assert!(is_rate_unit(u), "{u}");
         }
-        for u in ["ms", "s", "bytes", "KB", "allocs", "ns"] {
+        // `ops` alone is usually a count (review of #161).
+        for u in ["ms", "s", "bytes", "KB", "allocs", "ns", "ops"] {
             assert!(!is_rate_unit(u), "{u}");
         }
     }

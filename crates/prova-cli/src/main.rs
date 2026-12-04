@@ -1059,10 +1059,30 @@ fn looks_like_rate(metric: &str) -> bool {
         "ns", "us", "ms", "s", "sec", "seconds", "min", "b", "bytes", "kb", "mb", "gb", "kib",
         "mib", "gib", "op", "count", "total",
     ];
-    let per_time = words.windows(2).any(|p| {
-        p[0] == "per" && matches!(p[1].as_str(), "s" | "sec" | "second" | "min" | "minute")
-    });
-    if per_time || metric.ends_with("/s") {
+    let time = |w: &str| matches!(w, "s" | "sec" | "second" | "min" | "minute");
+    let n = words.len();
+    // Ends in a rate: `mb_per_s`, `ops_s`, `req_s`, `.../s` (review of #161:
+    // `ops_s` ended in `s`, a time, and passed).
+    if metric.ends_with("/s")
+        || (n >= 2 && words[n - 2] == "per" && time(&words[n - 1]))
+        || (n >= 2
+            && words[n - 1] == "s"
+            && matches!(
+                words[n - 2].as_str(),
+                "ops"
+                    | "op"
+                    | "req"
+                    | "reqs"
+                    | "requests"
+                    | "mb"
+                    | "kb"
+                    | "gb"
+                    | "bytes"
+                    | "items"
+                    | "msgs"
+                    | "events"
+            ))
+    {
         return true;
     }
     if words
@@ -1082,15 +1102,25 @@ fn looks_like_rate(metric: &str) -> bool {
         "rps",
         "tps",
         "fps",
+        "pps",
+        "rpm",
+        "tpm",
+        "qph",
         "iops",
-        "ops",
+        "mops",
+        "kops",
+        "bps",
+        "kbps",
         "mbps",
         "gbps",
         "throughput",
-        "rate",
         "persec",
     ];
-    words.iter().any(|w| RATE.contains(&w.as_str()))
+    // `rate` and `ops` alone are rates; in `error_rate` or `io_ops` they are
+    // a failure share or a count (review of #161).
+    words.windows(2).any(|p| p[0] == "per" && time(&p[1]))
+        || words.iter().any(|w| RATE.contains(&w.as_str()))
+        || matches!(words.as_slice(), [w] if w == "rate" || w == "ops")
 }
 
 #[cfg(test)]
@@ -1116,6 +1146,9 @@ mod rate_tests {
             "ops-per-sec",
             "req_per_min",
             "BenchmarkW.MHz",
+            "ops_s",
+            "req_s",
+            "mops",
         ] {
             assert!(super::looks_like_rate(m), "{m}");
         }
@@ -1130,6 +1163,11 @@ mod rate_tests {
             "requests_total",
             "fps_drop_ms",
             "count_primes.time_ns",
+            // Review of #161: a failure share and counts, lower is better.
+            "error_rate",
+            "miss_rate",
+            "io_ops",
+            "bytes_per_sec_p99_ms",
         ] {
             assert!(!super::looks_like_rate(m), "{m}");
         }

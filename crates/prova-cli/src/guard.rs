@@ -136,7 +136,13 @@ fn js_canonical(w: &mut Vec<String>) {
         "run-script" => w[i] = "run".to_owned(),
         _ => {}
     }
-    if w[i] == "run" && w.get(i + 1).is_some_and(|s| s == "test") {
+    // `npm run -s test` is `npm -s test` (review of #161): options between
+    // `run` and the script stay, the `run` goes.
+    if w[i] == "run"
+        && (i + 1..w.len())
+            .find(|&j| !is_option(&w[j]))
+            .is_some_and(|j| w[j] == "test")
+    {
         w.remove(i);
     }
 }
@@ -213,6 +219,7 @@ fn strip_valued_options(words: &[String]) -> Vec<String> {
             "--dir",
             "--workspace",
             "--filter",
+            "-F",
         ],
         Some("cargo") => &["--manifest-path", "--config", "-C"],
         _ => return words.to_vec(),
@@ -401,13 +408,15 @@ fn is_listing(words: &[String]) -> bool {
     }
     // `go test -c` builds the test binary; `go test -run '^$' -bench .`
     // runs benchmarks and no test (RC 0.3.8 candidate 7: both blocked).
+    // Words after `-args` go to the test binary, not to `go test`.
+    let go: Vec<&String> = words.iter().take_while(|w| *w != "-args").collect();
     if words.first().map(|w| base(w)) == Some("go")
         && words.get(1).map(String::as_str) == Some("test")
-        && (words.iter().any(|w| w == "-c")
-            || words
+        && (go.iter().any(|w| *w == "-c")
+            || go
                 .iter()
                 .any(|w| matches!(w.as_str(), "-run=^$" | "--run=^$"))
-            || words
+            || go
                 .windows(2)
                 .any(|p| matches!(p[0].as_str(), "-run" | "--run") && p[1] == "^$"))
     {
@@ -1565,6 +1574,10 @@ mod tests {
             "npm run test",
             "npm run-script test",
             "npm run test -- -t foo",
+            "npm run -s test",
+            "pnpm run --silent test",
+            "pnpm -F a test",
+            "go test ./... -args -c",
             "pnpm test",
             "yarn test",
             "go test ./...",

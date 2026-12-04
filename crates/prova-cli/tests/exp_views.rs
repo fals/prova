@@ -806,7 +806,7 @@ fn a_rate_counted_lower_is_better_gets_a_caveat() {
     let out = text(&prova(&d, &["exp", "run", "e"]));
     assert!(
         out.contains(
-            "caveat: mem_kb is reported in ops/s, a rate, and this protocol counts lower as better"
+            "caveat: mem_kb is reported in ops/s, a rate, and lower is better in this protocol"
         ),
         "{out}"
     );
