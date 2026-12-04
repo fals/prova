@@ -2355,9 +2355,16 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
             };
             let running = experiment::comparison_summary(&store, &e, &id)?.status == "running";
             let all = prova_core::exp_export::trials(&store, &id, None)?;
-            let mut known: Vec<String> = std::iter::once(e.protocol.metric.clone())
-                .chain(e.protocol.guardrails.iter().map(|g| g.metric.clone()))
-                .collect();
+            // The protocol's metrics first, once each, then the others.
+            let mut known: Vec<String> = Vec::new();
+            for m in std::iter::once(&e.protocol.metric)
+                .chain(e.protocol.guardrails.iter().map(|g| &g.metric))
+            {
+                if !known.contains(m) {
+                    known.push(m.clone());
+                }
+            }
+            let declared = known.len();
             for s in all.iter().flat_map(|t| &t.samples) {
                 if !known.contains(&s.metric) {
                     known.push(s.metric.clone());
@@ -2371,10 +2378,15 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
                 .into());
             }
             let columns = if metrics.is_empty() {
-                known[..1 + e.protocol.guardrails.len()].to_vec()
+                known[..declared].to_vec()
             } else {
                 metrics
             };
+            let others: Vec<String> = known
+                .iter()
+                .filter(|m| !columns.contains(m))
+                .cloned()
+                .collect();
             let shown: Vec<_> = all
                 .into_iter()
                 .filter(|t| since.is_none_or(|n| t.seq > n))
@@ -2382,7 +2394,7 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
             if json {
                 println!("{}", serde_json::to_string(&shown)?);
             } else {
-                render::exp_trials(&name, &shown, &columns, running);
+                render::exp_trials(&name, &shown, &columns, &others, since, running);
             }
             Ok(exit::PASSED)
         }

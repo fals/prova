@@ -48,16 +48,30 @@ fn sh(dir: &Path, script: &str) {
 }
 
 /// A repository whose workload sleeps `delay` seconds and prints a guardrail
-/// (`mem_kb`) and a secondary metric in bytes read from the file `bytes`.
+/// (`mem_kb`), a secondary metric in bytes (file `bytes`) and a count that
+/// starts at 0 (file `allocs`). Once more than six trials have started, a
+/// trial waits while `<repo>.hold` exists: a test holds the comparison
+/// running for as long as it needs, without racing the clock.
 fn repo(name: &str, delay: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("prova-expv-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    let gate = format!("{}", d.display());
+    let _ = std::fs::remove_file(format!("{gate}.count"));
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("delay"), delay).unwrap();
     std::fs::write(d.join("bytes"), "14800000000").unwrap();
+    std::fs::write(d.join("allocs"), "0").unwrap();
     std::fs::write(
         d.join("work.sh"),
-        "#!/bin/sh\nsleep $(cat delay)\necho '{\"metric\":\"mem_kb\",\"value\":100}'\necho \"{\\\"metric\\\":\\\"transfer_bytes\\\",\\\"value\\\":$(cat bytes),\\\"unit\\\":\\\"bytes\\\"}\"\n",
+        format!(
+            "#!/bin/sh\n\
+             echo x >> '{gate}.count'\n\
+             if [ $(wc -l < '{gate}.count') -gt 6 ]; then while [ -f '{gate}.hold' ]; do sleep 0.05; done; fi\n\
+             sleep $(cat delay)\n\
+             echo '{{\"metric\":\"mem_kb\",\"value\":100}}'\n\
+             echo \"{{\\\"metric\\\":\\\"transfer_bytes\\\",\\\"value\\\":$(cat bytes),\\\"unit\\\":\\\"bytes\\\"}}\"\n\
+             echo \"{{\\\"metric\\\":\\\"allocs\\\",\\\"value\\\":$(cat allocs)}}\"\n"
+        ),
     )
     .unwrap();
     std::fs::write(d.join(".gitignore"), ".prova/\n").unwrap();
@@ -108,6 +122,7 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     new_exp(&d, "6");
     std::fs::write(d.join("delay"), "0.05").unwrap();
     std::fs::write(d.join("bytes"), "2200000000").unwrap();
+    std::fs::write(d.join("allocs"), "1").unwrap();
     assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
     let o = prova(&d, &["exp", "run", "e"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
@@ -126,6 +141,16 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     }
     assert!(row(&out, "wall_ms").contains("primary"), "{out}");
     assert!(row(&out, "wall_ms").contains("p="), "{out}");
+    // The verdict says "improved +x%"; the table's change is the same number
+    // with its sign, and says which way is better (cold agent, #147).
+    assert!(row(&out, "wall_ms").contains("better"), "{out}");
+    // No relative change of a zero baseline: the difference instead.
+    let allocs = row(&out, "allocs");
+    assert!(allocs.contains("+1 from 0"), "{allocs}:\n{out}");
+    assert!(
+        !allocs.contains('['),
+        "no interval of a relative change: {out}"
+    );
     assert!(row(&out, "mem_kb").contains("guardrail"), "{out}");
     assert!(out.contains("left out: 2 warmup, 0 failed"), "{out}");
     assert!(
@@ -140,8 +165,16 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
         .iter()
         .map(|m| m["metric"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["wall_ms", "mem_kb", "transfer_bytes"], "{s}");
-    let m = &metrics[2];
+    assert_eq!(
+        names,
+        ["wall_ms", "mem_kb", "allocs", "transfer_bytes"],
+        "{s}"
+    );
+    let a = &metrics[2];
+    assert!(a["change"].is_null(), "{s}");
+    assert_eq!(a["difference"], 1.0, "{s}");
+    assert!(a["test"]["change_ci"].is_null(), "{s}");
+    let m = &metrics[3];
     assert_eq!(m["role"], "secondary", "{s}");
     assert_eq!(m["unit"], "bytes", "{s}");
     assert_eq!(m["n_baseline"], 6, "{s}");
@@ -151,6 +184,10 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     assert!(m["test"]["p"].is_number(), "{s}");
     let p = &metrics[0];
     assert_eq!(p["role"], "primary", "{s}");
+    // The change lies inside its interval: both have the sign of the change.
+    let (c, ci) = (p["change"].as_f64().unwrap(), &p["test"]["change_ci"]);
+    let (lo, hi) = (ci[0].as_f64().unwrap(), ci[1].as_f64().unwrap());
+    assert!(c < 0.0 && lo <= c && c <= hi, "{c} in [{lo}, {hi}]: {s}");
     assert_eq!(p["test"]["in_verdict"], true, "{s}");
     assert!(p["test"]["p_adjusted"].is_number(), "{s}");
     assert_eq!(
@@ -193,6 +230,15 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
         "{out}"
     );
     assert!(out.contains("2.20 GB"), "{out}");
+    assert!(
+        out.contains("other metrics (add with --metrics): wall_ms, mem_kb, allocs"),
+        "{out}"
+    );
+    let out = text(&prova(&d, &["exp", "trials", "e"]));
+    assert!(
+        out.contains("allocs, transfer_bytes"),
+        "the rest is named: {out}"
+    );
     let o = prova(&d, &["exp", "trials", "e", "--metrics", "nope"]);
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
     assert!(
@@ -217,21 +263,37 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     assert!(l[0]["latest"]["change"].as_f64().unwrap() < -0.5, "{l}");
 }
 
+/// Releases a held comparison and cancels it, also when an assertion fails.
+struct Held(PathBuf);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(format!("{}.hold", self.0.display()));
+        let _ = prova(&self.0, &["exp", "cancel", "e"]);
+    }
+}
+
 /// #147 §5, §6, ADR 0039 §2: a running or cancelled comparison shows what
 /// it has measured, descriptive only (no p before the verdict); `exp wait`
-/// is short while the comparison runs.
+/// is short while the comparison runs; `exp trials --since` keeps its
+/// cursor when nothing is new. The comparison is held at its seventh trial,
+/// so "still running" does not depend on the machine's speed.
 #[test]
 fn a_comparison_without_a_verdict_shows_medians_and_no_test() {
-    let d = repo("running", "0.3");
+    let d = repo("running", "0.01");
     new_exp(&d, "10");
     assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
-    let o = prova(&d, &["exp", "run", "e", "--max-wait", "3s"]);
-    let out = text(&o);
-    assert_eq!(o.status.code(), Some(5), "{out}");
-    assert!(
-        !out.contains("hypothesis:"),
-        "a timed-out wait is short: {out}"
-    );
+    let hold = PathBuf::from(format!("{}.hold", d.display()));
+    std::fs::write(&hold, "").unwrap();
+    let held = Held(d.clone());
+    assert!(prova(&d, &["exp", "run", "e", "--detach"]).status.success());
+    // Six trials done (2 warmups, 2 scored per arm), the seventh held.
+    let count = PathBuf::from(format!("{}.count", d.display()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::fs::read_to_string(&count).map_or(0, |c| c.lines().count()) < 7 {
+        assert!(std::time::Instant::now() < deadline, "trials never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     let o = prova(&d, &["exp", "wait", "e", "--max-wait", "1s"]);
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -244,18 +306,28 @@ fn a_comparison_without_a_verdict_shows_medians_and_no_test() {
     assert_eq!(s["comparison"]["status"], "running", "{s}");
     let wall = &s["comparison"]["metrics"][0];
     assert_eq!(wall["metric"], "wall_ms", "{s}");
-    assert!(wall["n_baseline"].as_u64().unwrap() >= 1, "{s}");
+    assert_eq!(wall["n_baseline"], 2, "{s}");
+    assert_eq!(wall["n_candidate"], 2, "{s}");
     assert!(wall["baseline_median"].is_number(), "{s}");
     assert!(wall["test"].is_null(), "no test before the verdict: {s}");
     let out = text(&prova(&d, &["exp", "status", "e"]));
     assert!(out.contains("descriptive"), "{out}");
     assert!(!row(&out, "wall_ms").contains("p="), "no p: {out}");
 
+    let out = text(&prova(&d, &["exp", "trials", "e", "--since", "999"]));
+    assert!(out.contains("no trials after 999 yet"), "{out}");
+    assert!(
+        out.contains("next: prova exp trials e --since 999"),
+        "the cursor stays: {out}"
+    );
+
     assert!(prova(&d, &["exp", "cancel", "e"]).status.success());
+    std::fs::remove_file(&hold).unwrap();
     let done = json(&prova(
         &d,
         &["exp", "wait", "e", "--max-wait", "1m", "--json"],
     ));
+    drop(held);
     assert_eq!(done["comparison"]["status"], "cancelled", "{done}");
     assert!(done["comparison"]["metrics"][0]["test"].is_null(), "{done}");
     let out = text(&prova(&d, &["exp", "status", "e"]));

@@ -989,9 +989,10 @@ fn comparison_head(c: &prova_core::experiment::ComparisonReport) -> String {
     )
 }
 
-/// A relative change as a signed percentage.
+/// A relative change as a signed percentage (never "-0.0%").
 fn pct(v: f64) -> String {
-    format!("{:+.1}%", v * 100.0)
+    let p = (v * 1000.0).round() / 10.0;
+    format!("{:+.1}%", if p == 0.0 { 0.0 } else { p })
 }
 
 /// Columns padded to their widest cell, two spaces apart, indented.
@@ -1063,13 +1064,26 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
             Role::Guardrail => "guardrail",
             Role::Secondary => "secondary",
         };
-        let mut change = m.change.map_or("-".to_owned(), pct);
-        if let Some(t) = &m.test {
-            change.push_str(&format!(
-                " [{}, {}]",
-                pct(t.change_ci.0),
-                pct(t.change_ci.1)
-            ));
+        // The change of medians (the verdict's "improved +x%" is the same
+        // number with positive = better: the word says which way it went).
+        let mut change = match (m.change, m.difference) {
+            (Some(c), _) => pct(c),
+            // A baseline median of 0 has no relative change: the difference.
+            (None, Some(d)) => format!(
+                "{}{} from 0",
+                if d > 0.0 { "+" } else { "" },
+                human(d, unit)
+            ),
+            (None, None) => "-".to_owned(),
+        };
+        if let Some((lo, hi)) = m.test.as_ref().and_then(|t| t.change_ci) {
+            change.push_str(&format!(" [{}, {}]", pct(lo), pct(hi)));
+        }
+        if let (Some(better), Some(d)) = (m.better, m.difference)
+            && d != 0.0
+        {
+            let good = (d < 0.0) == (better == prova_core::experiment::Better::Lower);
+            change.push_str(if good { " better" } else { " worse" });
         }
         let mut row = vec![
             m.metric.clone(),
@@ -1106,7 +1120,7 @@ pub fn experiment_wait(
         Some(c) if c.status == "running" && !json => {
             println!("{}", comparison_head(c));
             println!(
-                "next: {}   (numbers so far: prova exp status {})",
+                "next: {}   (exit 5: still running; numbers so far: prova exp status {})",
                 running_next.unwrap_or_else(|| format!("prova exp wait {}", r.experiment)),
                 r.experiment
             );
@@ -1115,11 +1129,14 @@ pub fn experiment_wait(
     }
 }
 
-/// `exp trials`: one row per trial with the chosen metrics as columns.
+/// `exp trials`: one row per trial with the chosen metrics as columns;
+/// `others` are the metrics not shown, `since` the cursor asked for.
 pub fn exp_trials(
     exp: &str,
     trials: &[prova_core::exp_export::ExportTrial],
     metrics: &[String],
+    others: &[String],
+    since: Option<u32>,
     running: bool,
 ) {
     let mut rows = vec![
@@ -1152,16 +1169,24 @@ pub fn exp_trials(
         }
         rows.push(row);
     }
-    if trials.is_empty() {
-        println!("no trials yet");
-    } else {
-        print_columns(&rows);
+    match (trials.is_empty(), since) {
+        (true, Some(n)) => println!("no trials after {n} yet"),
+        (true, None) => println!("no trials yet"),
+        (false, _) => print_columns(&rows),
+    }
+    if !others.is_empty() {
+        println!("other metrics (add with --metrics): {}", others.join(", "));
     }
     if running {
+        // Polling keeps its cursor, also when nothing new came (review).
         let since = trials
             .last()
-            .map_or(String::new(), |t| format!(" --since {}", t.seq));
-        println!("next: prova exp trials {exp}{since}   (still running)");
+            .map(|t| t.seq)
+            .or(since)
+            .map_or(String::new(), |n| format!(" --since {n}"));
+        println!(
+            "next: prova exp trials {exp}{since}   (still running; medians so far: prova exp status {exp})"
+        );
     }
 }
 
@@ -1187,10 +1212,11 @@ pub fn exp_list(rows: &[prova_core::exp_view::ListRow]) {
             }
         };
         println!(
-            "{}  best={}  {latest}  ({} decisions)  {}",
+            "{}  best={}  {latest}  ({} decision{})  {}",
             e.experiment,
             e.best,
             e.decisions,
+            if e.decisions == 1 { "" } else { "s" },
             clean(&e.hypothesis)
         );
     }

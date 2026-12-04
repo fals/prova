@@ -251,7 +251,15 @@
           "format": "double"
         },
         "change": {
-          "description": "Relative change of the medians, candidate against baseline\n(-0.25: a quarter lower). None when the baseline median is 0.",
+          "description": "Relative change of the medians, candidate against baseline\n(-0.25: a quarter lower; lower is better or worse as `better` says).\nNone when the baseline median is 0: see `difference`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "difference": {
+          "description": "Candidate median minus baseline median, in the metric's unit.",
           "type": [
             "number",
             "null"
@@ -304,8 +312,11 @@
       "type": "object",
       "properties": {
         "change_ci": {
-          "description": "Interval of the relative change (Hodges-Lehmann shift over the\nbaseline median), same sign as `change`.",
-          "type": "array",
+          "description": "Interval of the relative change (Hodges-Lehmann shift over the\nbaseline median), same sign as `change`; None when the baseline\nmedian is 0 (a relative change of nothing has no meaning).",
+          "type": [
+            "array",
+            "null"
+          ],
           "maxItems": 2,
           "minItems": 2,
           "prefixItems": [
@@ -320,7 +331,11 @@
           ]
         },
         "confidence": {
-          "type": "number",
+          "description": "Confidence level of `change_ci`.",
+          "type": [
+            "number",
+            "null"
+          ],
           "format": "double"
         },
         "in_verdict": {
@@ -343,8 +358,6 @@
       },
       "required": [
         "p",
-        "change_ci",
-        "confidence",
         "in_verdict"
       ]
     },

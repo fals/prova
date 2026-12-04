@@ -40,8 +40,11 @@ pub struct MetricRow {
     pub baseline_mad: Option<f64>,
     pub candidate_mad: Option<f64>,
     /// Relative change of the medians, candidate against baseline
-    /// (-0.25: a quarter lower). None when the baseline median is 0.
+    /// (-0.25: a quarter lower; lower is better or worse as `better` says).
+    /// None when the baseline median is 0: see `difference`.
     pub change: Option<f64>,
+    /// Candidate median minus baseline median, in the metric's unit.
+    pub difference: Option<f64>,
     /// The rank test, only for a decided comparison (ADR 0039 §2).
     pub test: Option<MetricTest>,
 }
@@ -53,9 +56,11 @@ pub struct MetricTest {
     /// Holm-adjusted p: the primary metric's, the one its verdict used.
     pub p_adjusted: Option<f64>,
     /// Interval of the relative change (Hodges-Lehmann shift over the
-    /// baseline median), same sign as `change`.
-    pub change_ci: (f64, f64),
-    pub confidence: f64,
+    /// baseline median), same sign as `change`; None when the baseline
+    /// median is 0 (a relative change of nothing has no meaning).
+    pub change_ci: Option<(f64, f64)>,
+    /// Confidence level of `change_ci`.
+    pub confidence: Option<f64>,
     /// Whether this test decided the verdict (primary and guardrails).
     pub in_verdict: bool,
 }
@@ -112,15 +117,17 @@ pub fn metric_rows(
             (Some(b), Some(c)) if b != 0.0 => Some((c - b) / b.abs()),
             _ => None,
         };
+        let difference = bm.zip(cm).map(|(b, c)| c - b);
+        let relative = bm.is_some_and(|b| b != 0.0);
         let test = if decided && base.len() >= 2 && cand.len() >= 2 {
             match role {
-                Role::Primary => stored_test(result.map(|r| &r["primary"]), better, true),
+                Role::Primary => stored_test(result.map(|r| &r["primary"]), better, relative),
                 Role::Guardrail => stored_test(
                     result
                         .and_then(|r| r["guardrails"].as_array())
                         .and_then(|gs| gs.iter().find(|g| g["metric"] == metric.as_str())),
                     better,
-                    true,
+                    relative,
                 ),
                 Role::Secondary => {
                     // Higher: the improvement interval is then the change's.
@@ -129,8 +136,8 @@ pub fn metric_rows(
                     Some(MetricTest {
                         p: m.p,
                         p_adjusted: None,
-                        change_ci: m.improvement_ci,
-                        confidence: m.confidence,
+                        change_ci: relative.then_some(m.improvement_ci),
+                        confidence: relative.then_some(m.confidence),
                         in_verdict: false,
                     })
                 }
@@ -151,6 +158,7 @@ pub fn metric_rows(
             baseline_mad: mad(&base),
             candidate_mad: mad(&cand),
             change,
+            difference,
             test,
         });
     }
@@ -158,26 +166,27 @@ pub fn metric_rows(
 }
 
 /// The test the verdict stored for a primary or guardrail metric, its
-/// improvement interval turned into an interval of the change.
+/// improvement interval (positive = better) turned into an interval of the
+/// change (the sign of `change`). `relative`: the baseline median is not 0.
 fn stored_test(
     m: Option<&serde_json::Value>,
     better: Option<Better>,
-    in_verdict: bool,
+    relative: bool,
 ) -> Option<MetricTest> {
     let m = m.filter(|m| m.is_object())?;
     let p = m["p"].as_f64()?;
-    let ci = m["improvement_ci"].as_array()?;
-    let (lo, hi) = (ci.first()?.as_f64()?, ci.get(1)?.as_f64()?);
-    let change_ci = match better {
+    let ci = m["improvement_ci"].as_array();
+    let bounds = ci.and_then(|ci| Some((ci.first()?.as_f64()?, ci.get(1)?.as_f64()?)));
+    let change_ci = bounds.filter(|_| relative).map(|(lo, hi)| match better {
         Some(Better::Lower) => (-hi, -lo),
         _ => (lo, hi),
-    };
+    });
     Some(MetricTest {
         p,
         p_adjusted: m["p_adjusted"].as_f64(),
         change_ci,
-        confidence: m["confidence"].as_f64().unwrap_or(f64::NAN),
-        in_verdict,
+        confidence: m["confidence"].as_f64().filter(|_| relative),
+        in_verdict: true,
     })
 }
 
@@ -327,7 +336,26 @@ fn fixed(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::human;
+    use super::{Better, human, stored_test};
+
+    /// The verdict stores improvement (positive = better); the table shows
+    /// the change (negative = lower). A lower-is-better metric that dropped
+    /// 40% to 60% is an improvement of [+40%, +60%] and a change of
+    /// [-60%, -40%] (review of #147).
+    #[test]
+    fn a_stored_improvement_becomes_a_change_of_the_right_sign() {
+        let stored = serde_json::json!({
+            "p": 0.01, "p_adjusted": 0.02, "confidence": 0.95, "improvement_ci": [0.4, 0.6]
+        });
+        let lower = stored_test(Some(&stored), Some(Better::Lower), true).unwrap();
+        assert_eq!(lower.change_ci, Some((-0.6, -0.4)));
+        assert_eq!(lower.p_adjusted, Some(0.02));
+        let higher = stored_test(Some(&stored), Some(Better::Higher), true).unwrap();
+        assert_eq!(higher.change_ci, Some((0.4, 0.6)));
+        let zero = stored_test(Some(&stored), Some(Better::Lower), false).unwrap();
+        assert_eq!(zero.change_ci, None, "no relative change of a zero median");
+        assert_eq!(zero.p, 0.01);
+    }
 
     #[test]
     fn values_are_scaled_to_their_unit() {

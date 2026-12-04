@@ -95,7 +95,6 @@ pub struct ExportReset {
     pub created_ms: i64,
 }
 
-/// The export of an experiment: every comparison, or just `only`.
 /// The trials of comparison `id` in order, with their samples; only those
 /// after `since` when given.
 pub fn trials(store: &Store, id: &str, since: Option<u32>) -> Result<Vec<ExportTrial>, ExpError> {
@@ -147,6 +146,7 @@ pub fn trials(store: &Store, id: &str, since: Option<u32>) -> Result<Vec<ExportT
     Ok(out)
 }
 
+/// The export of an experiment: every comparison, or just `only`.
 pub fn export(store: &Store, exp: &str, only: Option<&str>) -> Result<ExpExport, ExpError> {
     let e = experiment::get(store, exp)?;
     if let Some(id) = only {
