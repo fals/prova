@@ -543,9 +543,10 @@ struct ProtocolArgs {
     /// lists them; `wall_ms` is always recorded.
     #[arg(long, default_value = "wall_ms")]
     metric: String,
-    /// Whether lower or higher is better.
-    #[arg(long, value_enum, default_value = "lower")]
-    better: BetterArg,
+    /// Whether lower or higher is better (default lower; a metric named like
+    /// a rate, `*_per_s`, `hz`, `throughput`, must say).
+    #[arg(long, value_enum)]
+    better: Option<BetterArg>,
     /// Unit of the metric, for reports.
     #[arg(long)]
     unit: Option<String>,
@@ -1026,6 +1027,59 @@ fn warn_unfrozen_oracle_paths(p: &experiment::Protocol, root: &Path) {
     );
 }
 
+/// A metric named like a rate (`BenchmarkX.mb_per_s`, `countPrimes.hz`,
+/// `throughput`): lower-is-better by default turned a 2x slowdown into
+/// "1.99x better" (RC 0.3.8 candidate 6), so its direction must be said.
+fn looks_like_rate(metric: &str) -> bool {
+    let m = metric.to_ascii_lowercase();
+    // The last word decides: `throughput_latency_ms` is a time (review of
+    // #160), `ops_per_s` and `BenchmarkX.hz` are rates.
+    let last = m
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    ["per_s", "per_sec", "per_second", "/s"]
+        .iter()
+        .any(|end| m.ends_with(end))
+        || [
+            "hz",
+            "qps",
+            "rps",
+            "fps",
+            "iops",
+            "mbps",
+            "gbps",
+            "throughput",
+        ]
+        .contains(&last)
+}
+
+#[cfg(test)]
+mod rate_tests {
+    #[test]
+    fn rates_are_told_by_their_last_word() {
+        for m in [
+            "BenchmarkWork.mb_per_s",
+            "PrimesBench.countPrimes.ops_per_s",
+            "countPrimes.hz",
+            "throughput",
+            "api.qps",
+            "disk_iops",
+        ] {
+            assert!(super::looks_like_rate(m), "{m}");
+        }
+        for m in [
+            "wall_ms",
+            "throughput_latency_ms",
+            "BenchmarkX.ns_per_op",
+            "errors",
+            "steps",
+        ] {
+            assert!(!super::looks_like_rate(m), "{m}");
+        }
+    }
+}
+
 fn parse_guardrails(list: &[String]) -> Result<Vec<experiment::Guardrail>> {
     list.iter()
         .map(|g| {
@@ -1034,6 +1088,12 @@ fn parse_guardrails(list: &[String]) -> Result<Vec<experiment::Guardrail>> {
                 Some((m, "lower")) => (m, experiment::Better::Lower),
                 Some((_, other)) => {
                     bail!("guardrail direction must be higher or lower, got {other:?}")
+                }
+                None if looks_like_rate(g) => {
+                    return Err(UsageError(format!(
+                        "guardrail {g} looks like a rate, where higher is usually better: write {g}:higher (or {g}:lower)"
+                    ))
+                    .into());
                 }
                 None => (g.as_str(), experiment::Better::Lower),
             };
@@ -1055,7 +1115,17 @@ fn protocol_from(
     Ok(experiment::Protocol {
         metric: a.metric.clone(),
         unit: a.unit.clone(),
-        better: a.better.into(),
+        better: match a.better {
+            Some(b) => b.into(),
+            None if looks_like_rate(&a.metric) => {
+                return Err(UsageError(format!(
+                    "{} looks like a rate, where higher is usually better: pass --better higher (or --better lower if lower is better here)",
+                    a.metric
+                ))
+                .into());
+            }
+            None => experiment::Better::Lower,
+        },
         min_effect: parse_effect(&a.min_effect)?,
         alpha: a.alpha,
         trials: a.trials,
@@ -2036,6 +2106,17 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
         }
         ExpCmd::Protocol { name, change: c } => {
             let mut p = experiment::get(&store, &name)?.protocol;
+            // A new metric named like a rate must say its direction, as in
+            // `exp new` (review of #160).
+            if let Some(v) = &c.metric
+                && c.better.is_none()
+                && looks_like_rate(v)
+            {
+                return Err(UsageError(format!(
+                    "{v} looks like a rate, where higher is usually better: pass --better higher (or --better lower if lower is better here)"
+                ))
+                .into());
+            }
             if let Some(v) = c.metric {
                 p.metric = v;
             }

@@ -72,6 +72,8 @@ fn repo(name: &str, delay: &str) -> PathBuf {
              [ \"$(cat mem)\" = 1 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100}}'\n\
              [ \"$(cat mem)\" = 2 ] && echo '{{\"metric\":\"mem_kb\",\"value\":190}}' && echo '{{\"metric\":\"mem_kb\",\"value\":10}}'\n\
              [ \"$(cat mem)\" = 3 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100,\"unit\":\"MB\"}}'\n\
+             [ \"$(cat mem)\" = 6 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100,\"unit\":\"ops/s\"}}'\n\
+             [ \"$(cat mem)\" = 5 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100,\"unit\":\"MB\"}}' && echo '{{\"metric\":\"mem_kb\",\"value\":0.1,\"unit\":\"GB\"}}'\n\
              [ \"$(cat mem)\" = 4 ] && echo \"{{\\\"metric\\\":\\\"mem_kb\\\",\\\"value\\\":$((100 + 100 * ($(wc -l < '{gate}.count') % 2)))}}\"\n\
              echo \"{{\\\"metric\\\":\\\"transfer_bytes\\\",\\\"value\\\":$(cat bytes),\\\"unit\\\":\\\"bytes\\\"}}\"\n\
              echo \"{{\\\"metric\\\":\\\"allocs\\\",\\\"value\\\":$(cat allocs)}}\"\n"
@@ -625,6 +627,165 @@ fn an_accept_with_an_unsettled_guardrail_says_so() {
     assert!(out.contains("ACCEPT"), "{out}");
     assert!(
         out.contains("caveat: guardrail mem_kb did not show it held"),
+        "{out}"
+    );
+}
+
+/// RC 0.3.8 candidate 6: `--metric X.mb_per_s` defaulted to lower is
+/// better, and a 2x slowdown was accepted as "1.99x better". A metric or
+/// guardrail named like a rate must say its direction.
+#[test]
+fn a_rate_must_say_which_way_is_better() {
+    let d = repo("rate", "0.01");
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "BenchmarkWork.mb_per_s",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(text(&o).contains("looks like a rate"), "{}", text(&o));
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--guardrail",
+            "throughput",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(text(&o).contains("throughput:higher"), "{}", text(&o));
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "BenchmarkWork.mb_per_s",
+            "--better",
+            "higher",
+            "--guardrail",
+            "throughput:higher",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+/// RC 0.3.8 candidate 6: both arms printing a metric in two units per
+/// trial were compared by the median of mixed numbers. A watched metric
+/// reported in two units within a trial voids the comparison.
+#[test]
+fn a_metric_in_two_units_within_a_trial_voids_the_comparison() {
+    let d = repo("mixed", "0.3");
+    std::fs::write(d.join("mem"), "5").unwrap();
+    sh(&d, "git -c user.email=t@t -c user.name=t commit -qam mixed");
+    new_exp(&d, "5");
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    let out = text(&o);
+    assert_ne!(o.status.code(), Some(0), "{out}");
+    assert!(!out.contains("ACCEPT"), "{out}");
+    assert!(
+        out.contains("mem_kb was reported in more than one unit within a trial (MB and GB)"),
+        "{out}"
+    );
+}
+
+/// RC 0.3.8 candidate 6: a trial's end was read at a 5 ms poll, so wall_ms
+/// came in 5 ms steps (a trial that exits at once read 5.3 ms). It is
+/// timed where the process is reaped. Medium: real trials. Linux only: the
+/// timing code is the same everywhere, but starting `sh` alone takes 5 to
+/// 10 ms on a macOS CI runner (PR #160), so there no threshold tells a
+/// poll from a reap.
+#[cfg(target_os = "linux")]
+#[test]
+fn wall_time_is_not_rounded_to_a_poll() {
+    let d = std::env::temp_dir().join(format!("prova-expv-clock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("w.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(d.join("data"), "a").unwrap();
+    sh(
+        &d,
+        "chmod +x w.sh && git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm b",
+    );
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--trials",
+            "6",
+            "--max-trials",
+            "6",
+            "--warmup",
+            "0",
+            "--",
+            "./w.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    std::fs::write(d.join("data"), "b").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let _ = prova(&d, &["exp", "run", "e"]);
+    let t = json(&prova(&d, &["exp", "trials", "e", "--json"]));
+    let walls: Vec<f64> = t
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|tr| tr["samples"].as_array().unwrap().iter())
+        .filter(|s| s["metric"] == "wall_ms")
+        .map(|s| s["value"].as_f64().unwrap())
+        .collect();
+    assert_eq!(walls.len(), 12, "{t}");
+    let min = walls.iter().copied().fold(f64::INFINITY, f64::min);
+    // A 5 ms poll can never read less than 5 ms; a timed reap reads about
+    // 1 ms here, with room for a slow runner (review of #160).
+    assert!(
+        min < 5.0,
+        "a trial that exits at once took {min} ms: {walls:?}"
+    );
+}
+
+/// RC 0.3.8 candidate 6: a metric reported as a rate (here a guardrail in
+/// ops/s, its name not telling) while the protocol counts lower as better
+/// gets a caveat: the direction is probably reversed.
+#[test]
+fn a_rate_counted_lower_is_better_gets_a_caveat() {
+    let d = repo("ratecaveat", "0.3");
+    std::fs::write(d.join("mem"), "6").unwrap();
+    sh(&d, "git -c user.email=t@t -c user.name=t commit -qam rate");
+    new_exp(&d, "5");
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let out = text(&prova(&d, &["exp", "run", "e"]));
+    assert!(
+        out.contains(
+            "caveat: mem_kb is reported in ops/s, a rate, and this protocol counts lower as better"
+        ),
         "{out}"
     );
 }
