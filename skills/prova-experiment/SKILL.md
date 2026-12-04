@@ -67,7 +67,8 @@ prova exp new <name> --hypothesis "<what you expect and why>" \
   of every candidate's difference.
 - `--better higher` for accuracy, throughput, hit rate.
 - `--guardrail mem_kb` (or `NAME:higher`) rejects a change that makes that
-  metric worse, whatever the primary metric does.
+  metric worse, whatever the primary metric does. Every trial of both arms
+  must report it: a candidate that stops printing it voids the comparison.
 - `--setup "npm ci"` runs once in each variant's directory before trials:
   the baseline worktree has no installed dependencies or build caches.
 - `--spec spec/x.qnt --oracle "make conformance"`: see section 5.
@@ -101,7 +102,7 @@ minimum of five trials each. Keep `--trials 5` for them; more adds nothing.
 prova exp candidate <name> --label <idea>   # records the working tree
 prova exp run <name> --detach
 prova exp wait <name> --max-wait 30s       # short while running (exit 5); full report at the end
-prova exp trials <name> --since <seq>      # the trials that finished since you last looked
+prova exp trials <name> --since <seq>      # the trials that finished since you last looked (follow its next:, which keeps the comparison)
 ```
 
 `prova exp candidate` snapshots the working tree (a commit under
@@ -176,8 +177,8 @@ missing? Say so (a prova bug) rather than script around it.
 
 ```sh
 prova exp status <name>                 the best, the latest comparison, every metric, the decisions
-prova exp trials <name> --since <seq>   trials after <seq>: what is new since the last look
-prova exp list                          every experiment: best, latest verdict or state, primary change
+prova exp trials <name> --since <seq>   trials after <seq> of the latest comparison (numbers restart per comparison; --comparison <id> pins one)
+prova exp list                          every experiment: best, latest verdict or state, primary median change
 prova exp wait <name> --max-wait 1h     wait; while running it prints only the state and next:
 prova exp log <name> [<trial>|oracle-candidate] [--comparison <id>]   kept logs of what failed
 prova exp status <name> --comparison <id>    an older comparison (ids are in the decisions)
