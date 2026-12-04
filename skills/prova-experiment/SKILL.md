@@ -68,7 +68,8 @@ prova exp new <name> --hypothesis "<what you expect and why>" \
 - `--better higher` for accuracy, throughput, hit rate.
 - `--guardrail mem_kb` (or `NAME:higher`) rejects a change that makes that
   metric worse, whatever the primary metric does. Every trial of both arms
-  must report it: a candidate that stops printing it voids the comparison.
+  must report it, as often as the other arm: a candidate that stops
+  printing it, or prints it twice, voids the comparison.
 - `--setup "npm ci"` runs once in each variant's directory before trials:
   the baseline worktree has no installed dependencies or build caches.
 - `--spec spec/x.qnt --oracle "make conformance"`: see section 5.

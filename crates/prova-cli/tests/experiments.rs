@@ -611,7 +611,9 @@ fn extra_metric_lines_void_the_comparison() {
     assert_eq!(r["comparison"]["status"], "failed", "{r}");
     let reason = r["comparison"]["result"]["reason"].as_str().unwrap();
     assert!(
-        reason.contains("reported t 3x per trial, the baseline's 1x"),
+        reason.contains(
+            "t was reported 3x in each of 5 trial(s) by the candidate's workload and 1x in each of 5 trial(s) by the baseline's"
+        ),
         "{reason}"
     );
     // Round 15: the trial output is kept, and the reason says how to read it.

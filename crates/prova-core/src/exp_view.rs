@@ -299,6 +299,10 @@ pub fn human(v: f64, unit: Option<&str>) -> String {
         _ => None,
     };
     if let Some(scale) = time {
+        // 0 in the metric's own unit, not "0.000 ns" beside "4.500 ms".
+        if v == 0.0 {
+            return format!("0 {unit}");
+        }
         let s = v * scale;
         let a = s.abs();
         return if a >= 1.0 {
@@ -370,6 +374,8 @@ mod tests {
 
     #[test]
     fn values_are_scaled_to_their_unit() {
+        // 0 in the metric's own unit (RC 0.3.8 candidate 4: "0.000 ns").
+        assert_eq!(human(0.0, Some("ms")), "0 ms");
         assert_eq!(human(18_348_449.0, Some("ns")), "18.35 ms");
         assert_eq!(human(103_400.0, Some("ms")), "103.4 s");
         assert_eq!(human(540.0, Some("ns")), "540.0 ns");

@@ -1026,11 +1026,10 @@ fn print_columns(rows: &[Vec<String>]) {
 /// p=0.39 read "better").
 fn direction(m: &prova_core::exp_view::MetricRow) -> Option<&'static str> {
     let better = m.better?;
-    // One trial in an arm says nothing about a direction, not even
-    // descriptively (RC 0.3.8 candidate 2: "-0.9% better" on 1 + 2 trials).
-    if m.n_baseline < 2 || m.n_candidate < 2 {
-        return None;
-    }
+    // Only a test judges a direction: on a running, cancelled or failed
+    // comparison "better" read as a finding (RC 0.3.8 candidates 2 and 4:
+    // "-0.4% worse" on identical replays, "-0.9% better" on 1 + 2 trials).
+    m.test.as_ref()?;
     // Once tested, the sign of the test's estimate (the verdict's number).
     let d = m.test.as_ref().and_then(|t| t.estimate).or(m.difference)?;
     if d == 0.0 {
@@ -1097,7 +1096,7 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
         // verdict gives, go in the test column (RC 0.3.8 candidate 2: an
         // estimate of +1.5% beside medians 3.770 s -> 4.520 s read wrong).
         let word = direction(m);
-        let mut change = match (m.change, m.difference) {
+        let change = match (m.change, m.difference) {
             (Some(c), _) => pct(c),
             // A baseline median of 0 has no relative change: the difference.
             (None, Some(d)) => format!(
@@ -1107,12 +1106,6 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
             ),
             (None, None) => "-".to_owned(),
         };
-        if m.test.is_none()
-            && let Some(w) = word
-        {
-            change.push(' ');
-            change.push_str(w);
-        }
         let mut row = vec![
             m.metric.clone(),
             role.to_owned(),
@@ -1552,17 +1545,14 @@ mod direction_tests {
         let mut adjusted = test(0.03, Some((-0.06, -0.04)));
         adjusted.p_adjusted = Some(0.09);
         assert_eq!(d(&row(-5.0, Some(adjusted))), None);
-        // Before a verdict the word describes the medians.
-        assert_eq!(d(&row(-5.0, None)), Some("better"));
+        // Before a verdict, no word: only a test judges a direction.
+        assert_eq!(d(&row(-5.0, None)), None);
         assert_eq!(d(&row(0.0, None)), None);
         // Once tested the word follows the test's estimate, which it sits
         // beside, even where the medians moved the other way.
         let mut t = test(0.01, Some((-0.06, -0.01)));
         t.estimate = Some(-0.03);
         assert_eq!(d(&row(2.0, Some(t))), Some("better"));
-        let mut one = row(-5.0, None);
-        one.n_baseline = 1;
-        assert_eq!(d(&one), None, "one trial in an arm has no direction");
     }
 }
 
