@@ -4,6 +4,7 @@ pub mod analysis;
 pub mod config;
 pub mod engine;
 pub mod exp_export;
+pub mod exp_view;
 pub mod experiment;
 pub mod home;
 pub mod identity;
