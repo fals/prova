@@ -107,7 +107,7 @@ prova exp new speed --hypothesis "sieve beats trial division" \
   --metric BenchmarkCountPrimes.ns_per_op --min-effect 5% -- go test -run '^$' -bench . -count 3
 # change the code, then
 prova exp candidate speed && prova exp run speed
-# ACCEPT  c1 vs baseline: BenchmarkCountPrimes.ns_per_op improved: -94.9% (CI [-95.9%, -94.5%], lower is better, p=0.0079)
+# ACCEPT  c1 vs baseline: BenchmarkCountPrimes.ns_per_op improved: estimate -94.9% (CI [-95.9%, -94.5%], lower is better, p=0.0079)
 ```
 
 What does each test cost?
