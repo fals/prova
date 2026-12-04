@@ -2014,7 +2014,12 @@ fn fingerprint_of(store: &Store, comparison: &str, seq: u32) -> Result<String> {
     )?)
 }
 
-fn samples(store: &Store, comparison: &str, metric: &str) -> Result<(Vec<f64>, Vec<f64>)> {
+/// Scored samples of one metric per arm: warmups and failed trials left out.
+pub(crate) fn samples(
+    store: &Store,
+    comparison: &str,
+    metric: &str,
+) -> Result<(Vec<f64>, Vec<f64>)> {
     let mut stmt = store.conn().prepare(
         "SELECT t.arm, s.value FROM samples s JOIN trials t ON t.comparison = s.comparison AND t.seq = s.seq
          WHERE s.comparison = ?1 AND s.metric = ?2 AND t.warmup = 0 AND t.state = 'complete' ORDER BY t.seq",
@@ -2408,8 +2413,13 @@ pub fn reset_best(store: &Store, exp: &str, to: &str, reason: &str) -> Result<St
 
 // ------------------------------------------------------------ reports
 
-#[derive(Debug, Clone, Serialize)]
+/// `schema` of `exp status --json` and `exp wait --json` (ADR 0039).
+pub const STATUS_SCHEMA: &str = "prova.exp-status.v1";
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Report {
+    /// Always `prova.exp-status.v1`.
+    pub schema: String,
     pub experiment: String,
     pub hypothesis: String,
     pub protocol_hash: String,
@@ -2418,7 +2428,7 @@ pub struct Report {
     pub best: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comparison: Option<ComparisonReport>,
-    pub decisions: Vec<serde_json::Value>,
+    pub decisions: Vec<Decision>,
     /// The latest recorded candidate, when no comparison has run yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_candidate: Option<String>,
@@ -2427,7 +2437,18 @@ pub struct Report {
     pub logs: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// One entry of an experiment's decision log.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Decision {
+    /// The comparison decided, `-` for a best set by hand.
+    pub comparison: String,
+    pub candidate: String,
+    /// `keep`, `discard`, `crash` (the comparison failed) or `reset`.
+    pub decision: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ComparisonReport {
     pub id: String,
     pub baseline: String,
@@ -2443,6 +2464,10 @@ pub struct ComparisonReport {
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    /// Every metric of the comparison (ADR 0039); tested only once decided.
+    pub metrics: Vec<crate::exp_view::MetricRow>,
+    /// Trials the statistics leave out.
+    pub left_out: crate::exp_view::LeftOut,
 }
 
 /// Comparisons of an experiment that reached a verdict (its Holm family).
@@ -2467,6 +2492,15 @@ pub fn latest_comparison(store: &Store, exp: &str) -> Result<Option<String>> {
 }
 
 pub fn comparison_report(store: &Store, e: &Experiment, id: &str) -> Result<ComparisonReport> {
+    let mut c = comparison_summary(store, e, id)?;
+    c.metrics =
+        crate::exp_view::metric_rows(store, e, id, c.status == "decided", c.result.as_ref())?;
+    c.left_out = crate::exp_view::left_out(store, id)?;
+    Ok(c)
+}
+
+/// `comparison_report` without the metric table: its state and counts.
+pub fn comparison_summary(store: &Store, e: &Experiment, id: &str) -> Result<ComparisonReport> {
     let (baseline, candidate, status, verdict, result, worker): (String, String, String, Option<String>, Option<String>, Option<i64>) =
         store.conn().query_row(
             "SELECT baseline, candidate, status, verdict, result, worker_pid FROM comparisons WHERE id = ?1",
@@ -2485,7 +2519,7 @@ pub fn comparison_report(store: &Store, e: &Experiment, id: &str) -> Result<Comp
             &candidate,
             "experiment worker exited without deciding",
         )?;
-        return comparison_report(store, e, id);
+        return comparison_summary(store, e, id);
     }
     let count = |arm: &str| -> Result<u32> {
         Ok(store.conn().query_row(
@@ -2512,6 +2546,8 @@ pub fn comparison_report(store: &Store, e: &Experiment, id: &str) -> Result<Comp
         max_trials: e.protocol.max_trials,
         elapsed_ms: (end - created_ms).max(0) as u64,
         result: result.and_then(|r| serde_json::from_str(&r).ok()),
+        metrics: Vec::new(),
+        left_out: Default::default(),
     })
 }
 
@@ -2557,12 +2593,12 @@ pub fn report_at(store: &Store, exp: &str, at: Option<&str>) -> Result<Report> {
     )?;
     let decisions = stmt
         .query_map(params![exp], |r| {
-            Ok(serde_json::json!({
-                "comparison": r.get::<_, String>(0)?,
-                "candidate": r.get::<_, String>(1)?,
-                "decision": r.get::<_, String>(2)?,
-                "reason": r.get::<_, String>(3)?,
-            }))
+            Ok(Decision {
+                comparison: r.get(0)?,
+                candidate: r.get(1)?,
+                decision: r.get(2)?,
+                reason: r.get(3)?,
+            })
         })?
         .collect::<rusqlite::Result<_>>()?;
     let e = get(store, exp)?; // best may have changed
@@ -2586,6 +2622,7 @@ pub fn report_at(store: &Store, exp: &str, at: Option<&str>) -> Result<Report> {
         Some(_) => None,
     };
     Ok(Report {
+        schema: STATUS_SCHEMA.to_owned(),
         experiment: e.name,
         hypothesis: e.hypothesis,
         protocol_hash: e.protocol_hash,
@@ -2601,11 +2638,15 @@ pub fn report_at(store: &Store, exp: &str, at: Option<&str>) -> Result<Report> {
 /// Blocks at most `max_wait` until the latest comparison ends.
 pub fn wait(store: &Store, exp: &str, max_wait: Duration) -> Result<Report> {
     let deadline = Instant::now() + max_wait;
+    let e = get(store, exp)?;
     loop {
-        let r = report(store, exp)?;
-        let done = r.comparison.as_ref().is_none_or(|c| c.status != "running");
-        if done || Instant::now() >= deadline {
-            return Ok(r);
+        // The state only (a dead worker ends it); the full report once.
+        let running = match latest_comparison(store, exp)? {
+            Some(id) => comparison_summary(store, &e, &id)?.status == "running",
+            None => false,
+        };
+        if !running || Instant::now() >= deadline {
+            return report(store, exp);
         }
         std::thread::sleep(Duration::from_millis(200));
     }

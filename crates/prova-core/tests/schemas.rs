@@ -31,4 +31,12 @@ fn schemas_are_current() {
         "exp-export.v1.json",
         schemars::schema_for!(prova_core::exp_export::ExpExport),
     );
+    check(
+        "exp-status.v1.json",
+        schemars::schema_for!(prova_core::experiment::Report),
+    );
+    check(
+        "exp-list.v1.json",
+        schemars::schema_for!(Vec<prova_core::exp_view::ListRow>),
+    );
 }

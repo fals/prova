@@ -95,6 +95,57 @@ pub struct ExportReset {
     pub created_ms: i64,
 }
 
+/// The trials of comparison `id` in order, with their samples; only those
+/// after `since` when given.
+pub fn trials(store: &Store, id: &str, since: Option<u32>) -> Result<Vec<ExportTrial>, ExpError> {
+    let conn = store.conn();
+    let mut trial_stmt = conn.prepare(
+        "SELECT seq, arm, warmup, state, exit_code, fingerprint, started_ms, ended_ms
+           FROM trials WHERE comparison = ?1 AND seq > ?2 ORDER BY seq",
+    )?;
+    let mut sample_stmt = conn.prepare(
+        "SELECT metric, value, unit FROM samples WHERE comparison = ?1 AND seq = ?2 ORDER BY metric",
+    )?;
+    let rows = trial_stmt
+        .query_map(params![id, since.map_or(-1, i64::from)], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i32>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (seq, arm, warmup, state, exit_code, fingerprint, started_ms, ended_ms) in rows {
+        let samples = sample_stmt
+            .query_map(params![id, seq], |r| {
+                Ok(ExportSample {
+                    metric: r.get(0)?,
+                    value: r.get(1)?,
+                    unit: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out.push(ExportTrial {
+            seq,
+            arm,
+            warmup,
+            state,
+            exit_code,
+            fingerprint,
+            started_ms,
+            ended_ms,
+            samples,
+        });
+    }
+    Ok(out)
+}
+
 /// The export of an experiment: every comparison, or just `only`.
 pub fn export(store: &Store, exp: &str, only: Option<&str>) -> Result<ExpExport, ExpError> {
     let e = experiment::get(store, exp)?;
@@ -124,52 +175,9 @@ pub fn export(store: &Store, exp: &str, only: Option<&str>) -> Result<ExpExport,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut trial_stmt = conn.prepare(
-        "SELECT seq, arm, warmup, state, exit_code, fingerprint, started_ms, ended_ms
-           FROM trials WHERE comparison = ?1 ORDER BY seq",
-    )?;
-    let mut sample_stmt = conn.prepare(
-        "SELECT metric, value, unit FROM samples WHERE comparison = ?1 AND seq = ?2 ORDER BY metric",
-    )?;
     let mut comparisons = Vec::new();
     for (id, baseline, candidate, status, verdict, result, created_ms, ended_ms) in rows {
-        let trials = trial_stmt
-            .query_map(params![id], |r| {
-                Ok((
-                    r.get::<_, u32>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)? != 0,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<i32>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut out = Vec::new();
-        for (seq, arm, warmup, state, exit_code, fingerprint, started_ms, ended_ms) in trials {
-            let samples = sample_stmt
-                .query_map(params![id, seq], |r| {
-                    Ok(ExportSample {
-                        metric: r.get(0)?,
-                        value: r.get(1)?,
-                        unit: r.get(2)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            out.push(ExportTrial {
-                seq,
-                arm,
-                warmup,
-                state,
-                exit_code,
-                fingerprint,
-                started_ms,
-                ended_ms,
-                samples,
-            });
-        }
+        let out = trials(store, &id, None)?;
         comparisons.push(ExportComparison {
             id,
             baseline,

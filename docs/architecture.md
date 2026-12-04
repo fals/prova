@@ -312,6 +312,10 @@ holds ...` (the same tests passed on each arm, or by exit code only).
 `schemas/exp-export.v1.json`): every comparison, trial (warmups and failed
 ones included) and sample, read-only, `partial` while a comparison runs;
 `exp log` and `exp status` take `--comparison <id>` for an older comparison.
+`exp status` tabulates every metric of a comparison (role, n, medians, change),
+descriptive until it is decided and tested after (`prova.exp-status.v1`,
+`schemas/exp-status.v1.json`); `exp trials` lists trials (`--since` for
+polling); `exp list` gives each experiment's latest verdict (ADR 0039).
 
 Every arm runs in its own detached worktree. A baseline is a git ref; a
 candidate is a snapshot commit of the working tree (tracked and untracked

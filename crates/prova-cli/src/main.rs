@@ -1,5 +1,6 @@
 //! `prova` command line (ADR 0009). Primary conduit for agents and humans.
 
+mod guard;
 mod mcp;
 mod render;
 mod skills;
@@ -439,6 +440,12 @@ Examples:
     /// Experiments: frozen protocol, interleaved trials, statistical verdict.
     #[command(subcommand)]
     Exp(ExpCmd),
+    /// Claude Code PreToolUse hook for Bash (installed by `prova init`):
+    /// blocks prova output piped into other commands, reads of prova.db, and
+    /// a prova.toml suite's command run without prova. Reads the hook's JSON
+    /// on stdin; exit 2 blocks.
+    #[command(hide = true)]
+    Guard,
     #[command(name = "__exp", hide = true)]
     ExpWorker {
         #[arg(long)]
@@ -759,11 +766,44 @@ Example:
         #[arg(add = ArgValueCompleter::new(complete_experiments))]
         name: String,
     },
-    /// List experiments.
+    /// List experiments with their latest comparison.
     #[command(after_help = "\
-Example:
-  prova exp list        name, best variant, protocol hash, hypothesis")]
-    List,
+Examples:
+  prova exp list          name, best, latest verdict or state, change of the primary median
+  prova exp list --json")]
+    List {
+        /// JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// One row per trial of the latest comparison (or `--comparison`):
+    /// arm, warmup or scored, state, exit, time and metric values.
+    #[command(after_help = "\
+Examples:
+  prova exp trials speed                         every trial; columns: the protocol's metrics
+  prova exp trials speed --since 12              only trials after 12: what is new
+  prova exp trials speed --metrics wall_ms,mem_kb
+  prova exp trials speed --json                  the trials as in `exp export`
+Medians and tests of every metric are in `prova exp status`.")]
+    Trials {
+        /// Experiment name.
+        #[arg(add = ArgValueCompleter::new(complete_experiments))]
+        name: String,
+        /// Read this comparison instead of the latest (an id from the
+        /// decision log).
+        #[arg(long, value_name = "ID")]
+        comparison: Option<String>,
+        /// Only trials after this one (the `seq` of the last row seen).
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u32>,
+        /// Metric columns, comma separated (default: the protocol's metric
+        /// and guardrails).
+        #[arg(long, value_delimiter = ',')]
+        metrics: Vec<String>,
+        /// JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Kept logs of what failed in the latest comparison (a trial, the
     /// setup, the oracle), or in the one `--comparison` names.
     #[command(after_help = "\
@@ -1153,7 +1193,7 @@ fn exp_start(
             return Ok(exp_exit(&r));
         }
         if std::time::Instant::now() >= deadline {
-            render::experiment_with_next(
+            render::experiment_wait(
                 &r,
                 json,
                 Some(format!(
@@ -1259,6 +1299,16 @@ fn init() -> Result<u8> {
     if !created.is_empty() {
         println!("created {} with a prova section", created.join(", "));
     }
+    // The guard (ADR 0039 §7): Claude Code runs it before every Bash call.
+    let settings = root.join(".claude/settings.json");
+    match upsert_guard_hook(&settings) {
+        Ok(Section::Changed) => println!(
+            "added the `prova guard` hook to .claude/settings.json (blocks filtered prova output, prova.db reads, suite commands run without prova)"
+        ),
+        Ok(Section::Unchanged) => {}
+        Ok(Section::Skipped(why)) => eprintln!("skipped .claude/settings.json: {why}"),
+        Err(e) => failures.push(format!(".claude/settings.json: {e}")),
+    }
     if !updated.is_empty() {
         println!("updated the prova section in {}", updated.join(", "));
     }
@@ -1292,6 +1342,121 @@ fn init() -> Result<u8> {
         failures.len()
     );
     Ok(exit::INFRA)
+}
+
+/// `prova guard`: the verdict on a Claude Code Bash tool call. Never
+/// blocks on its own trouble (unreadable input, no prova.toml): exit 0.
+fn guard() -> Result<u8> {
+    use std::io::Read as _;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    let Some(command) = v["tool_input"]["command"].as_str() else {
+        return Ok(exit::PASSED);
+    };
+    let cwd = v["cwd"]
+        .as_str()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let suites: Vec<(String, guard::Key)> = config::load(&config::find_root(&cwd))
+        .map(|c| {
+            c.suite
+                .iter()
+                .map(|(name, s)| (name.clone(), guard::suite_key(&s.run)))
+                .collect()
+        })
+        .unwrap_or_default();
+    match guard::check(command, &suites) {
+        Some(block) => {
+            eprintln!("{}", block.message());
+            Ok(2)
+        }
+        None => Ok(exit::PASSED),
+    }
+}
+
+/// The hook `prova init` puts into `.claude/settings.json`; a machine
+/// without prova on PATH skips it.
+const GUARD_HOOK: &str = "command -v prova >/dev/null 2>&1 || exit 0; exec prova guard";
+
+/// Merges the `prova guard` PreToolUse hook into a Claude Code settings
+/// file, keeping every other setting. A file that is not a JSON object is
+/// left alone and said.
+fn upsert_guard_hook(path: &Path) -> Result<Section> {
+    if path.is_symlink() {
+        return Ok(Section::Skipped(
+            "a symlink; add the `prova guard` hook by hand (see skill prova-test)".to_owned(),
+        ));
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut v: serde_json::Value = if text.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(&text) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            _ => {
+                return Ok(Section::Skipped(
+                    "not a JSON object; add the `prova guard` hook by hand (see skill prova-test)"
+                        .to_owned(),
+                ));
+            }
+        }
+    };
+    let has = |v: &serde_json::Value| {
+        v["hooks"]["PreToolUse"].as_array().is_some_and(|groups| {
+            groups.iter().any(|g| {
+                g["hooks"].as_array().is_some_and(|hs| {
+                    hs.iter().any(|h| {
+                        h["command"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("prova guard"))
+                    })
+                })
+            })
+        })
+    };
+    if has(&v) {
+        return Ok(Section::Unchanged);
+    }
+    let entry = serde_json::json!({
+        "matcher": "Bash",
+        "hooks": [{
+            "type": "command",
+            "command": GUARD_HOOK,
+            "statusMessage": "Checking tests and results go through prova"
+        }]
+    });
+    let shape_ok = v
+        .as_object_mut()
+        .map(|o| o.entry("hooks").or_insert_with(|| serde_json::json!({})))
+        .and_then(|h| h.as_object_mut())
+        .map(|h| {
+            h.entry("PreToolUse")
+                .or_insert_with(|| serde_json::json!([]))
+        })
+        .and_then(|p| p.as_array_mut())
+        .map(|p| p.push(entry))
+        .is_some();
+    if !shape_ok {
+        return Ok(Section::Skipped(
+            "its `hooks` is not in the expected shape; add the `prova guard` hook by hand"
+                .to_owned(),
+        ));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Written beside and renamed: a crash never leaves half a settings file.
+    // Keys come out sorted (serde_json's map); nothing else changes.
+    let tmp = path.with_extension("json.prova-tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&v)? + "\n")?;
+    std::fs::rename(&tmp, path)?;
+    Ok(Section::Changed)
 }
 
 /// What `upsert_section` did to one instruction file.
@@ -2009,7 +2174,7 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
         } => {
             let max = parse_duration(&max_wait).ok_or_else(|| anyhow!("invalid --max-wait"))?;
             let r = experiment::wait(&store, &name, max)?;
-            render::experiment(&r, json);
+            render::experiment_wait(&r, json, None);
             Ok(exp_exit(&r))
         }
         ExpCmd::Status {
@@ -2162,15 +2327,78 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
                 exit::FAILED
             })
         }
-        ExpCmd::List => {
-            for e in experiment::list(&store)? {
-                println!(
-                    "{}  best={}  protocol={}  {}",
-                    e.name,
-                    e.best,
-                    e.protocol_hash,
-                    render::clean(&e.hypothesis)
-                );
+        ExpCmd::List { json } => {
+            let rows = prova_core::exp_view::list(&store)?;
+            if json {
+                println!("{}", serde_json::to_string(&rows)?);
+            } else {
+                render::exp_list(&rows);
+            }
+            Ok(exit::PASSED)
+        }
+        ExpCmd::Trials {
+            name,
+            comparison,
+            since,
+            metrics,
+            json,
+        } => {
+            let e = experiment::get(&store, &name)?;
+            let id = match comparison {
+                Some(id) => {
+                    experiment::check_comparison(&store, &name, &id)?;
+                    id
+                }
+                None => match experiment::latest_comparison(&store, &name)? {
+                    Some(id) => id,
+                    None => {
+                        println!("no comparison yet; next: prova exp run {name}");
+                        return Ok(exit::PASSED);
+                    }
+                },
+            };
+            let running = experiment::comparison_summary(&store, &e, &id)?.status == "running";
+            let all = prova_core::exp_export::trials(&store, &id, None)?;
+            // The protocol's metrics first, once each, then the others.
+            let mut known: Vec<String> = Vec::new();
+            for m in std::iter::once(&e.protocol.metric)
+                .chain(e.protocol.guardrails.iter().map(|g| &g.metric))
+            {
+                if !known.contains(m) {
+                    known.push(m.clone());
+                }
+            }
+            let declared = known.len();
+            for s in all.iter().flat_map(|t| &t.samples) {
+                if !known.contains(&s.metric) {
+                    known.push(s.metric.clone());
+                }
+            }
+            if let Some(bad) = metrics.iter().find(|m| !known.contains(m)) {
+                return Err(UsageError(format!(
+                    "no metric {bad:?} in this comparison; known: {}",
+                    known.join(", ")
+                ))
+                .into());
+            }
+            let columns = if metrics.is_empty() {
+                known[..declared].to_vec()
+            } else {
+                metrics
+            };
+            let others: Vec<String> = known
+                .iter()
+                .filter(|m| !columns.contains(m))
+                .cloned()
+                .collect();
+            let shown: Vec<_> = all
+                .into_iter()
+                .filter(|t| since.is_none_or(|n| t.seq > n))
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string(&shown)?);
+            } else {
+                render::exp_trials(&name, &shown, &columns, &others, since, running);
             }
             Ok(exit::PASSED)
         }
@@ -3414,6 +3642,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             Ok(exit::PASSED)
         }
         Cmd::Init { .. } => init(),
+        Cmd::Guard => guard(),
         Cmd::Adopt {
             write,
             verify,

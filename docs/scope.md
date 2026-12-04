@@ -32,8 +32,13 @@ Vitest reporter, pytest-reportlog).
 **Experiments** (`prova exp`): a frozen protocol, interleaved trials,
 Mann-Whitney with an effect interval and Holm correction, verdicts, an
 oracle or specification check that rejects a candidate that breaks the
-behaviour, revalidation of the best, and the raw evidence behind every
-verdict (`prova exp export`).
+behaviour, revalidation of the best, every metric's medians and change in `prova exp
+status` (tested only once decided), per-trial rows (`prova exp trials`), and
+the raw evidence behind every verdict (`prova exp export`).
+
+**Guard** (`prova guard`, installed by `prova init` for Claude Code): blocks
+prova's output piped into other commands, reads of `prova.db`, and a
+`prova.toml` suite's command run without prova.
 
 ## Not promised
 

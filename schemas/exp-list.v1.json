@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Array_of_ListRow",
+  "type": "array",
+  "items": {
+    "$ref": "#/$defs/ListRow"
+  },
+  "$defs": {
+    "Latest": {
+      "type": "object",
+      "properties": {
+        "baseline": {
+          "type": "string"
+        },
+        "baseline_trials": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "candidate": {
+          "type": "string"
+        },
+        "candidate_trials": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "change": {
+          "description": "Relative change of the primary metric's medians.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "id": {
+          "type": "string"
+        },
+        "status": {
+          "description": "`running`, `decided`, `cancelled` or `failed`.",
+          "type": "string"
+        },
+        "verdict": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "candidate",
+        "baseline",
+        "status",
+        "baseline_trials",
+        "candidate_trials"
+      ]
+    },
+    "ListRow": {
+      "description": "One experiment in `exp list`.",
+      "type": "object",
+      "properties": {
+        "best": {
+          "type": "string"
+        },
+        "decisions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "experiment": {
+          "type": "string"
+        },
+        "hypothesis": {
+          "type": "string"
+        },
+        "latest": {
+          "description": "The latest comparison, if any ran.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Latest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metric": {
+          "type": "string"
+        },
+        "protocol_hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "experiment",
+        "best",
+        "hypothesis",
+        "protocol_hash",
+        "metric",
+        "decisions"
+      ]
+    }
+  }
+}

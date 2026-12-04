@@ -85,7 +85,7 @@ process start times there.
 ```
 cd your-project
 prova run -- make test          # any command; zero config; history starts now
-prova init                      # skills for agents + AGENTS.md section + .gitignore
+prova init                      # skills for agents + AGENTS.md section + .gitignore + Claude Code guard hook
 prova adopt --write             # proposes prova.toml from what it finds
 prova adopt --verify default --filter <a real test name>
 ```
@@ -225,6 +225,9 @@ prova exp new speed --hypothesis "sieve beats trial division" \
 # change code (uncommitted; baseline is HEAD)
 prova exp candidate speed
 prova exp run speed             # ABBA trials, Mann-Whitney + Hodges-Lehmann CI, verdict
+prova exp status speed          # every metric: medians, change, the test once decided
+prova exp trials speed --since 8   # trials finished after trial 8
+prova exp list                  # every experiment's latest verdict
 prova exp log speed             # what failed: a trial, the setup, the oracle
 prova exp export speed          # every trial and sample behind the verdicts, as JSON
 ```
@@ -296,6 +299,7 @@ oracle is rejected without being measured.
 | `.kiro/skills/`, `.junie/skills/` | Kiro, Junie: only when `.kiro/` or `.junie/` already exists |
 | a prova section in `AGENTS.md` | nearly every harness; it says where the skills are |
 | the same section in `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.rules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md` | only where the file already exists: a `CLAUDE.md` makes Claude Code skip `AGENTS.md`, Gemini CLI reads `GEMINI.md`, Zed reads only the first of these it finds |
+| a `prova guard` PreToolUse hook in `.claude/settings.json` (merged; other settings kept) | Claude Code: before each Bash call, blocks prova output piped into other commands, reads of `prova.db`, and a `prova.toml` suite's command run without prova, naming the prova command to use |
 
 It creates none of those instruction files, so it never hides `AGENTS.md`
 from another harness, and it writes no MCP configuration (the skills drive

@@ -966,6 +966,265 @@ pub fn exp_progress(r: &prova_core::experiment::Report) {
     }
 }
 
+/// A comparison's state in one line: verdict or state, arms, trials, time.
+fn comparison_head(c: &prova_core::experiment::ComparisonReport) -> String {
+    let head = match (c.status.as_str(), c.verdict.as_deref()) {
+        ("decided", Some(v)) => v.to_uppercase(),
+        (s, _) => s.to_uppercase(),
+    };
+    format!(
+        "{head}  {} vs {}  ({} + {} trials, target {} per arm, max {}{} {})",
+        c.candidate,
+        c.baseline,
+        c.baseline_trials,
+        c.candidate_trials,
+        c.target_trials,
+        c.max_trials,
+        if c.status == "running" {
+            "; running for"
+        } else {
+            ", took"
+        },
+        format_duration(std::time::Duration::from_millis(c.elapsed_ms))
+    )
+}
+
+/// A relative change as a signed percentage (never "-0.0%").
+fn pct(v: f64) -> String {
+    let p = (v * 1000.0).round() / 10.0;
+    format!("{:+.1}%", if p == 0.0 { 0.0 } else { p })
+}
+
+/// Columns padded to their widest cell, two spaces apart, indented.
+fn print_columns(rows: &[Vec<String>]) {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let width: Vec<usize> = (0..cols)
+        .map(|i| {
+            rows.iter()
+                .filter_map(|r| r.get(i))
+                .map(|c| c.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for r in rows {
+        let mut line = String::from(" ");
+        for (i, cell) in r.iter().enumerate() {
+            line.push(' ');
+            line.push_str(cell);
+            if i + 1 < r.len() {
+                line.push_str(&" ".repeat(width[i] - cell.chars().count() + 1));
+            }
+        }
+        println!("{}", line.trim_end());
+    }
+}
+
+/// Every metric of a comparison (ADR 0039): role, medians, change, and the
+/// test once decided; descriptive only before.
+fn metric_table(c: &prova_core::experiment::ComparisonReport) {
+    use prova_core::exp_view::{Role, human};
+    if c.metrics.is_empty() {
+        return;
+    }
+    let state = match c.status.as_str() {
+        "decided" => "",
+        "running" => " so far (descriptive, no test until the verdict)",
+        "cancelled" => ", cancelled, no verdict (descriptive, no test)",
+        _ => ", failed, no verdict (descriptive, no test)",
+    };
+    println!(
+        "metrics of {} vs {}{state}; left out: {} warmup, {} failed trials",
+        c.candidate, c.baseline, c.left_out.warmup, c.left_out.failed
+    );
+    let (nb, nc) = c
+        .metrics
+        .first()
+        .map_or((0, 0), |m| (m.n_baseline, m.n_candidate));
+    let decided = c.status == "decided";
+    let mut rows = vec![vec![
+        "metric".to_owned(),
+        "role".to_owned(),
+        format!("{} (n={nb})", c.baseline),
+        format!("{} (n={nc})", c.candidate),
+        "change".to_owned(),
+    ]];
+    if decided {
+        rows[0].push("test".to_owned());
+    }
+    for m in &c.metrics {
+        let unit = m.unit.as_deref();
+        let cell = |v: Option<f64>, n: usize, header_n: usize| match v {
+            None => "-".to_owned(),
+            Some(v) if n != header_n => format!("{} (n={n})", human(v, unit)),
+            Some(v) => human(v, unit),
+        };
+        let role = match m.role {
+            Role::Primary => "primary",
+            Role::Guardrail => "guardrail",
+            Role::Secondary => "secondary",
+        };
+        // The change of medians (the verdict's "improved +x%" is the same
+        // number with positive = better: the word says which way it went).
+        let mut change = match (m.change, m.difference) {
+            (Some(c), _) => pct(c),
+            // A baseline median of 0 has no relative change: the difference.
+            (None, Some(d)) => format!(
+                "{}{} from 0",
+                if d > 0.0 { "+" } else { "" },
+                human(d, unit)
+            ),
+            (None, None) => "-".to_owned(),
+        };
+        if let Some((lo, hi)) = m.test.as_ref().and_then(|t| t.change_ci) {
+            change.push_str(&format!(" [{}, {}]", pct(lo), pct(hi)));
+        }
+        if let (Some(better), Some(d)) = (m.better, m.difference)
+            && d != 0.0
+        {
+            let good = (d < 0.0) == (better == prova_core::experiment::Better::Lower);
+            change.push_str(if good { " better" } else { " worse" });
+        }
+        let mut row = vec![
+            m.metric.clone(),
+            role.to_owned(),
+            cell(m.baseline_median, m.n_baseline, nb),
+            cell(m.candidate_median, m.n_candidate, nc),
+            change,
+        ];
+        if decided {
+            row.push(match &m.test {
+                Some(t) if !t.in_verdict => format!("p={:.4}, not in the verdict", t.p),
+                Some(t) => match t.p_adjusted {
+                    Some(a) if (a - t.p).abs() > 1e-12 => {
+                        format!("p={:.4}, adjusted {a:.4}", t.p)
+                    }
+                    _ => format!("p={:.4}", t.p),
+                },
+                None => "untested (fewer than 2 per arm)".to_owned(),
+            });
+        }
+        rows.push(row);
+    }
+    print_columns(&rows);
+}
+
+/// `exp wait` (and a timed-out `exp run`): while the comparison runs, its
+/// state and `next:` only (ADR 0039 §6); the full report once it ended.
+pub fn experiment_wait(
+    r: &prova_core::experiment::Report,
+    json: bool,
+    running_next: Option<String>,
+) {
+    match &r.comparison {
+        Some(c) if c.status == "running" && !json => {
+            println!("{}", comparison_head(c));
+            println!(
+                "next: {}   (exit 5: still running; numbers so far: prova exp status {})",
+                running_next.unwrap_or_else(|| format!("prova exp wait {}", r.experiment)),
+                r.experiment
+            );
+        }
+        _ => experiment_with_next(r, json, running_next),
+    }
+}
+
+/// `exp trials`: one row per trial with the chosen metrics as columns;
+/// `others` are the metrics not shown, `since` the cursor asked for.
+pub fn exp_trials(
+    exp: &str,
+    trials: &[prova_core::exp_export::ExportTrial],
+    metrics: &[String],
+    others: &[String],
+    since: Option<u32>,
+    running: bool,
+) {
+    let mut rows = vec![
+        ["seq", "arm", "kind", "state", "exit", "time"]
+            .iter()
+            .map(|s| s.to_string())
+            .chain(metrics.iter().cloned())
+            .collect::<Vec<_>>(),
+    ];
+    for t in trials {
+        let mut row = vec![
+            t.seq.to_string(),
+            t.arm.clone(),
+            if t.warmup { "warmup" } else { "scored" }.to_owned(),
+            t.state.clone(),
+            t.exit_code.map_or("-".to_owned(), |c| c.to_string()),
+            format_duration(std::time::Duration::from_millis(
+                (t.ended_ms - t.started_ms).max(0) as u64,
+            )),
+        ];
+        for m in metrics {
+            row.push(
+                t.samples
+                    .iter()
+                    .find(|s| &s.metric == m)
+                    .map_or("-".to_owned(), |s| {
+                        prova_core::exp_view::human(s.value, s.unit.as_deref())
+                    }),
+            );
+        }
+        rows.push(row);
+    }
+    match (trials.is_empty(), since) {
+        (true, Some(n)) => println!("no trials after {n} yet"),
+        (true, None) => println!("no trials yet"),
+        (false, _) => print_columns(&rows),
+    }
+    if !others.is_empty() {
+        println!("other metrics (add with --metrics): {}", others.join(", "));
+    }
+    if running {
+        // Polling keeps its cursor, also when nothing new came (review).
+        let since = trials
+            .last()
+            .map(|t| t.seq)
+            .or(since)
+            .map_or(String::new(), |n| format!(" --since {n}"));
+        println!(
+            "next: prova exp trials {exp}{since}   (still running; medians so far: prova exp status {exp})"
+        );
+    }
+}
+
+/// `exp list`: each experiment with its latest comparison.
+pub fn exp_list(rows: &[prova_core::exp_view::ListRow]) {
+    for e in rows {
+        let latest = match &e.latest {
+            None => "no comparison yet".to_owned(),
+            Some(l) => {
+                let state = match (l.status.as_str(), l.verdict.as_deref()) {
+                    ("decided", Some(v)) => v.to_uppercase(),
+                    (s, _) => s.to_uppercase(),
+                };
+                format!(
+                    "{state} {} vs {} ({} + {} trials), {} {}",
+                    l.candidate,
+                    l.baseline,
+                    l.baseline_trials,
+                    l.candidate_trials,
+                    e.metric,
+                    l.change.map_or("-".to_owned(), pct)
+                )
+            }
+        };
+        println!(
+            "{}  best={}  {latest}  ({} decision{})  {}",
+            e.experiment,
+            e.best,
+            e.decisions,
+            if e.decisions == 1 { "" } else { "s" },
+            clean(&e.hypothesis)
+        );
+    }
+    if rows.is_empty() {
+        println!("no experiments; next: prova exp new <name> --hypothesis \"...\" -- <workload>");
+    }
+}
+
 pub fn experiment(r: &prova_core::experiment::Report, json: bool) {
     experiment_with_next(r, json, None);
 }
@@ -994,41 +1253,20 @@ pub fn experiment_with_next(
             .decisions
             .iter()
             .rev()
-            .find(|d| d["candidate"] == r.best.as_str() && d["decision"] != "discard")
+            .find(|d| d.candidate == r.best && d.decision != "discard")
             .map(|d| {
-                let why = clean(d["reason"].as_str().unwrap_or(""));
-                if d["decision"] == "reset" {
+                let why = clean(&d.reason);
+                if d.decision == "reset" {
                     format!("set by hand: {why}")
                 } else {
-                    format!(
-                        "ACCEPT, comparison {}: {why}",
-                        d["comparison"].as_str().unwrap_or("")
-                    )
+                    format!("ACCEPT, comparison {}: {why}", d.comparison)
                 }
             })
             .unwrap_or_else(|| "accepted".to_owned());
         println!("best: {} ({how})", r.best);
     }
     if let Some(c) = &r.comparison {
-        let head = match (c.status.as_str(), c.verdict.as_deref()) {
-            ("decided", Some(v)) => v.to_uppercase(),
-            (s, _) => s.to_uppercase(),
-        };
-        println!(
-            "{head}  {} vs {}  ({} + {} trials, target {} per arm, max {}{} {})",
-            c.candidate,
-            c.baseline,
-            c.baseline_trials,
-            c.candidate_trials,
-            c.target_trials,
-            c.max_trials,
-            if c.status == "running" {
-                "; running for"
-            } else {
-                ", took"
-            },
-            format_duration(std::time::Duration::from_millis(c.elapsed_ms))
-        );
+        println!("{}", comparison_head(c));
         if let Some(res) = &c.result {
             if let Some(reason) = res["reason"].as_str() {
                 // A warning gets its own line, not the end of a long reason
@@ -1048,21 +1286,15 @@ pub fn experiment_with_next(
             for c in res["caveats"].as_array().into_iter().flatten() {
                 println!("caveat: {}", clean(c.as_str().unwrap_or("")));
             }
+        }
+        metric_table(c);
+        if let Some(res) = &c.result {
             let p = &res["primary"];
-            let num = |k: &str| prova_core::experiment::short(p[k].as_f64().unwrap_or(f64::NAN));
             if p.is_object() {
+                // What the adjusted p accounts for (round 6).
                 println!(
-                    "{}: {} median {} (MAD {}), {} median {} (MAD {}), p={:.4} ({} test; adjusted {:.4} for {} comparison(s) in this experiment's family for this metric, Holm{})",
+                    "p of {} adjusted for {} comparison(s) in this experiment's family for this metric, Holm{}",
                     p["metric"].as_str().unwrap_or(""),
-                    c.baseline,
-                    num("baseline_median"),
-                    num("baseline_mad"),
-                    c.candidate,
-                    num("candidate_median"),
-                    num("candidate_mad"),
-                    p["p"].as_f64().unwrap_or(f64::NAN),
-                    p["method"].as_str().unwrap_or(""),
-                    p["p_adjusted"].as_f64().unwrap_or(f64::NAN),
                     res["comparisons_in_family"].as_u64().unwrap_or(1),
                     // A revalidation replicates a hypothesis: no new comparison (ADR 0032).
                     res["revalidates"].as_str().map_or(String::new(), |id| format!(
@@ -1092,7 +1324,7 @@ pub fn experiment_with_next(
                     && r.best == c.candidate
                     && r.decisions
                         .iter()
-                        .filter(|d| d["candidate"] == c.candidate.as_str())
+                        .filter(|d| d.candidate == c.candidate)
                         .count()
                         > 1 =>
             {
@@ -1169,12 +1401,12 @@ pub fn experiment_with_next(
                 "  {:7} {}  {}",
                 // Stored as `crash` (a contract); it means the comparison
                 // could not run to a verdict, whatever the cause.
-                match d["decision"].as_str().unwrap_or("") {
+                match d.decision.as_str() {
                     "crash" => "failed",
                     other => other,
                 },
-                d["candidate"].as_str().unwrap_or(""),
-                clean(d["reason"].as_str().unwrap_or(""))
+                d.candidate,
+                clean(&d.reason)
             );
         }
     }

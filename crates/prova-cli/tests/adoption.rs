@@ -409,3 +409,115 @@ fn adopt_write_suggests_a_test_it_has_seen() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("--filter calc::adds"), "{out}");
 }
+
+/// ADR 0039 §7: `prova init` installs the guard hook into Claude Code's
+/// project settings, keeps every other setting, adds it once, and leaves a
+/// file it cannot read as JSON alone. Medium: init writes files.
+#[test]
+fn init_installs_the_guard_hook_and_keeps_other_settings() {
+    let d = workspace("guard-hook");
+    std::fs::create_dir_all(d.join(".claude")).unwrap();
+    std::fs::write(
+        d.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(ls *)"]},"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"./mine.sh"}]}]}}"#,
+    )
+    .unwrap();
+    let o = prova(&d, &["init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("prova guard"),
+        "init says it added the hook"
+    );
+    assert!(prova(&d, &["init"]).status.success());
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(v["permissions"]["allow"][0], "Bash(ls *)", "{v}");
+    let groups = v["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(
+        groups.len(),
+        2,
+        "the user's hook kept, ours added once: {v}"
+    );
+    assert_eq!(groups[0]["hooks"][0]["command"], "./mine.sh", "{v}");
+    assert_eq!(groups[1]["matcher"], "Bash", "{v}");
+    assert!(
+        groups[1]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("prova guard"),
+        "{v}"
+    );
+
+    // No settings file yet: created. Not JSON: left alone and said.
+    let fresh = workspace("guard-fresh");
+    assert!(prova(&fresh, &["init"]).status.success());
+    assert!(
+        std::fs::read_to_string(fresh.join(".claude/settings.json"))
+            .unwrap()
+            .contains("prova guard")
+    );
+    let broken = workspace("guard-broken");
+    std::fs::create_dir_all(broken.join(".claude")).unwrap();
+    std::fs::write(broken.join(".claude/settings.json"), "{ // comment\n}").unwrap();
+    let o = prova(&broken, &["init"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("settings.json"), "{}", stderr(&o));
+    assert_eq!(
+        std::fs::read_to_string(broken.join(".claude/settings.json")).unwrap(),
+        "{ // comment\n}"
+    );
+}
+
+/// ADR 0039 §7: the hook as Claude Code calls it: JSON on stdin, exit 2 with
+/// the reason on stderr to block, 0 to allow; suites come from the
+/// prova.toml of the hook's `cwd`. Medium: the real binary and a prova.toml.
+#[test]
+fn guard_blocks_with_exit_2_as_the_hook_contract_says() {
+    let d = workspace("guard-run");
+    std::fs::write(
+        d.join("prova.toml"),
+        "[suite.unit]\nrun = \"go test ./...\"\n",
+    )
+    .unwrap();
+    let call = |command: &str| {
+        let mut child = Command::new(PROVA)
+            .arg("guard")
+            .current_dir(std::env::temp_dir())
+            .env("PROVA_HOME", home_of(&d))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "cwd": d,
+        });
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let o = call("prova exp status speed | grep ACCEPT");
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        stderr(&o).contains("prova exp status <name>"),
+        "{}",
+        stderr(&o)
+    );
+    let o = call("go test -run TestAdd ./calc");
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("prova run unit"), "{}", stderr(&o));
+    assert_eq!(
+        call("prova run unit --select TestAdd").status.code(),
+        Some(0)
+    );
+    assert_eq!(call("go build ./...").status.code(), Some(0));
+}
