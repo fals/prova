@@ -1025,7 +1025,14 @@ fn print_columns(rows: &[Vec<String>]) {
 /// or an interval of the change that holds 0 (RC 0.3.8: a guardrail at
 /// p=0.39 read "better").
 fn direction(m: &prova_core::exp_view::MetricRow) -> Option<&'static str> {
-    let (better, d) = (m.better?, m.difference?);
+    let better = m.better?;
+    // One trial in an arm says nothing about a direction, not even
+    // descriptively (RC 0.3.8 candidate 2: "-0.9% better" on 1 + 2 trials).
+    if m.n_baseline < 2 || m.n_candidate < 2 {
+        return None;
+    }
+    // Once tested, the sign of the test's estimate (the verdict's number).
+    let d = m.test.as_ref().and_then(|t| t.estimate).or(m.difference)?;
     if d == 0.0 {
         return None;
     }
@@ -1071,7 +1078,7 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
         "change".to_owned(),
     ]];
     if decided {
-        rows[0].push("test".to_owned());
+        rows[0].push("test: estimate [interval], p".to_owned());
     }
     for m in &c.metrics {
         let unit = m.unit.as_deref();
@@ -1085,12 +1092,12 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
             Role::Guardrail => "guardrail",
             Role::Secondary => "secondary",
         };
-        // The change of medians (the verdict's "improved +x%" is the same
-        // number with positive = better: the word says which way it went).
-        // Once tested, the test's estimate: the verdict's number, inside the
-        // interval printed next to it (review of #151).
-        let estimate = m.test.as_ref().and_then(|t| t.estimate);
-        let mut change = match (estimate.or(m.change), m.difference) {
+        // The change of medians, always: the number the medians beside it
+        // give (ADR 0039 §1). The test's estimate and interval, which the
+        // verdict gives, go in the test column (RC 0.3.8 candidate 2: an
+        // estimate of +1.5% beside medians 3.770 s -> 4.520 s read wrong).
+        let word = direction(m);
+        let mut change = match (m.change, m.difference) {
             (Some(c), _) => pct(c),
             // A baseline median of 0 has no relative change: the difference.
             (None, Some(d)) => format!(
@@ -1100,12 +1107,11 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
             ),
             (None, None) => "-".to_owned(),
         };
-        if let Some((lo, hi)) = m.test.as_ref().and_then(|t| t.change_ci) {
-            change.push_str(&format!(" [{}, {}]", pct(lo), pct(hi)));
-        }
-        if let Some(word) = direction(m) {
+        if m.test.is_none()
+            && let Some(w) = word
+        {
             change.push(' ');
-            change.push_str(word);
+            change.push_str(w);
         }
         let mut row = vec![
             m.metric.clone(),
@@ -1116,13 +1122,34 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
         ];
         if decided {
             row.push(match &m.test {
-                Some(t) if !t.in_verdict => format!("p={:.4}, not in the verdict", t.p),
-                Some(t) => match t.p_adjusted {
-                    Some(a) if (a - t.p).abs() > 1e-12 => {
-                        format!("p={:.4}, adjusted {a:.4}", t.p)
+                Some(t) => {
+                    let mut parts = Vec::new();
+                    let mut est = match (t.estimate, t.change_ci) {
+                        (Some(e), Some((lo, hi))) => {
+                            format!("{} [{}, {}]", pct(e), pct(lo), pct(hi))
+                        }
+                        _ => String::new(),
+                    };
+                    if let Some(w) = word {
+                        if !est.is_empty() {
+                            est.push(' ');
+                        }
+                        est.push_str(w);
                     }
-                    _ => format!("p={:.4}", t.p),
-                },
+                    if !est.is_empty() {
+                        parts.push(est);
+                    }
+                    parts.push(match t.p_adjusted {
+                        Some(a) if t.in_verdict && (a - t.p).abs() > 1e-12 => {
+                            format!("p={:.4}, adjusted {a:.4}", t.p)
+                        }
+                        _ => format!("p={:.4}", t.p),
+                    });
+                    if !t.in_verdict {
+                        parts.push("not in the verdict".to_owned());
+                    }
+                    parts.join(", ")
+                }
                 None => "untested (fewer than 2 per arm)".to_owned(),
             });
         }
@@ -1502,6 +1529,14 @@ mod direction_tests {
         // Before a verdict the word describes the medians.
         assert_eq!(d(&row(-5.0, None)), Some("better"));
         assert_eq!(d(&row(0.0, None)), None);
+        // Once tested the word follows the test's estimate, which it sits
+        // beside, even where the medians moved the other way.
+        let mut t = test(0.01, Some((-0.06, -0.01)));
+        t.estimate = Some(-0.03);
+        assert_eq!(d(&row(2.0, Some(t))), Some("better"));
+        let mut one = row(-5.0, None);
+        one.n_baseline = 1;
+        assert_eq!(d(&one), None, "one trial in an arm has no direction");
     }
 }
 

@@ -518,7 +518,7 @@ pub fn judge(
         (
             Verdict::Accept,
             format!(
-                "{} improved: {}{ratio} (CI {ci}, {pname}={:.4}{at_floor}){implausible}",
+                "{} improved: estimate {}{ratio} (CI {ci}, {pname}={:.4}{at_floor}){implausible}",
                 primary.metric,
                 pct(change),
                 primary.p_adjusted
@@ -528,7 +528,7 @@ pub fn judge(
         (
             Verdict::Reject,
             format!(
-                "{} got worse: {}{ratio} (CI {ci}, {pname}={:.4}{at_floor})",
+                "{} got worse: estimate {}{ratio} (CI {ci}, {pname}={:.4}{at_floor})",
                 primary.metric,
                 pct(change),
                 primary.p_adjusted
@@ -2896,7 +2896,7 @@ mod tests {
         );
         let (v, reason) = judge(&r, &[], 0.05, 0.05, Some("ns"));
         assert_eq!(v, Verdict::Accept, "{reason}");
-        assert!(reason.contains("improved: -97.5%"), "{reason}");
+        assert!(reason.contains("improved: estimate -97.5%"), "{reason}");
         assert!(reason.contains("median 18.20 ms -> 450.0 µs"), "{reason}");
         assert!(reason.contains("lower is better"), "{reason}");
         assert!(!reason.contains("positive = better"), "{reason}");
@@ -2920,7 +2920,7 @@ mod tests {
         );
         let (v, reason) = judge(&r, &[], 0.05, 0.05, None);
         assert_eq!(v, Verdict::Accept, "{reason}");
-        assert!(reason.contains("improved: +49."), "{reason}");
+        assert!(reason.contains("improved: estimate +49."), "{reason}");
         assert!(reason.contains("higher is better"), "{reason}");
         assert!(!reason.contains("[-"), "{reason}");
         let worse = measure(
@@ -2933,7 +2933,7 @@ mod tests {
         );
         let (v, reason) = judge(&worse, &[], 0.05, 0.05, None);
         assert_eq!(v, Verdict::Reject, "{reason}");
-        assert!(reason.contains("got worse: -3"), "{reason}");
+        assert!(reason.contains("got worse: estimate -3"), "{reason}");
         let mut cut = measure(
             "t",
             Better::Lower,

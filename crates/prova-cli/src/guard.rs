@@ -368,11 +368,15 @@ fn is_listing(words: &[String]) -> bool {
     if words.len() == 2 && words[1] == "-h" {
         return true;
     }
-    // `make -n` prints the recipes and runs none.
+    // `make -n` prints the recipes and runs none; `make -q` only asks
+    // whether the target is up to date.
     if matches!(words.first().map(|w| base(w)), Some("make" | "gmake"))
-        && words
-            .iter()
-            .any(|w| matches!(w.as_str(), "-n" | "--dry-run" | "--just-print" | "--recon"))
+        && words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "-n" | "--dry-run" | "--just-print" | "--recon" | "-q" | "--question"
+            )
+        })
     {
         return true;
     }
@@ -762,11 +766,16 @@ fn program_words(stage: &str) -> Vec<String> {
             !skip && !is_redirection(w)
         })
         .collect();
+    // `COMPLETE=fish prova | source`, the line `prova --help` prints: the
+    // shell asking prova for its completion script, read as `prova
+    // completions` (RC 0.3.8 candidate 2: blocked as piped output).
+    let mut completes = false;
     loop {
         let Some(first) = words.first() else {
             return words;
         };
         let skip = if is_assignment(first) {
+            completes |= first.starts_with("COMPLETE=");
             1
         } else {
             match base(first) {
@@ -848,7 +857,12 @@ fn program_words(stage: &str) -> Vec<String> {
                 // `timeout [-s SIG] 60 cmd`: options, then the duration.
                 "timeout" => skip_opts(&words, 1, &["-s", "-k", "--signal", "--kill-after"]) + 1,
                 "stdbuf" => skip_opts(&words, 1, &["-i", "-o", "-e"]),
-                _ => return words,
+                _ => {
+                    if completes && words.len() == 1 && is_prova(&words) {
+                        words.push("completions".to_owned());
+                    }
+                    return words;
+                }
             }
         };
         words.drain(..skip.min(words.len()));
@@ -1427,6 +1441,11 @@ mod tests {
         ok("prova exp export e --output ev.json");
         ok("prova status r # | grep");
         ok("prova completions bash | sudo tee /etc/bash_completion.d/prova");
+        // The install lines `prova --help` prints (RC 0.3.8 candidate 2).
+        ok("COMPLETE=fish prova | source");
+        ok("echo 'COMPLETE=fish prova | source' >> ~/.config/fish/config.fish");
+        ok("source <(COMPLETE=bash prova)");
+        ok("make -q test");
         ok("rg \"prova.db\" docs");
         ok("grep -rn prova.db README.md");
         ok("ls -l ~/.local/share/prova/prova.db");

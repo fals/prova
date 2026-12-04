@@ -112,12 +112,14 @@ in the checkout: rebuild them with the protocol's `--setup`.
 
 ## 4. Act on the verdict
 
-The verdict line gives the estimated change (the same number as the
-table's `change` once tested; it lies inside its interval, and a time
-that drops is negative), the medians in their unit and their ratio (`improved: -97.3%, median 18.07 ms -> 480.0 µs
-(37.6x better)`), the confidence interval of the change and p. A
-baseline median of 0 has no relative change: the verdict is then
-inconclusive unless the metric got surely worse. With few trials the exact rank test has a floor (5 + 5 trials:
+The verdict line gives the test's estimated change (a time that drops is
+negative; it lies inside its interval, and the table's test column shows
+the same), the medians in their unit and their ratio (`improved:
+estimate -97.3%, median 18.07 ms -> 480.0 µs (37.6x better)`), the
+confidence interval of the change and p. A baseline median of 0 has no
+relative change: the verdict is then REJECT, "not accepted", with that
+reason (measure something that is not 0 at baseline). With few trials
+the exact rank test has a floor (5 + 5 trials:
 p cannot go below 0.0079); the verdict says when p is at it. `adjusted`
 p accounts for every comparison in the experiment (Holm), so an
 improvement loop does not get lucky by trying many ideas.
@@ -187,15 +189,19 @@ medians. Warmups and failed trials are left out and counted. Running,
 cancelled and failed comparisons show the same table, labelled
 descriptive: p and the interval come only with the verdict, so no one
 stops early on a lucky p. A decided comparison adds the test of each
-metric. Secondary metrics get a raw p, marked "not in the verdict".
+metric: its estimated change and interval (the verdict's numbers, which
+can differ from the change of the medians when trials spread), a
+better/worse word only when the test is not noise, and p. Secondary
+metrics get a raw p, marked "not in the verdict".
 
 For fields, `--json` on `exp status`, `exp wait`, `exp trials` and `exp
 list`. `exp status --json` is `prova.exp-status.v1` (schema
 `schemas/exp-status.v1.json`):
 
 - `comparison.metrics[]`: `metric`, `unit`, `role`, `n_baseline`,
-  `n_candidate`, `baseline_median`, `candidate_median`, `*_mad`, `change`,
-  and `test` (`p`, `p_adjusted`, `change_ci`, `in_verdict`), which is null
+  `n_candidate`, `baseline_median`, `candidate_median`, `*_mad`, `change` (of
+  the medians), and `test` (`p`, `p_adjusted`, `estimate`, `change_ci`,
+  `in_verdict`), which is null
   until decided;
 - `comparison.left_out`: `warmup`, `failed`;
 - `comparison.result`: the verdict's own statistics;

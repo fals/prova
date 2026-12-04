@@ -146,16 +146,36 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     // (RC 0.3.8 cold agent: "+97.5%, positive = better" over "-97.5% better").
     let wall = row(&out, "wall_ms");
     assert!(wall.contains("better"), "{out}");
-    let change = wall
+    // The change column is the change of the medians beside it; the test
+    // column carries the test's estimate and interval, which the verdict
+    // gives (RC 0.3.8 candidate 2: an estimate of +1.5% stood beside
+    // medians 3.770 s -> 4.520 s under "change").
+    let pcts: Vec<&str> = wall
         .split_whitespace()
-        .find(|w| w.ends_with('%'))
-        .unwrap_or_else(|| panic!("no change in {wall}"));
+        .filter(|w| w.ends_with('%'))
+        .collect();
+    let s0 = json(&prova(&d, &["exp", "status", "e", "--json"]));
+    let m0 = &s0["comparison"]["metrics"][0];
+    let medians = (m0["candidate_median"].as_f64().unwrap()
+        - m0["baseline_median"].as_f64().unwrap())
+        / m0["baseline_median"].as_f64().unwrap();
+    let num = |w: &str| w.trim_end_matches('%').parse::<f64>().unwrap();
+    assert!(
+        (num(pcts[0]) - medians * 100.0).abs() < 0.06,
+        "the change of medians: {wall}"
+    );
+    let est = m0["test"]["estimate"].as_f64().unwrap();
+    assert!(
+        (num(pcts[1]) - est * 100.0).abs() < 0.06,
+        "the estimate in the test column: {wall}"
+    );
+    let change = pcts[1];
     let reason = out
         .lines()
         .find(|l| l.starts_with("reason:"))
         .unwrap_or_else(|| panic!("no reason:\n{out}"));
     assert!(
-        reason.contains(&format!("improved: {change}")),
+        reason.contains(&format!("improved: estimate {change}")),
         "{change} in {reason}"
     );
     assert!(reason.contains(" ms -> "), "medians in ms: {reason}");
