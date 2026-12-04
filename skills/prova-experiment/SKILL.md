@@ -112,9 +112,9 @@ in the checkout: rebuild them with the protocol's `--setup`.
 
 ## 4. Act on the verdict
 
-The verdict line gives the change of medians (the same number as the
-table's `change`: a time that drops is negative), the medians in their
-unit and their ratio (`improved: -97.3%, median 18.07 ms -> 480.0 µs
+The verdict line gives the estimated change (the same number as the
+table's `change` once tested; it lies inside its interval, and a time
+that drops is negative), the medians in their unit and their ratio (`improved: -97.3%, median 18.07 ms -> 480.0 µs
 (37.6x better)`), the confidence interval of the change and p. A
 baseline median of 0 has no relative change: the verdict is then
 inconclusive unless the metric got surely worse. With few trials the exact rank test has a floor (5 + 5 trials:

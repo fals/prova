@@ -405,7 +405,7 @@ pub fn judge(
     // differences in the metric's unit, which a relative minimum effect
     // cannot judge (RC 0.3.8: 0 -> 0.01 hits read as "+1.0%", so 0 -> 0.06
     // would have passed a 5% minimum). A sure worsening is still a reject;
-    // anything else gets no verdict.
+    // anything else is not accepted, with the reason.
     if primary.baseline_median == 0.0 {
         let moved = format!(
             "{} median 0 -> {}",
@@ -421,17 +421,20 @@ pub fn judge(
                 ),
             )
         } else {
+            // Not inconclusive: more trials cannot give a zero median a
+            // relative change, and the engine would run to the maximum
+            // (review of #151). Not accepted, and said why.
             (
-                Verdict::Inconclusive,
+                Verdict::Reject,
                 format!(
-                    "{moved} (p={:.4}): a baseline median of 0 has no relative change, so the minimum effect of {} cannot be judged; measure a quantity that is not 0 at baseline (for example more work per trial)",
+                    "{moved} (p={:.4}), not accepted: a baseline median of 0 has no relative change, so the minimum effect of {} cannot be judged; measure a quantity that is not 0 at baseline (for example more work per trial)",
                     primary.p_adjusted,
                     pct(min_effect).trim_start_matches('+')
                 ),
             )
         };
     }
-    // The numbers are the change of medians and its interval, the same
+    // The numbers are the estimated change and its interval, the same
     // ones `exp status` shows in its table: a time that drops is negative,
     // and the words say which way is better (RC 0.3.8: "+97.5%, positive =
     // better" above a table saying "-97.5% better" read as two answers).
@@ -457,16 +460,13 @@ pub fn judge(
             Better::Higher => "higher",
         }
     );
-    // The change of medians, as in the table; without a baseline median the
-    // estimated shift stands in.
+    // The estimated change (Hodges-Lehmann), with the change's sign: it
+    // lies inside its interval, which the change of the medians need not
+    // (review of #151); the table's test column gives the same number.
     let (b, c) = (primary.baseline_median, primary.candidate_median);
-    let change = if b != 0.0 && b.is_finite() && c.is_finite() {
-        (c - b) / b.abs()
-    } else {
-        match primary.better {
-            Better::Lower => -primary.improvement,
-            Better::Higher => primary.improvement,
-        }
+    let change = match primary.better {
+        Better::Lower => -primary.improvement,
+        Better::Higher => primary.improvement,
     };
     // The change as a ratio of medians ("37.6x"), easier to read than -97%.
     let ratio = if b > 0.0 && c > 0.0 && b.is_finite() && c.is_finite() {
@@ -2860,7 +2860,8 @@ mod tests {
     fn a_zero_baseline_is_not_judged_by_a_relative_minimum_effect() {
         let hits = measure("hits", Better::Higher, &[0.0; 5], &[0.06; 5], 0.05, None);
         let (v, reason) = judge(&hits, &[], 0.05, 0.05, None);
-        assert_eq!(v, Verdict::Inconclusive, "{reason}");
+        assert_eq!(v, Verdict::Reject, "{reason}");
+        assert!(reason.contains("not accepted"), "{reason}");
         assert!(reason.contains("median 0 -> 0.06"), "{reason}");
         assert!(
             !reason.contains('%') || reason.contains("of 5.0%"),
@@ -2902,6 +2903,50 @@ mod tests {
         assert!(
             !reason.contains("[+"),
             "the interval has the change's sign: {reason}"
+        );
+    }
+    /// The same convention when higher is better: the change and its
+    /// interval keep their sign; and a lower-is-better interval cut at
+    /// -100% says so.
+    #[test]
+    fn the_verdict_sign_follows_the_change_both_ways() {
+        let r = measure(
+            "ops",
+            Better::Higher,
+            &[100.0, 101.0, 102.0, 103.0, 104.0],
+            &[150.0, 151.0, 152.0, 153.0, 154.0],
+            0.05,
+            None,
+        );
+        let (v, reason) = judge(&r, &[], 0.05, 0.05, None);
+        assert_eq!(v, Verdict::Accept, "{reason}");
+        assert!(reason.contains("improved: +49."), "{reason}");
+        assert!(reason.contains("higher is better"), "{reason}");
+        assert!(!reason.contains("[-"), "{reason}");
+        let worse = measure(
+            "ops",
+            Better::Higher,
+            &[150.0, 151.0, 152.0, 153.0, 154.0],
+            &[100.0, 101.0, 102.0, 103.0, 104.0],
+            0.05,
+            None,
+        );
+        let (v, reason) = judge(&worse, &[], 0.05, 0.05, None);
+        assert_eq!(v, Verdict::Reject, "{reason}");
+        assert!(reason.contains("got worse: -3"), "{reason}");
+        let mut cut = measure(
+            "t",
+            Better::Lower,
+            &[100.0, 101.0, 102.0, 103.0, 104.0],
+            &[1.0, 1.0, 1.0, 1.0, 1.0],
+            0.05,
+            None,
+        );
+        cut.improvement_ci = (0.9, 1.0);
+        let (_, reason) = judge(&cut, &[], 0.05, 0.05, None);
+        assert!(
+            reason.contains("[-100.0%, -90.0%] (bound cut at -100%"),
+            "{reason}"
         );
     }
 

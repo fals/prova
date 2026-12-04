@@ -1021,19 +1021,18 @@ fn print_columns(rows: &[Vec<String>]) {
 }
 
 /// "better" or "worse" for a metric with a direction that moved, unless a
-/// test says the move is noise: an interval of the change that holds 0, or,
-/// without an interval (a zero baseline), p of at least 0.05 (RC 0.3.8: a
-/// guardrail at p=0.39 read "better").
+/// test says the move is noise: p (adjusted, when it is) of at least 0.05,
+/// or an interval of the change that holds 0 (RC 0.3.8: a guardrail at
+/// p=0.39 read "better").
 fn direction(m: &prova_core::exp_view::MetricRow) -> Option<&'static str> {
     let (better, d) = (m.better?, m.difference?);
     if d == 0.0 {
         return None;
     }
     if let Some(t) = &m.test {
-        let noise = match t.change_ci {
-            Some((lo, hi)) => lo <= 0.0 && hi >= 0.0,
-            None => t.p >= 0.05,
-        };
+        // The p the verdict used: Holm-adjusted for the primary metric.
+        let noise = t.p_adjusted.unwrap_or(t.p) >= 0.05
+            || t.change_ci.is_some_and(|(lo, hi)| lo <= 0.0 && hi >= 0.0);
         if noise {
             return None;
         }
@@ -1088,7 +1087,10 @@ fn metric_table(c: &prova_core::experiment::ComparisonReport) {
         };
         // The change of medians (the verdict's "improved +x%" is the same
         // number with positive = better: the word says which way it went).
-        let mut change = match (m.change, m.difference) {
+        // Once tested, the test's estimate: the verdict's number, inside the
+        // interval printed next to it (review of #151).
+        let estimate = m.test.as_ref().and_then(|t| t.estimate);
+        let mut change = match (estimate.or(m.change), m.difference) {
             (Some(c), _) => pct(c),
             // A baseline median of 0 has no relative change: the difference.
             (None, Some(d)) => format!(
@@ -1475,6 +1477,7 @@ mod direction_tests {
             p,
             p_adjusted: None,
             change_ci: ci,
+            estimate: None,
             confidence: Some(0.95),
             in_verdict: true,
         }
@@ -1492,6 +1495,10 @@ mod direction_tests {
             Some("better")
         );
         assert_eq!(d(&row(5.0, Some(test(0.01, None)))), Some("worse"));
+        // Raw p below 0.05 but Holm-adjusted above: inconclusive, no word.
+        let mut adjusted = test(0.03, Some((-0.06, -0.04)));
+        adjusted.p_adjusted = Some(0.09);
+        assert_eq!(d(&row(-5.0, Some(adjusted))), None);
         // Before a verdict the word describes the medians.
         assert_eq!(d(&row(-5.0, None)), Some("better"));
         assert_eq!(d(&row(0.0, None)), None);
