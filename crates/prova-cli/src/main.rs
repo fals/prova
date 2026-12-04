@@ -1359,7 +1359,7 @@ fn guard() -> Result<u8> {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let suites: Vec<(String, Vec<String>)> = config::load(&config::find_root(&cwd))
+    let suites: Vec<(String, guard::Key)> = config::load(&config::find_root(&cwd))
         .map(|c| {
             c.suite
                 .iter()
@@ -1451,7 +1451,11 @@ fn upsert_guard_hook(path: &Path) -> Result<Section> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(&v)? + "\n")?;
+    // Written beside and renamed: a crash never leaves half a settings file.
+    // Keys come out sorted (serde_json's map); nothing else changes.
+    let tmp = path.with_extension("json.prova-tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&v)? + "\n")?;
+    std::fs::rename(&tmp, path)?;
     Ok(Section::Changed)
 }
 

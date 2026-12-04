@@ -62,6 +62,9 @@ prova exp new <name> --hypothesis "<what you expect and why>" \
 ```
 
 - Baseline is `HEAD` (committed code); your change stays uncommitted.
+  Commit anything else first (for example the files `prova init` wrote):
+  a candidate is the whole working tree, so uncommitted files become part
+  of every candidate's difference.
 - `--better higher` for accuracy, throughput, hit rate.
 - `--guardrail mem_kb` (or `NAME:higher`) rejects a change that makes that
   metric worse, whatever the primary metric does.
@@ -97,7 +100,7 @@ minimum of five trials each. Keep `--trials 5` for them; more adds nothing.
 <edit code>
 prova exp candidate <name> --label <idea>   # records the working tree
 prova exp run <name> --detach
-prova exp wait <name> --max-wait 30s       # short while running; full report at the end
+prova exp wait <name> --max-wait 30s       # short while running (exit 5); full report at the end
 prova exp trials <name> --since <seq>      # the trials that finished since you last looked
 ```
 

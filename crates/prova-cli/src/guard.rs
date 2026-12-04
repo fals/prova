@@ -2,6 +2,11 @@
 //! Blocks prova's output piped into another command, direct reads of the
 //! store, and a `prova.toml` suite's command run without prova. Each block
 //! says which prova command gives the answer.
+//!
+//! It reads shell code the way the shell groups it (lists, pipelines,
+//! groups, substitutions, heredocs, comments), not the way a person would
+//! write it on purpose to slip past: code inside quotes is not read, except
+//! the script of `sh -c` / `bash -c`.
 
 use prova_core::config::shell_words;
 
@@ -49,38 +54,76 @@ Debugging prova itself? Say so, and run the command by hand outside this tool."
     }
 }
 
-/// The verdict on one Bash command; `suites` are (name, key words).
-pub fn check(command: &str, suites: &[(String, Vec<String>)]) -> Option<Block> {
-    let code = without_heredoc_bodies(command);
-    for pipeline in pipelines(&code) {
-        let stages: Vec<Vec<String>> = pipeline.iter().map(|s| program_words(s)).collect();
-        // Anything but the last stage being prova: its output is filtered.
-        if stages.len() > 1 && stages[..stages.len() - 1].iter().any(|w| is_prova(w)) {
-            return Some(Block::Piped);
+/// The words that identify a suite's command when typed by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    pub words: Vec<String>,
+    /// Only the program with options matches (`make` alone, not `make clean`).
+    pub exact: bool,
+}
+
+impl Key {
+    fn matches(&self, words: &[String]) -> bool {
+        if self.words.is_empty() || words.is_empty() {
+            return false;
         }
-        for words in &stages {
+        let starts =
+            |w: &[String]| w.len() >= self.words.len() && w[..self.words.len()] == self.words;
+        // As typed, or with options left out (`make -j4 test`).
+        let plain: Vec<String> = std::iter::once(words[0].clone())
+            .chain(words[1..].iter().filter(|w| !is_option(w)).cloned())
+            .collect();
+        if self.exact {
+            return plain == self.words;
+        }
+        starts(words) || starts(&plain)
+    }
+}
+
+/// The verdict on one Bash command; `suites` are (name, key).
+pub fn check(command: &str, suites: &[(String, Key)]) -> Option<Block> {
+    check_depth(command, suites, 0)
+}
+
+fn check_depth(command: &str, suites: &[(String, Key)], depth: usize) -> Option<Block> {
+    for pipeline in parse(command) {
+        let last = pipeline.stages.len().saturating_sub(1);
+        for (i, stage) in pipeline.stages.iter().enumerate() {
+            let words = program_words(&stage.text);
+            let prova = is_prova(&words);
+            // Anything but the last stage carrying prova's output: filtered.
+            // (`prova completions bash | sudo tee ...` is an install.)
+            if i < last && (stage.holds_prova || prova && !prints_a_file(&words)) {
+                return Some(Block::Piped);
+            }
             let Some(program) = words.first() else {
                 continue;
             };
-            if is_prova(words) {
+            if prova {
                 continue;
             }
+            // `sh -c '...'`: the script is code too.
+            if depth < 4
+                && matches!(base(program), "sh" | "bash" | "zsh" | "dash")
+                && let Some(script) = words
+                    .iter()
+                    .position(|w| w == "-c")
+                    .and_then(|i| words.get(i + 1))
+                && let Some(b) = check_depth(script, suites, depth + 1)
+            {
+                return Some(b);
+            }
             if STORE_READERS.contains(&base(program))
-                && words.iter().any(|w| w.contains("prova.db"))
+                && (words.iter().any(|w| w.contains("prova.db"))
+                    || pipeline.heredoc.contains("prova.db"))
             {
                 return Some(Block::Store);
             }
-            // As typed, or with options left out (`make -j4 test`).
-            let plain: Vec<String> = std::iter::once(program.clone())
-                .chain(words[1..].iter().filter(|w| !w.starts_with('-')).cloned())
-                .collect();
-            let starts =
-                |w: &[String], key: &[String]| w.len() >= key.len() && w[..key.len()] == *key;
             for (suite, key) in suites {
-                if !key.is_empty() && (starts(words, key) || starts(&plain, key)) {
+                if key.matches(&words) {
                     return Some(Block::Suite {
                         suite: suite.clone(),
-                        key: key.join(" "),
+                        key: key.words.join(" "),
                     });
                 }
             }
@@ -89,7 +132,17 @@ pub fn check(command: &str, suites: &[(String, Vec<String>)]) -> Option<Block> {
     None
 }
 
-/// Programs that read a file's content (a store read when given prova.db).
+/// prova subcommands whose output is meant for another program.
+fn prints_a_file(words: &[String]) -> bool {
+    matches!(
+        words.get(1).map(String::as_str),
+        Some("completions" | "--version" | "-V" | "--help" | "-h" | "help")
+    )
+}
+
+/// Programs that read a database or run code that may (`sqlite3 prova.db`,
+/// `python3 - <<EOF ... prova.db`). Text tools (`grep`, `cat`) are left
+/// out: searching docs for the word is not reading the store.
 const STORE_READERS: &[&str] = &[
     "sqlite3",
     "sqlite",
@@ -103,17 +156,10 @@ const STORE_READERS: &[&str] = &[
     "bun",
     "ruby",
     "perl",
-    "cat",
-    "less",
-    "more",
-    "head",
-    "tail",
     "strings",
     "xxd",
     "hexdump",
     "od",
-    "grep",
-    "rg",
 ];
 
 /// Programs whose first word after options is the action (`go test`).
@@ -153,6 +199,9 @@ const MULTI: &[&str] = &[
     "cabal",
 ];
 
+/// Actions that take what they run as the next word (`npm run test`).
+const RUNS_NEXT: &[&str] = &["run", "exec", "task", "x", "run-script"];
+
 /// Test runners: the program alone is the suite's tool.
 const RUNNERS: &[&str] = &[
     "pytest",
@@ -170,49 +219,82 @@ const RUNNERS: &[&str] = &[
 ];
 
 /// The words that identify a suite's command when an agent types it by
-/// hand: `go test`, `pytest`, `python -m pytest`, `uv run pytest`; the
-/// whole first command for anything else (`./run-tests.sh --ci`). Taken
-/// from the last command of the line (after `cd x &&`, `npm ci &&`).
-pub fn suite_key(run: &str) -> Vec<String> {
-    let code = without_heredoc_bodies(run);
-    let Some(words) = pipelines(&code)
+/// hand: `go test`, `npm run test`, `pytest`, `python -m pytest`, `uv run
+/// pytest`; the whole first command for anything else (`./run-tests.sh
+/// --ci`). Taken from the last command of the line (after `cd x &&`).
+pub fn suite_key(run: &str) -> Key {
+    suite_key_depth(run, 0)
+}
+
+fn suite_key_depth(run: &str, depth: usize) -> Key {
+    let none = Key {
+        words: Vec::new(),
+        exact: false,
+    };
+    let Some(words) = parse(run)
         .into_iter()
-        .filter_map(|p| p.into_iter().next())
-        .map(|s| program_words(&s))
+        .filter_map(|p| p.stages.into_iter().next())
+        .map(|s| program_words(&s.text))
         .rfind(|w| w.first().is_some_and(|p| !SETUP.contains(&p.as_str())))
     else {
-        return Vec::new();
+        return none;
     };
     let prog = words[0].as_str();
-    let after_options = |from: usize| {
-        words[from..]
-            .iter()
-            .position(|w| !w.starts_with('-'))
-            .map(|i| from + i)
-    };
+    let args: Vec<&String> = words[1..].iter().filter(|w| !is_option(w)).collect();
+    let key = |words: Vec<String>, exact: bool| Key { words, exact };
     if MULTI.contains(&prog) || matches!(prog, "npx" | "pnpx" | "bunx") {
-        // The action without the options before it: `make -j4 test` is
-        // `make test` (matched with options left out).
-        return std::iter::once(words[0].clone())
-            .chain(after_options(1).map(|i| words[i].clone()))
-            .collect();
+        return match args.first() {
+            // `make` alone: only `make` alone is the suite.
+            None => key(vec![prog.to_owned()], true),
+            Some(a) if RUNS_NEXT.contains(&a.as_str()) => key(
+                std::iter::once(prog.to_owned())
+                    .chain(args.iter().take(2).map(|s| s.to_string()))
+                    .collect(),
+                false,
+            ),
+            Some(a) => key(vec![prog.to_owned(), a.to_string()], false),
+        };
     }
-    let n = if RUNNERS.contains(&base(prog)) {
-        1
-    } else if matches!(base(prog), "python" | "python3" | "sh" | "bash" | "zsh") {
-        match words.get(1).map(String::as_str) {
-            Some("-m") => 3,
-            Some(_) => 2,
-            None => 1,
-        }
-    } else if matches!(prog, "uv" | "poetry" | "pipenv" | "pdm" | "hatch")
-        && words.get(1).is_some_and(|w| w == "run")
+    if RUNNERS.contains(&base(prog)) {
+        return key(vec![prog.to_owned()], false);
+    }
+    if matches!(base(prog), "sh" | "bash" | "zsh" | "dash")
+        && let Some(i) = words.iter().position(|w| w == "-c")
     {
-        3
-    } else {
-        words.len()
-    };
-    words[..n.min(words.len())].to_vec()
+        return match words.get(i + 1) {
+            Some(script) if depth < 4 => suite_key_depth(script, depth + 1),
+            _ => none,
+        };
+    }
+    if matches!(base(prog), "python" | "python3")
+        && let Some(i) = words.iter().position(|w| w == "-m")
+    {
+        return match words.get(i + 1) {
+            Some(m) => key(vec![prog.to_owned(), "-m".into(), m.clone()], false),
+            None => none,
+        };
+    }
+    if matches!(
+        base(prog),
+        "python" | "python3" | "sh" | "bash" | "zsh" | "dash" | "node"
+    ) {
+        // The script, not the interpreter's flags (`python -u run.py`).
+        return match args.first() {
+            Some(script) => key(vec![prog.to_owned(), script.to_string()], false),
+            None => none,
+        };
+    }
+    if matches!(prog, "uv" | "poetry" | "pipenv" | "pdm" | "hatch")
+        && args.first().is_some_and(|a| a.as_str() == "run")
+    {
+        return key(
+            std::iter::once(prog.to_owned())
+                .chain(args.iter().take(2).map(|s| s.to_string()))
+                .collect(),
+            false,
+        );
+    }
+    key(words, false)
 }
 
 /// Commands that prepare rather than test (`cd x && npm test`).
@@ -220,6 +302,11 @@ const SETUP: &[&str] = &[
     "cd", "rm", "mkdir", "export", "set", "true", ":", "echo", "printf", "test", "[", "source",
     ".", "unset", "trap", "ulimit", "umask", "pushd", "popd",
 ];
+
+/// An option word: `-x`, `--flag`, or a cargo toolchain (`+nightly`).
+fn is_option(w: &str) -> bool {
+    w.starts_with('-') || w.starts_with('+')
+}
 
 fn base(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
@@ -230,8 +317,8 @@ fn is_prova(words: &[String]) -> bool {
 }
 
 /// A simple command's words from the program on: leading variable
-/// assignments and wrappers (`sudo`, `env`, `time`, `timeout 60`, ...) are
-/// dropped, redirections too.
+/// assignments, shell keywords and wrappers (`sudo`, `env`, `time`,
+/// `timeout 60`, ...) are dropped, redirections too.
 fn program_words(stage: &str) -> Vec<String> {
     let mut words: Vec<String> = shell_words(stage)
         .into_iter()
@@ -245,7 +332,6 @@ fn program_words(stage: &str) -> Vec<String> {
             1
         } else {
             match base(first) {
-                // Shell keywords before a command (`do`, `then`, `!`).
                 "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" => 1,
                 "sudo" | "time" | "nice" | "nohup" | "command" | "exec" | "builtin" => {
                     1 + words[1..].iter().take_while(|w| w.starts_with('-')).count()
@@ -282,136 +368,280 @@ fn is_redirection(w: &str) -> bool {
     w.starts_with('>') || w.starts_with('<') || w.starts_with("&>")
 }
 
-/// Drops heredoc bodies: they are data (a commit message), not commands.
-fn without_heredoc_bodies(command: &str) -> String {
-    let mut out = String::new();
-    let mut tag: Option<String> = None;
-    for line in command.lines() {
-        if let Some(t) = &tag {
-            if line.trim() == t {
-                tag = None;
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-        if let Some(i) = line.find("<<") {
-            let rest = line[i + 2..].trim_start_matches(['-', '~']).trim_start();
-            let rest = rest.trim_start_matches(['\'', '"']);
-            let t: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            // `<<<` is a here-string, not a heredoc.
-            if !t.is_empty() && !line[i..].starts_with("<<<") {
-                tag = Some(t);
-            }
-        }
+/// One stage of a pipeline: its text (quotes kept for `shell_words`;
+/// groups and substitutions replaced by a placeholder word), and whether a
+/// group or process substitution in it runs prova.
+#[derive(Debug, Default)]
+struct Stage {
+    text: String,
+    holds_prova: bool,
+}
+
+#[derive(Debug, Default)]
+struct Pipeline {
+    stages: Vec<Stage>,
+    /// Heredoc bodies fed to this pipeline (data, never commands).
+    heredoc: String,
+}
+
+/// Every pipeline of a shell line, nested ones (groups, substitutions)
+/// listed too.
+fn parse(code: &str) -> Vec<Pipeline> {
+    let chars: Vec<char> = code.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    Parser {
+        chars: &chars,
+        out: &mut out,
     }
+    .list(&mut i, None);
     out
 }
 
-/// The pipelines of a shell line, each a list of stage texts. Lists
-/// (`;`, `&&`, `||`, `&`, newlines), groups, and command substitutions
-/// split pipelines; an unquoted `|` (or `|&`) splits stages. Quotes and
-/// backslashes are kept for `shell_words`.
-fn pipelines(code: &str) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut pipeline: Vec<String> = Vec::new();
-    let mut stage = String::new();
-    let end_stage = |stage: &mut String, pipeline: &mut Vec<String>| {
-        if !stage.trim().is_empty() {
-            pipeline.push(std::mem::take(stage));
-        }
-        stage.clear();
-    };
-    let end_pipeline =
-        |stage: &mut String, pipeline: &mut Vec<String>, out: &mut Vec<Vec<String>>| {
-            if !stage.trim().is_empty() {
-                pipeline.push(std::mem::take(stage));
+struct Parser<'a> {
+    chars: &'a [char],
+    out: &'a mut Vec<Pipeline>,
+}
+
+impl Parser<'_> {
+    /// Reads a list until `until` (`)`, `}` or a backquote) or the end;
+    /// returns whether any command in it runs prova.
+    fn list(&mut self, i: &mut usize, until: Option<char>) -> bool {
+        let c = self.chars;
+        let mut pipeline = Pipeline::default();
+        let mut stage = Stage::default();
+        let mut pending: Vec<String> = Vec::new();
+        let mut any_prova = false;
+        let at_word_start = |s: &Stage| s.text.is_empty() || s.text.ends_with(char::is_whitespace);
+        let finish_stage = |stage: &mut Stage, pipeline: &mut Pipeline| {
+            if !stage.text.trim().is_empty() || stage.holds_prova {
+                pipeline.stages.push(std::mem::take(stage));
             }
-            stage.clear();
-            if !pipeline.is_empty() {
-                out.push(std::mem::take(pipeline));
-            }
+            *stage = Stage::default();
         };
-    let chars: Vec<char> = code.chars().collect();
-    let mut i = 0;
-    let (mut single, mut double) = (false, false);
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        if single {
-            stage.push(c);
-            single = c != '\'';
-            i += 1;
-            continue;
-        }
-        if c == '\\' {
-            stage.push(c);
-            if let Some(n) = next {
-                stage.push(n);
-            }
-            i += 2;
-            continue;
-        }
-        if double {
-            stage.push(c);
-            double = c != '"';
-            i += 1;
-            continue;
-        }
-        match c {
-            '\'' => {
-                single = true;
-                stage.push(c);
-            }
-            '"' => {
-                double = true;
-                stage.push(c);
-            }
-            '|' if next == Some('|') => {
-                end_pipeline(&mut stage, &mut pipeline, &mut out);
-                i += 1;
-            }
-            '|' => {
-                end_stage(&mut stage, &mut pipeline);
-                if next == Some('&') {
-                    i += 1;
+        macro_rules! finish_pipeline {
+            () => {{
+                finish_stage(&mut stage, &mut pipeline);
+                if pipeline
+                    .stages
+                    .iter()
+                    .any(|s| s.holds_prova || is_prova(&program_words(&s.text)))
+                {
+                    any_prova = true;
                 }
-            }
-            '&' if next == Some('&') => {
-                end_pipeline(&mut stage, &mut pipeline, &mut out);
-                i += 1;
-            }
-            // `2>&1`, `>&2`, `&>log`: a redirection, not a list.
-            '&' if i > 0 && matches!(chars[i - 1], '>' | '<') || next == Some('>') => {
-                stage.push(c);
-            }
-            '&' | ';' | '\n' | '(' | ')' | '`' | '{' | '}' => {
-                end_pipeline(&mut stage, &mut pipeline, &mut out);
-            }
-            '$' if next == Some('(') => {
-                end_pipeline(&mut stage, &mut pipeline, &mut out);
-                i += 1;
-            }
-            _ => stage.push(c),
+                let done = std::mem::take(&mut pipeline);
+                if !done.stages.is_empty() {
+                    self.out.push(done);
+                }
+            }};
         }
-        i += 1;
+        while *i < c.len() {
+            let ch = c[*i];
+            let next = c.get(*i + 1).copied();
+            match ch {
+                _ if Some(ch) == until && (ch != '}' || at_word_start(&stage)) => {
+                    *i += 1;
+                    finish_pipeline!();
+                    return any_prova;
+                }
+                '#' if at_word_start(&stage) => {
+                    while *i < c.len() && c[*i] != '\n' {
+                        *i += 1;
+                    }
+                    continue;
+                }
+                '\\' => {
+                    if next == Some('\n') {
+                        *i += 2;
+                        continue;
+                    }
+                    stage.text.push(ch);
+                    if let Some(n) = next {
+                        stage.text.push(n);
+                    }
+                    *i += 2;
+                    continue;
+                }
+                '\'' => {
+                    stage.text.push(ch);
+                    *i += 1;
+                    while *i < c.len() {
+                        stage.text.push(c[*i]);
+                        *i += 1;
+                        if c[*i - 1] == '\'' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                '"' => {
+                    stage.text.push(ch);
+                    *i += 1;
+                    while *i < c.len() {
+                        let q = c[*i];
+                        stage.text.push(q);
+                        *i += 1;
+                        if q == '\\' && *i < c.len() {
+                            stage.text.push(c[*i]);
+                            *i += 1;
+                        } else if q == '"' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                '$' if next == Some('(') && c.get(*i + 2) == Some(&'(') => {
+                    // Arithmetic `$((1 << 3))`: no commands, no heredoc.
+                    let mut depth = 0;
+                    while *i < c.len() {
+                        match c[*i] {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        *i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    stage.text.push('0');
+                    continue;
+                }
+                '$' if next == Some('{') => {
+                    while *i < c.len() {
+                        stage.text.push(c[*i]);
+                        *i += 1;
+                        if c[*i - 1] == '}' {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                '$' if next == Some('(') => {
+                    *i += 2;
+                    self.list(i, Some(')'));
+                    stage.text.push_str("SUBST");
+                    continue;
+                }
+                '`' => {
+                    *i += 1;
+                    self.list(i, Some('`'));
+                    stage.text.push_str("SUBST");
+                    continue;
+                }
+                '<' | '>' if next == Some('(') => {
+                    // Process substitution: its output is this stage's input.
+                    *i += 2;
+                    stage.holds_prova |= self.list(i, Some(')'));
+                    stage.text.push_str(" SUBST ");
+                    continue;
+                }
+                '(' if stage.text.trim().is_empty() => {
+                    *i += 1;
+                    stage.holds_prova |= self.list(i, Some(')'));
+                    stage.text.push_str("GROUP ");
+                    continue;
+                }
+                '{' if stage.text.trim().is_empty() && next.is_some_and(char::is_whitespace) => {
+                    *i += 1;
+                    stage.holds_prova |= self.list(i, Some('}'));
+                    stage.text.push_str("GROUP ");
+                    continue;
+                }
+                '<' if next == Some('<') && c.get(*i + 2) != Some(&'<') => {
+                    *i += 2;
+                    while *i < c.len() && matches!(c[*i], '-' | '~' | ' ' | '\t') {
+                        *i += 1;
+                    }
+                    while *i < c.len() && matches!(c[*i], '\'' | '"' | '\\') {
+                        *i += 1;
+                    }
+                    let mut tag = String::new();
+                    while *i < c.len() && (c[*i].is_ascii_alphanumeric() || c[*i] == '_') {
+                        tag.push(c[*i]);
+                        *i += 1;
+                    }
+                    while *i < c.len() && matches!(c[*i], '\'' | '"') {
+                        *i += 1;
+                    }
+                    if !tag.is_empty() {
+                        pending.push(tag);
+                    }
+                    continue;
+                }
+                '<' if next == Some('<') => {
+                    // A here-string `<<<`: a word, kept.
+                    stage.text.push_str("<<<");
+                    *i += 3;
+                    continue;
+                }
+                '|' if next == Some('|') => {
+                    *i += 2;
+                    finish_pipeline!();
+                    continue;
+                }
+                '|' => {
+                    *i += if next == Some('&') { 2 } else { 1 };
+                    finish_stage(&mut stage, &mut pipeline);
+                    // A pipe at the end of a line continues on the next.
+                    while *i < c.len() && c[*i].is_whitespace() {
+                        *i += 1;
+                    }
+                    continue;
+                }
+                '&' if next == Some('&') => {
+                    *i += 2;
+                    finish_pipeline!();
+                    continue;
+                }
+                // `2>&1`, `>&2`, `&>log`: a redirection, not a list.
+                '&' if (*i > 0 && matches!(c[*i - 1], '>' | '<')) || next == Some('>') => {
+                    stage.text.push(ch);
+                }
+                '\n' => {
+                    *i += 1;
+                    // Heredoc bodies follow the line that opened them.
+                    for tag in pending.drain(..) {
+                        while *i < c.len() {
+                            let end = c[*i..]
+                                .iter()
+                                .position(|&x| x == '\n')
+                                .map_or(c.len(), |p| *i + p);
+                            let line: String = c[*i..end].iter().collect();
+                            *i = (end + 1).min(c.len());
+                            if line.trim() == tag {
+                                break;
+                            }
+                            pipeline.heredoc.push_str(&line);
+                            pipeline.heredoc.push('\n');
+                        }
+                    }
+                    finish_pipeline!();
+                    continue;
+                }
+                // Lists end a pipeline; so does a stray closer.
+                '&' | ';' | ')' | '}' | '(' | '{' if ch != '}' || at_word_start(&stage) => {
+                    finish_pipeline!();
+                }
+                _ => stage.text.push(ch),
+            }
+            *i += 1;
+        }
+        finish_pipeline!();
+        any_prova
     }
-    end_pipeline(&mut stage, &mut pipeline, &mut out);
-    out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, check, suite_key};
+    use super::{Block, Key, check, suite_key};
 
-    fn suites() -> Vec<(String, Vec<String>)> {
+    fn suites() -> Vec<(String, Key)> {
         [
             ("unit", "go test ./..."),
             ("py", "cd api && uv run pytest -q"),
             ("ci", "./scripts/ci.sh --all"),
+            ("js", "npm ci && npm run test"),
             (
                 "medium",
                 "d=/tmp/x-$(basename \"$PWD\") && rm -rf \"$d\" && TMPDIR=\"$d\" cargo nextest run --tests",
@@ -424,14 +654,27 @@ mod tests {
 
     #[test]
     fn a_suite_key_is_the_tool_not_the_setup() {
-        let k = |r: &str| suite_key(r).join(" ");
+        let k = |r: &str| {
+            let k = suite_key(r);
+            format!(
+                "{}{}",
+                k.words.join(" "),
+                if k.exact { " (exact)" } else { "" }
+            )
+        };
         assert_eq!(k("go test ./..."), "go test");
         assert_eq!(k("go test -count=1 ./..."), "go test");
         assert_eq!(k("cd api && uv run pytest -q"), "uv run pytest");
         assert_eq!(k("pytest -q tests"), "pytest");
         assert_eq!(k("python -m pytest -x"), "python -m pytest");
+        assert_eq!(k("python -u run_tests.py"), "python run_tests.py");
         assert_eq!(k("npm ci && npm test"), "npm test");
+        assert_eq!(k("npm run test"), "npm run test");
+        assert_eq!(k("bundle exec rspec"), "bundle exec rspec");
         assert_eq!(k("make -j4 test"), "make test");
+        assert_eq!(k("make"), "make (exact)");
+        assert_eq!(k("cargo +nightly test"), "cargo test");
+        assert_eq!(k("sh -c 'cd x && go test ./...'"), "go test");
         assert_eq!(k("./scripts/ci.sh --all"), "./scripts/ci.sh --all");
         assert_eq!(
             k("d=/tmp/x-$(basename \"$PWD\") && rm -rf \"$d\" && TMPDIR=\"$d\" cargo nextest run"),
@@ -444,74 +687,82 @@ mod tests {
     }
 
     #[test]
-    fn guard_blocks_what_bypasses_prova_and_allows_the_rest() {
+    fn guard_blocks_prova_output_piped_in_any_shape() {
         let s = suites();
-        let blocked = |c: &str| check(c, &s);
-        let piped = Some(Block::Piped);
-        // Output piped or scripted over.
+        let piped = |c: &str| assert_eq!(check(c, &s), Some(Block::Piped), "{c:?}");
+        piped("prova exp status e | grep -E '^(ACCEPT|REJECT)'");
+        piped("prova exp export e | python3 -c 'import json'");
+        piped("./bin/prova run unit |& tail -5");
+        piped("cd x && prova exp wait e --max-wait 9m | head -6");
+        piped("for e in a b; do prova exp status $e | cut -c1-80; done");
+        // Review of #147: shapes the first scanner let through.
+        piped("prova status ${RUN} | tail -3");
+        piped("prova status $(cat last) | grep FAIL");
+        piped("(prova status r) | grep x");
+        piped("{ prova status r; } | grep x");
+        piped("cat <(prova status r) | grep x");
+        piped("prova status r |\ngrep x");
+        piped("echo $((1<<3))\nprova status r | grep x");
+        piped("git commit -m \"use << for\"\nprova status r | grep x");
+        piped("sh -c \"prova status r | grep x\"");
+        piped("x=$(prova exp status e | grep best)");
+    }
+
+    #[test]
+    fn guard_allows_what_does_not_bypass_prova() {
+        let s = suites();
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        ok("prova exp status e 2>&1");
+        ok("prova run unit >/dev/null 2>&1 || echo failed");
+        ok("echo x | prova exp new e -- ./w.sh");
+        ok("git commit -m 'use prova status | grep'");
+        ok("git commit -F - <<'EOF'\nprova exp status e | grep x\ngo test ./...\nEOF\n");
+        ok("prova exp export e --output ev.json");
+        ok("prova status r # | grep");
+        ok("prova completions bash | sudo tee /etc/bash_completion.d/prova");
+        ok("rg \"prova.db\" docs");
+        ok("grep -rn prova.db README.md");
+        ok("ls -l ~/.local/share/prova/prova.db");
+        ok("go build ./...");
+        ok("uv run ruff check");
+        ok("npm run build");
+        ok("./scripts/ci.sh --lint");
+        ok("cargo build && cargo clippy");
+        ok("prova run unit --select TestAdd");
+        ok("prova run -- go test ./...");
+    }
+
+    #[test]
+    fn guard_blocks_the_store_and_suite_commands_without_prova() {
+        let s = suites();
+        let store = Some(Block::Store);
         assert_eq!(
-            blocked("prova exp status e | grep -E '^(ACCEPT|REJECT)'"),
-            piped
+            check(
+                "sqlite3 ~/.local/share/prova/prova.db 'select * from trials'",
+                &s
+            ),
+            store
         );
         assert_eq!(
-            blocked("prova exp export e | python3 -c 'import json'"),
-            piped
+            check(
+                "python3 - <<EOF\nimport sqlite3; sqlite3.connect('/x/prova.db')\nEOF\n",
+                &s
+            ),
+            store
         );
-        assert_eq!(blocked("./bin/prova run unit |& tail -5"), piped);
-        assert_eq!(
-            blocked("cd x && prova exp wait e --max-wait 9m | head -6"),
-            piped
-        );
-        assert_eq!(
-            blocked("for e in a b; do prova exp status $e | cut -c1-80; done"),
-            piped
-        );
-        // Not piped: redirections, `||`, input into prova, text in quotes.
-        assert_eq!(blocked("prova exp status e 2>&1"), None);
-        assert_eq!(
-            blocked("prova run unit >/dev/null 2>&1 || echo failed"),
-            None
-        );
-        assert_eq!(blocked("echo x | prova exp new e -- ./w.sh"), None);
-        assert_eq!(blocked("git commit -m 'use prova status | grep'"), None);
-        assert_eq!(
-            blocked("git commit -F - <<'EOF'\nprova exp status e | grep x\ngo test ./...\nEOF\n"),
-            None
-        );
-        assert_eq!(blocked("prova exp export e --output ev.json"), None);
-        // The store.
-        assert_eq!(
-            blocked("sqlite3 ~/.local/share/prova/prova.db 'select * from trials'"),
-            Some(Block::Store)
-        );
-        assert_eq!(blocked("ls -l ~/.local/share/prova/prova.db"), None);
-        // A suite's command without prova; through prova it is fine.
-        let unit = Some(Block::Suite {
-            suite: "unit".into(),
-            key: "go test".into(),
-        });
-        assert_eq!(blocked("go test -run TestAdd ./calc"), unit);
-        assert_eq!(blocked("cd calc && timeout 120 go test ./..."), unit);
-        assert_eq!(blocked("GOFLAGS=-count=1 go test ./..."), unit);
-        assert_eq!(blocked("prova run unit --select TestAdd"), None);
-        assert_eq!(blocked("prova run -- go test ./..."), None);
-        assert_eq!(blocked("go build ./..."), None);
-        assert_eq!(blocked("go vet ./... && go test ./x"), unit);
-        assert!(matches!(
-            blocked("uv run pytest tests/test_api.py -k login"),
-            Some(Block::Suite { suite, .. }) if suite == "py"
-        ));
-        assert_eq!(blocked("uv run ruff check"), None);
-        assert!(matches!(
-            blocked("./scripts/ci.sh --all"),
-            Some(Block::Suite { suite, .. }) if suite == "ci"
-        ));
-        assert_eq!(blocked("./scripts/ci.sh --lint"), None);
-        assert!(matches!(
-            blocked("cargo nextest run -p prova-core"),
-            Some(Block::Suite { suite, .. }) if suite == "medium"
-        ));
-        assert_eq!(blocked("cargo build && cargo clippy"), None);
+        let suite = |c: &str, name: &str| match check(c, &s) {
+            Some(Block::Suite { suite, .. }) => assert_eq!(suite, name, "{c:?}"),
+            other => panic!("{c:?}: {other:?}"),
+        };
+        suite("go test -run TestAdd ./calc", "unit");
+        suite("cd calc && timeout 120 go test ./...", "unit");
+        suite("GOFLAGS=-count=1 go test ./...", "unit");
+        suite("go vet ./... && go test ./x", "unit");
+        suite("bash -c 'go test ./...'", "unit");
+        suite("uv run pytest tests/test_api.py -k login", "py");
+        suite("npm run test -- --watch=false", "js");
+        suite("./scripts/ci.sh --all", "ci");
+        suite("cargo nextest run -p prova-core", "medium");
     }
 
     #[test]
