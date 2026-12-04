@@ -458,7 +458,7 @@ pub fn judge(
         pct(cl),
         pct(ch),
         if capped {
-            " (bound cut at -100%: the interval of differences reaches the whole baseline median, i.e. the candidate is far better, not that it takes no time)"
+            " (bound cut at -100%: the interval of differences reaches the whole baseline median, so it bounds how large the change may be only on the other side; it does not mean the candidate takes no time)"
         } else {
             ""
         },
@@ -1807,10 +1807,11 @@ fn work_comparison(
                 .optional()?
                 .flatten();
             if let Some(u) = unit
-                && (u.ends_with("/s") || u.eq_ignore_ascii_case("hz"))
+                && is_rate_unit(&u)
             {
                 caveats.push(format!(
-                    "{metric} is reported in {u}, a rate, and this protocol counts lower as better: if higher is better, this verdict is reversed"
+                    "{metric} is reported in {}, a rate, and this protocol counts lower as better for it: if higher is better, its result is reversed",
+                    u.trim()
                 ));
             }
         }
@@ -2292,6 +2293,29 @@ fn times_per_trial(counts: &[usize]) -> String {
             .collect::<Vec<_>>()
             .join(" and "),
     }
+}
+
+/// A unit that is a rate: `MB/s`, `req/sec`, `ops/min`, `Hz`, `kHz`, `1/s`,
+/// `per second` (RC 0.3.8 candidate 7: `req/sec`, `kHz` were missed).
+fn is_rate_unit(unit: &str) -> bool {
+    let u = unit.trim().to_ascii_lowercase();
+    u.ends_with("hz")
+        || [
+            "/s",
+            "/sec",
+            "/second",
+            "/min",
+            "/minute",
+            "per second",
+            "per sec",
+            "s^-1",
+        ]
+        .iter()
+        .any(|end| u.ends_with(end))
+        || matches!(
+            u.as_str(),
+            "rps" | "qps" | "tps" | "fps" | "iops" | "ops" | "bps" | "mbps" | "gbps"
+        )
 }
 
 fn fingerprint_of(store: &Store, comparison: &str, seq: u32) -> Result<String> {
@@ -3179,6 +3203,9 @@ mod tests {
             reason.contains("[-100.0%, -90.0%] (bound cut at -100%"),
             "{reason}"
         );
+        // Cut by noise as well as by a large change: no "far better" (RC
+        // 0.3.8 candidate 7: a 1.8x change read "far better").
+        assert!(!reason.contains("far better"), "{reason}");
     }
 
     /// RC 0.3.8 candidate 4: a higher-is-better guardrail that fell 31.9%
@@ -3220,6 +3247,28 @@ mod tests {
             times_per_trial(&[1, 0, 1, 1, 0]),
             "1x in 3 trial(s) and 0x in 2 trial(s)"
         );
+    }
+
+    /// RC 0.3.8 candidate 7: `req/sec`, `kHz` and `"op/s "` were not
+    /// taken for rates.
+    #[test]
+    fn rate_units_are_told_in_their_common_spellings() {
+        for u in [
+            "MB/s",
+            "req/sec",
+            "ops/min",
+            "Hz",
+            "kHz",
+            "1/s",
+            "per second",
+            "op/s ",
+            "rps",
+        ] {
+            assert!(is_rate_unit(u), "{u}");
+        }
+        for u in ["ms", "s", "bytes", "KB", "allocs", "ns"] {
+            assert!(!is_rate_unit(u), "{u}");
+        }
     }
 
     #[test]

@@ -688,6 +688,28 @@ fn a_rate_must_say_which_way_is_better() {
         ],
     );
     assert!(o.status.success(), "{}", text(&o));
+    // A new metric must say its direction: the old one's was kept silently
+    // and reversed the verdict (RC 0.3.8 candidate 7).
+    let o = prova(&d, &["exp", "protocol", "e", "--metric", "latency_ms"]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(
+        text(&o).contains("pass --better lower or --better higher"),
+        "{}",
+        text(&o)
+    );
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "protocol",
+            "e",
+            "--metric",
+            "latency_ms",
+            "--better",
+            "lower",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
 }
 
 /// RC 0.3.8 candidate 6: both arms printing a metric in two units per
