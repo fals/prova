@@ -2370,7 +2370,7 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
                     }
                 },
             };
-            let running = experiment::comparison_summary(&store, &e, &id)?.status == "running";
+            let summary = experiment::comparison_summary(&store, &e, &id)?;
             let all = prova_core::exp_export::trials(&store, &id, None)?;
             // The protocol's metrics first, once each, then the others.
             let mut known: Vec<String> = Vec::new();
@@ -2411,7 +2411,17 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
             if json {
                 println!("{}", serde_json::to_string(&shown)?);
             } else {
-                render::exp_trials(&name, &shown, &columns, &others, since, running);
+                render::exp_trials(&render::TrialsView {
+                    exp: &name,
+                    comparison: &id,
+                    baseline: &summary.baseline,
+                    candidate: &summary.candidate,
+                    status: &summary.status,
+                    trials: &shown,
+                    metrics: &columns,
+                    others: &others,
+                    since,
+                });
             }
             Ok(exit::PASSED)
         }

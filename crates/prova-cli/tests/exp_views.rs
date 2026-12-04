@@ -61,6 +61,7 @@ fn repo(name: &str, delay: &str) -> PathBuf {
     std::fs::write(d.join("delay"), delay).unwrap();
     std::fs::write(d.join("bytes"), "14800000000").unwrap();
     std::fs::write(d.join("allocs"), "0").unwrap();
+    std::fs::write(d.join("mem"), "1").unwrap();
     std::fs::write(
         d.join("work.sh"),
         format!(
@@ -68,7 +69,7 @@ fn repo(name: &str, delay: &str) -> PathBuf {
              echo x >> '{gate}.count'\n\
              if [ $(wc -l < '{gate}.count') -gt 6 ]; then while [ -f '{gate}.hold' ]; do sleep 0.05; done; fi\n\
              sleep $(cat delay)\n\
-             echo '{{\"metric\":\"mem_kb\",\"value\":100}}'\n\
+             [ \"$(cat mem)\" = 1 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100}}'\n\
              echo \"{{\\\"metric\\\":\\\"transfer_bytes\\\",\\\"value\\\":$(cat bytes),\\\"unit\\\":\\\"bytes\\\"}}\"\n\
              echo \"{{\\\"metric\\\":\\\"allocs\\\",\\\"value\\\":$(cat allocs)}}\"\n"
         ),
@@ -244,11 +245,30 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     let o = prova(&d, &["exp", "trials", "e"]);
     let out = text(&o);
     assert!(o.status.success(), "{out}");
-    let header = out.lines().next().unwrap();
+    // The comparison is named, and the arms by their names (RC 0.3.8
+    // candidate 3: trial numbers restart with each comparison).
+    let id = s["comparison"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        out.starts_with(&format!(
+            "trials of comparison {id}: c1 vs baseline, decided"
+        )),
+        "{out}"
+    );
+    let header = out.lines().nth(1).unwrap();
     for col in ["seq", "arm", "state", "wall_ms", "mem_kb"] {
         assert!(header.contains(col), "{col}: {out}");
     }
     assert!(out.contains("warmup"), "warmups are listed, marked: {out}");
+    assert!(
+        out.lines()
+            .any(|l| l.split_whitespace().nth(1) == Some("c1")),
+        "the candidate's arm by its name: {out}"
+    );
+    let ended = text(&prova(&d, &["exp", "trials", "e", "--since", "99"]));
+    assert!(
+        ended.contains("no trials after 99: the comparison has ended"),
+        "{ended}"
+    );
     let all = json(&prova(&d, &["exp", "trials", "e", "--json"]));
     let all = all.as_array().unwrap();
     assert_eq!(all.len(), 14, "6 + 6 trials and 2 warmups: {all:?}");
@@ -267,12 +287,12 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     let o = prova(&d, &["exp", "trials", "e", "--metrics", "transfer_bytes"]);
     let out = text(&o);
     assert!(
-        out.lines().next().unwrap().contains("transfer_bytes"),
+        out.lines().nth(1).unwrap().contains("transfer_bytes"),
         "{out}"
     );
     assert!(out.contains("2.20 GB"), "{out}");
     assert!(
-        out.contains("other metrics (add with --metrics): wall_ms, mem_kb, allocs"),
+        out.contains("other metrics (--metrics a,b picks the columns): wall_ms, mem_kb, allocs"),
         "{out}"
     );
     let out = text(&prova(&d, &["exp", "trials", "e"]));
@@ -294,7 +314,12 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
         .lines()
         .find(|l| l.starts_with("e "))
         .unwrap_or_else(|| panic!("{out}"));
-    for want in ["best=c1", "ACCEPT", "c1 vs baseline", "wall_ms"] {
+    for want in [
+        "best=c1",
+        "ACCEPT",
+        "c1 vs baseline",
+        "wall_ms median change",
+    ] {
         assert!(line.contains(want), "{want:?}: {out}");
     }
     let l = json(&prova(&d, &["exp", "list", "--json"]));
@@ -357,9 +382,12 @@ fn a_comparison_without_a_verdict_shows_medians_and_no_test() {
 
     let out = text(&prova(&d, &["exp", "trials", "e", "--since", "999"]));
     assert!(out.contains("no trials after 999 yet"), "{out}");
+    let id = s["comparison"]["id"].as_str().unwrap();
     assert!(
-        out.contains("next: prova exp trials e --since 999"),
-        "the cursor stays: {out}"
+        out.contains(&format!(
+            "next: prova exp trials e --comparison {id} --since 999"
+        )),
+        "the cursor stays, on this comparison: {out}"
     );
 
     assert!(prova(&d, &["exp", "cancel", "e"]).status.success());
@@ -421,4 +449,28 @@ fn a_zero_baseline_primary_is_not_accepted_and_stops_at_its_trials() {
     let m = &s["comparison"]["metrics"][0];
     assert_eq!(m["metric"], "allocs", "{s}");
     assert_eq!(m["n_candidate"], 5, "not extended to the maximum: {s}");
+}
+
+/// RC 0.3.8 candidate 3: a candidate whose workload stopped reporting a
+/// guardrail was accepted with the guardrail "untested". A guardrail no
+/// trial of an arm reports cannot be checked: the comparison is void.
+#[test]
+fn a_guardrail_the_candidate_stops_reporting_voids_the_comparison() {
+    let d = repo("noguard", "0.3");
+    new_exp(&d, "5");
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    std::fs::write(d.join("mem"), "0").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    let out = text(&o);
+    assert_ne!(o.status.code(), Some(0), "{out}");
+    assert!(!out.contains("ACCEPT"), "{out}");
+    assert!(
+        out.contains(
+            "guardrail mem_kb was reported in 5 of 5 baseline and 0 of 5 candidate trials"
+        ),
+        "{out}"
+    );
+    let s = json(&prova(&d, &["exp", "status", "e", "--json"]));
+    assert_eq!(s["best"], "baseline", "{s}");
 }

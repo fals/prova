@@ -1180,25 +1180,42 @@ pub fn experiment_wait(
 
 /// `exp trials`: one row per trial with the chosen metrics as columns;
 /// `others` are the metrics not shown, `since` the cursor asked for.
-pub fn exp_trials(
-    exp: &str,
-    trials: &[prova_core::exp_export::ExportTrial],
-    metrics: &[String],
-    others: &[String],
-    since: Option<u32>,
-    running: bool,
-) {
+pub struct TrialsView<'a> {
+    pub exp: &'a str,
+    pub comparison: &'a str,
+    pub baseline: &'a str,
+    pub candidate: &'a str,
+    pub status: &'a str,
+    pub trials: &'a [prova_core::exp_export::ExportTrial],
+    pub metrics: &'a [String],
+    pub others: &'a [String],
+    pub since: Option<u32>,
+}
+
+pub fn exp_trials(v: &TrialsView) {
+    // Trial numbers restart with each comparison: name it, its arms by
+    // their names, and keep it in the cursor (RC 0.3.8 candidate 3: an old
+    // `--since 12` read "no trials yet" during the next comparison).
+    println!(
+        "trials of comparison {}: {} vs {}, {}",
+        v.comparison, v.candidate, v.baseline, v.status
+    );
     let mut rows = vec![
         ["seq", "arm", "kind", "state", "exit", "time"]
             .iter()
             .map(|s| s.to_string())
-            .chain(metrics.iter().cloned())
+            .chain(v.metrics.iter().cloned())
             .collect::<Vec<_>>(),
     ];
-    for t in trials {
+    for t in v.trials {
         let mut row = vec![
             t.seq.to_string(),
-            t.arm.clone(),
+            if t.arm == "baseline" {
+                v.baseline
+            } else {
+                v.candidate
+            }
+            .to_owned(),
             if t.warmup { "warmup" } else { "scored" }.to_owned(),
             t.state.clone(),
             t.exit_code.map_or("-".to_owned(), |c| c.to_string()),
@@ -1206,7 +1223,7 @@ pub fn exp_trials(
                 (t.ended_ms - t.started_ms).max(0) as u64,
             )),
         ];
-        for m in metrics {
+        for m in v.metrics {
             row.push(
                 t.samples
                     .iter()
@@ -1218,23 +1235,30 @@ pub fn exp_trials(
         }
         rows.push(row);
     }
-    match (trials.is_empty(), since) {
-        (true, Some(n)) => println!("no trials after {n} yet"),
+    let running = v.status == "running";
+    match (v.trials.is_empty(), v.since) {
+        (true, Some(n)) if running => println!("no trials after {n} yet"),
+        (true, Some(n)) => println!("no trials after {n}: the comparison has ended"),
         (true, None) => println!("no trials yet"),
         (false, _) => print_columns(&rows),
     }
-    if !others.is_empty() {
-        println!("other metrics (add with --metrics): {}", others.join(", "));
+    if !v.others.is_empty() {
+        println!(
+            "other metrics (--metrics a,b picks the columns): {}",
+            v.others.join(", ")
+        );
     }
     if running {
         // Polling keeps its cursor, also when nothing new came (review).
-        let since = trials
+        let since = v
+            .trials
             .last()
             .map(|t| t.seq)
-            .or(since)
+            .or(v.since)
             .map_or(String::new(), |n| format!(" --since {n}"));
         println!(
-            "next: prova exp trials {exp}{since}   (still running; medians so far: prova exp status {exp})"
+            "next: prova exp trials {} --comparison {}{since}   (still running; medians so far: prova exp status {})",
+            v.exp, v.comparison, v.exp
         );
     }
 }
@@ -1250,7 +1274,9 @@ pub fn exp_list(rows: &[prova_core::exp_view::ListRow]) {
                     (s, _) => s.to_uppercase(),
                 };
                 format!(
-                    "{state} {} vs {} ({} + {} trials), {} {}",
+                    // Named as what it is: the verdict gives the test's
+                    // estimate, which can differ (RC 0.3.8 candidate 3).
+                    "{state} {} vs {} ({} + {} trials), {} median change {}",
                     l.candidate,
                     l.baseline,
                     l.baseline_trials,

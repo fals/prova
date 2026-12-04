@@ -445,8 +445,10 @@ pub fn judge(
     // A shrink of a non-negative quantity stops at 100%; say the bound was
     // cut there rather than print a bare -100.0% (round 8).
     let capped = primary.better == Better::Lower && hi >= 1.0;
+    // No "= 15x to 166x better": an interval of shifts near -100% turned
+    // into a ratio claims speedups no trial shows (RC 0.3.8 candidate 3).
     let ci = format!(
-        "[{}, {}]{}{}, {} is better",
+        "[{}, {}]{}, {} is better",
         pct(cl),
         pct(ch),
         if capped {
@@ -454,7 +456,6 @@ pub fn judge(
         } else {
             ""
         },
-        ratio_interval(primary.better, lo, hi),
         match primary.better {
             Better::Lower => "lower",
             Better::Higher => "higher",
@@ -468,19 +469,32 @@ pub fn judge(
         Better::Lower => -primary.improvement,
         Better::Higher => primary.improvement,
     };
-    // The change as a ratio of medians ("37.6x"), easier to read than -97%.
+    // The change as a ratio of medians ("37.6x"), easier to read than -97%;
+    // when the medians moved against the estimate (spread trials), say so
+    // instead of "1.01x better" beside "got worse" (RC 0.3.8 candidate 3).
     let ratio = if b > 0.0 && c > 0.0 && b.is_finite() && c.is_finite() {
-        let better = match primary.better {
+        let medians_better = match primary.better {
             Better::Lower => c < b,
             Better::Higher => c > b,
         };
-        format!(
-            ", median {} -> {} ({:.2}x {})",
+        let medians = format!(
+            ", median {} -> {}",
             crate::exp_view::human(b, unit),
-            crate::exp_view::human(c, unit),
-            if b > c { b / c } else { c / b },
-            if better { "better" } else { "worse" }
-        )
+            crate::exp_view::human(c, unit)
+        );
+        if b == c {
+            medians
+        } else if medians_better == (primary.improvement > 0.0) {
+            format!(
+                "{medians} ({:.2}x {})",
+                if b > c { b / c } else { c / b },
+                if medians_better { "better" } else { "worse" }
+            )
+        } else {
+            format!(
+                "{medians} (the medians moved the other way: the trials are spread, the estimate weighs every pair of them)"
+            )
+        }
     } else {
         String::new()
     };
@@ -1596,6 +1610,36 @@ fn work_comparison(
                 return end_void(store, &exp, comparison, &cand_name, &reason);
             }
         }
+        // Every guardrail must be reported by every scored trial of both
+        // arms: a candidate that stops printing its memory use would
+        // otherwise pass a guardrail no one checked (RC 0.3.8 candidate 3).
+        for g in &p.guardrails {
+            let mut stmt = store.conn().prepare(
+                "SELECT t.arm = 'baseline', COUNT(*),
+                        SUM(EXISTS (SELECT 1 FROM samples s WHERE s.comparison = t.comparison AND s.seq = t.seq AND s.metric = ?2))
+                   FROM trials t WHERE t.comparison = ?1 AND t.warmup = 0 AND t.state = 'complete'
+                  GROUP BY t.arm = 'baseline'",
+            )?;
+            let mut seen = [(0i64, 0i64); 2]; // [candidate, baseline]: (trials, reporting)
+            for row in stmt.query_map(params![comparison, g.metric], |r| {
+                Ok((
+                    r.get::<_, bool>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                let (is_base, n, with) = row?;
+                seen[usize::from(is_base)] = (n, with);
+            }
+            let [(nc, wc), (nb, wb)] = seen;
+            if wb < nb || wc < nc {
+                let reason = format!(
+                    "guardrail {} was reported in {wb} of {nb} baseline and {wc} of {nc} candidate trials: it cannot be checked, so the comparison is void (`prova exp metrics -- <the workload>` shows what a workload prints)",
+                    g.metric
+                );
+                return end_void(store, &exp, comparison, &cand_name, &reason);
+            }
+        }
         let (outcome, result) = evaluate(store, &e, comparison)?;
         if outcome == Verdict::Inconclusive && target < p.max_trials {
             target = (target + 2).min(p.max_trials);
@@ -2052,27 +2096,6 @@ fn decisive_line(text: &str) -> Option<&str> {
 enum SpecFail {
     Violated(String),
     Infra(String),
-}
-
-/// A large improvement as a ratio interval ("12.0x to 14.3x faster"): a
-/// percentage squeezed against 100% hides how big the change is.
-fn ratio_interval(better: Better, lo: f64, hi: f64) -> String {
-    let (rlo, rhi) = match better {
-        Better::Lower if lo >= 0.5 => (
-            1.0 / (1.0 - lo),
-            if hi < 1.0 {
-                Some(1.0 / (1.0 - hi))
-            } else {
-                None
-            },
-        ),
-        Better::Higher if lo >= 1.0 => (1.0 + lo, Some(1.0 + hi)),
-        _ => return String::new(),
-    };
-    match rhi {
-        Some(h) => format!(" = {rlo:.1}x to {h:.1}x better"),
-        None => format!(" = at least {rlo:.1}x better"),
-    }
 }
 
 fn fingerprint_of(store: &Store, comparison: &str, seq: u32) -> Result<String> {
@@ -2749,20 +2772,32 @@ mod tests {
         );
     }
 
+    /// RC 0.3.8 candidate 3: "CI [-99.4%, -93.2%] = 14.8x to 165.5x
+    /// better" claimed speedups no trial showed, and "got worse: estimate
+    /// +97.1%, median 100 ms -> 99 ms (1.01x better)" contradicted itself.
     #[test]
-    fn large_improvements_also_read_as_a_ratio() {
-        assert_eq!(
-            ratio_interval(Better::Lower, 0.916, 1.0),
-            " = at least 11.9x better"
+    fn the_verdict_claims_no_ratio_the_trials_do_not_show() {
+        let r = measure(
+            "t",
+            Better::Lower,
+            &[18.0e6, 18.1e6, 18.2e6, 18.3e6, 18.4e6],
+            &[449.0e3, 449.5e3, 450.0e3, 450.5e3, 451.0e3],
+            0.05,
+            None,
         );
-        assert_eq!(
-            ratio_interval(Better::Lower, 0.9, 0.95),
-            " = 10.0x to 20.0x better"
-        );
-        assert_eq!(ratio_interval(Better::Lower, 0.1, 0.3), "");
-        assert_eq!(
-            ratio_interval(Better::Higher, 1.0, 3.0),
-            " = 2.0x to 4.0x better"
+        let (_, reason) = judge(&r, &[], 0.05, 0.05, Some("ns"));
+        assert!(reason.contains("(40.44x better)"), "{reason}");
+        assert!(!reason.contains("x to "), "no ratio interval: {reason}");
+        // The medians moved against the estimate.
+        let mut odd = r.clone();
+        odd.improvement = -0.97;
+        odd.improvement_ci = (-1.01, -0.96);
+        let (_, reason) = judge(&odd, &[], 0.05, 0.05, Some("ns"));
+        assert!(reason.contains("got worse"), "{reason}");
+        assert!(!reason.contains("x better"), "{reason}");
+        assert!(
+            reason.contains("the medians moved the other way"),
+            "{reason}"
         );
     }
 
