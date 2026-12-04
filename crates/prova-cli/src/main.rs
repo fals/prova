@@ -511,7 +511,8 @@ struct ProtocolChange {
     /// Unmeasured runs per arm first.
     #[arg(long)]
     warmup: Option<u32>,
-    /// Replaces the guardrails (NAME or NAME:higher), repeatable.
+    /// Replaces the guardrails (NAME:lower or NAME:higher; a bare NAME only
+    /// for a cost such as `mem_kb`), repeatable.
     #[arg(long = "guardrail")]
     guardrails: Vec<String>,
     /// Kill a single trial after this long.
@@ -569,7 +570,8 @@ struct ProtocolArgs {
     /// Unmeasured runs per arm first.
     #[arg(long, default_value_t = 1)]
     warmup: u32,
-    /// Metric that must not get worse: NAME or NAME:higher (higher is better).
+    /// Metric that must not get worse: NAME:lower or NAME:higher (a bare NAME
+    /// only for a cost such as `mem_kb`, which is lower).
     #[arg(long = "guardrail")]
     guardrails: Vec<String>,
     /// Kill a single trial after this long.
@@ -1028,12 +1030,10 @@ fn warn_unfrozen_oracle_paths(p: &experiment::Protocol, root: &Path) {
     );
 }
 
-/// A metric named like a rate (`BenchmarkX.mb_per_s`, `countPrimes.hz`,
-/// `throughput`): lower-is-better by default turned a 2x slowdown into
-/// "1.99x better" (RC 0.3.8 candidate 6), so its direction must be said.
-fn looks_like_rate(metric: &str) -> bool {
-    // Words split at separators and at camelCase: `opsPerSec` is `ops per
-    // sec`, `qps_p50` is `qps p50` (RC 0.3.8 candidate 7).
+/// A metric name's words, lowercase, split at separators and at camelCase:
+/// `opsPerSec` is `ops per sec`, `qps_p50` is `qps p50`, `peakMemoryBytes`
+/// is `peak memory bytes` (RC 0.3.8 candidate 7).
+fn metric_words(metric: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut prev_lower = false;
@@ -1054,6 +1054,14 @@ fn looks_like_rate(metric: &str) -> bool {
     if !cur.is_empty() {
         words.push(cur);
     }
+    words
+}
+
+/// A metric named like a rate (`BenchmarkX.mb_per_s`, `countPrimes.hz`,
+/// `throughput`): lower-is-better by default turned a 2x slowdown into
+/// "1.99x better" (RC 0.3.8 candidate 6), so its direction must be said.
+fn looks_like_rate(metric: &str) -> bool {
+    let words = metric_words(metric);
     // A name that ends in a time or size is not a rate, whatever it starts
     // with: `throughput_latency_ms`, `fps_drop_ms` (review of #160).
     const NOT_RATE_END: &[&str] = &[
@@ -1126,7 +1134,7 @@ fn looks_like_rate(metric: &str) -> bool {
 
 /// A metric whose name says it is a cost, so that lower is better: a time,
 /// a size, allocations, a latency, errors, misses, retries (`wall_ms`,
-/// `BenchmarkX.ns_per_op`, `mem_kb`, `allocs`, `error_count`). Any other
+/// `BenchmarkX.ns_per_op`, `mem_kb`, `allocs`, `page_faults`). Any other
 /// name must say its direction: a silent "lower" reversed the verdict of
 /// `cache_hit_rate`, `accuracy` and every rate prova did not recognise
 /// (RC 0.3.8 candidates 6 to 8).
@@ -1134,20 +1142,15 @@ fn looks_like_cost(metric: &str) -> bool {
     if looks_like_rate(metric) {
         return false;
     }
-    let lower = metric.to_ascii_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words = metric_words(metric);
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    const TIME: &[&str] = &[
+        "ns", "us", "ms", "s", "sec", "secs", "second", "seconds", "min", "mins", "minute",
+        "minutes", "hour", "h",
+    ];
     // `ops_per_ms`, `bytes_per_sec_p99_ms`: something per a time is a rate,
     // or ambiguous, never a plain cost.
-    if words.windows(2).any(|p| {
-        p[0] == "per"
-            && matches!(
-                p[1],
-                "ns" | "us" | "ms" | "s" | "sec" | "second" | "min" | "minute" | "hour" | "h"
-            )
-    }) {
+    if w.windows(2).any(|p| p[0] == "per" && TIME.contains(&p[1])) {
         return false;
     }
     const COST: &[&str] = &[
@@ -1169,7 +1172,6 @@ fn looks_like_cost(metric: &str) -> bool {
         "kib",
         "mib",
         "gib",
-        "op",
         "alloc",
         "allocs",
         "allocations",
@@ -1181,17 +1183,30 @@ fn looks_like_cost(metric: &str) -> bool {
         "rss",
         "mem",
         "memory",
+        "heap",
         "error",
         "errors",
+        "failure",
         "failures",
+        "miss",
         "misses",
+        "retry",
         "retries",
+        "fault",
+        "faults",
         "cycles",
         "instructions",
+        "rtt",
+        "ttfb",
     ];
-    words.last().is_some_and(|w| COST.contains(w))
-        // camelCase names (`peakMemoryBytes`): the end of the name.
-        || COST.iter().any(|c| c.len() > 2 && lower.ends_with(c) && !lower.ends_with("rate"))
+    match w.as_slice() {
+        // `X_per_op` is a cost when what it counts is (`ns_per_op`,
+        // `bytes_per_op`, `allocs_per_op`); a Go `b.ReportMetric(x,
+        // "hits/op")` is not (review of #162).
+        [.., noun, "per", "op"] => COST.contains(noun),
+        [.., last] => COST.contains(last),
+        [] => false,
+    }
 }
 
 #[cfg(test)]
@@ -1211,6 +1226,9 @@ mod rate_tests {
             "latency_p99_ms",
             "errors",
             "peakMemoryBytes",
+            "cache_miss",
+            "page_faults",
+            "heapSize",
         ] {
             assert!(super::looks_like_cost(m), "{m}");
         }
@@ -1231,6 +1249,12 @@ mod rate_tests {
             "BenchmarkWork.mb_per_s",
             "msgs_per_us",
             "bytes_per_sec_p99_ms",
+            // Review of #162: a Go custom metric counts something per op;
+            // and no suffix match without a word boundary.
+            "BenchmarkX.hits_per_op",
+            "uptime",
+            "lifetime",
+            "admins",
         ] {
             assert!(!super::looks_like_cost(m), "{m}");
         }
