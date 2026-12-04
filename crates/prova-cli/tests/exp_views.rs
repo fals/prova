@@ -614,6 +614,10 @@ fn an_accept_with_an_unsettled_guardrail_says_so() {
     let d = repo("unsettled", "0.3");
     new_exp(&d, "5");
     std::fs::write(d.join("delay"), "0.05").unwrap();
+    // The candidate alternates 100 and 200 by the parity of the shared
+    // trial counter; with this protocol's fixed order (warmup, then
+    // alternating arms) its median stays 100 and p stays above alpha, so
+    // the verdict is ACCEPT with an unsettled guardrail.
     std::fs::write(d.join("mem"), "4").unwrap();
     assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
     let o = prova(&d, &["exp", "run", "e"]);

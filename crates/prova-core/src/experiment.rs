@@ -1775,6 +1775,8 @@ fn work_comparison(
                 // reaches into worse.
                 let (cl, ch) = if lower { (-hi, -lo) } else { (lo, hi) };
                 let worst = if lower { ch } else { -cl };
+                // A guardrail from a zero baseline has no relative interval;
+                // `judge` rejects it only when surely worse, as here.
                 if worst > p.min_effect && g["baseline_median"].as_f64() != Some(0.0) {
                     caveats.push(format!(
                         "guardrail {} did not show it held: its change may be as bad as {:+.1}% (interval [{:+.1}%, {:+.1}%]); more trials narrow it",
@@ -1796,7 +1798,7 @@ fn work_comparison(
                     let w = measure("wall_ms", Better::Lower, &wb, &wc, p.alpha, None);
                     if w.p < p.alpha && -w.improvement_ci.1 > p.min_effect {
                         caveats.push(format!(
-                            "the trials took longer by an estimated {:+.1}% (wall time {} -> {}, p={:.4}) while {} improved: check that the workload still prints its own measurement and that the candidate's code does not print or hide benchmark lines",
+                            "the trials took longer by an estimated {:+.1}% (wall time {} -> {}, p={:.4}) while {} improved: if the candidate does not add startup or build work to each trial, check that the workload still prints its own measurement and that the candidate's code does not print or hide benchmark lines",
                             -w.improvement * 100.0,
                             crate::exp_view::human(w.baseline_median, Some("ms")),
                             crate::exp_view::human(w.candidate_median, Some("ms")),
