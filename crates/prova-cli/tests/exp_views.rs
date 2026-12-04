@@ -115,7 +115,13 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     let o = prova(&d, &["exp", "status", "e"]);
     let out = text(&o);
     let bytes = row(&out, "transfer_bytes");
-    for want in ["secondary", "14.80 GB", "2.20 GB", "-85.1%", "not in the verdict"] {
+    for want in [
+        "secondary",
+        "14.80 GB",
+        "2.20 GB",
+        "-85.1%",
+        "not in the verdict",
+    ] {
         assert!(bytes.contains(want), "{want:?} in {bytes:?}:\n{out}");
     }
     assert!(row(&out, "wall_ms").contains("primary"), "{out}");
@@ -130,7 +136,10 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     let s = json(&prova(&d, &["exp", "status", "e", "--json"]));
     assert_eq!(s["schema"], "prova.exp-status.v1", "{s}");
     let metrics = s["comparison"]["metrics"].as_array().unwrap();
-    let names: Vec<_> = metrics.iter().map(|m| m["metric"].as_str().unwrap()).collect();
+    let names: Vec<_> = metrics
+        .iter()
+        .map(|m| m["metric"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["wall_ms", "mem_kb", "transfer_bytes"], "{s}");
     let m = &metrics[2];
     assert_eq!(m["role"], "secondary", "{s}");
@@ -166,7 +175,10 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     let all = all.as_array().unwrap();
     assert_eq!(all.len(), 14, "6 + 6 trials and 2 warmups: {all:?}");
     assert!(all[0]["samples"].is_array() && all[0]["arm"].is_string());
-    let since = json(&prova(&d, &["exp", "trials", "e", "--since", "10", "--json"]));
+    let since = json(&prova(
+        &d,
+        &["exp", "trials", "e", "--since", "10", "--json"],
+    ));
     let seqs: Vec<_> = since
         .as_array()
         .unwrap()
@@ -176,16 +188,25 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     assert!(!seqs.is_empty() && seqs.iter().all(|s| *s > 10), "{since}");
     let o = prova(&d, &["exp", "trials", "e", "--metrics", "transfer_bytes"]);
     let out = text(&o);
-    assert!(out.lines().next().unwrap().contains("transfer_bytes"), "{out}");
+    assert!(
+        out.lines().next().unwrap().contains("transfer_bytes"),
+        "{out}"
+    );
     assert!(out.contains("2.20 GB"), "{out}");
     let o = prova(&d, &["exp", "trials", "e", "--metrics", "nope"]);
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
-    assert!(text(&o).contains("transfer_bytes"), "names the known metrics");
+    assert!(
+        text(&o).contains("transfer_bytes"),
+        "names the known metrics"
+    );
 
     // `exp list`: the latest verdict per experiment.
     let o = prova(&d, &["exp", "list"]);
     let out = text(&o);
-    let line = out.lines().find(|l| l.starts_with("e ")).unwrap_or_else(|| panic!("{out}"));
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("e "))
+        .unwrap_or_else(|| panic!("{out}"));
     for want in ["best=c1", "ACCEPT", "c1 vs baseline", "wall_ms"] {
         assert!(line.contains(want), "{want:?}: {out}");
     }
@@ -231,7 +252,10 @@ fn a_comparison_without_a_verdict_shows_medians_and_no_test() {
     assert!(!row(&out, "wall_ms").contains("p="), "no p: {out}");
 
     assert!(prova(&d, &["exp", "cancel", "e"]).status.success());
-    let done = json(&prova(&d, &["exp", "wait", "e", "--max-wait", "1m", "--json"]));
+    let done = json(&prova(
+        &d,
+        &["exp", "wait", "e", "--max-wait", "1m", "--json"],
+    ));
     assert_eq!(done["comparison"]["status"], "cancelled", "{done}");
     assert!(done["comparison"]["metrics"][0]["test"].is_null(), "{done}");
     let out = text(&prova(&d, &["exp", "status", "e"]));

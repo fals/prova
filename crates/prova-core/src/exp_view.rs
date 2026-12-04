@@ -124,14 +124,8 @@ pub fn metric_rows(
                 ),
                 Role::Secondary => {
                     // Higher: the improvement interval is then the change's.
-                    let m = experiment::measure(
-                        &metric,
-                        Better::Higher,
-                        &base,
-                        &cand,
-                        p.alpha,
-                        None,
-                    );
+                    let m =
+                        experiment::measure(&metric, Better::Higher, &base, &cand, p.alpha, None);
                     Some(MetricTest {
                         p: m.p,
                         p_adjusted: None,
@@ -145,11 +139,8 @@ pub fn metric_rows(
             None
         };
         rows.push(MetricRow {
-            unit: unit_of(&metric).or_else(|| {
-                (role == Role::Primary)
-                    .then(|| p.unit.clone())
-                    .flatten()
-            }),
+            unit: unit_of(&metric)
+                .or_else(|| (role == Role::Primary).then(|| p.unit.clone()).flatten()),
             metric,
             role,
             better,

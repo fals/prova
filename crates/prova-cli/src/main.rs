@@ -1,5 +1,6 @@
 //! `prova` command line (ADR 0009). Primary conduit for agents and humans.
 
+mod guard;
 mod mcp;
 mod render;
 mod skills;
@@ -439,6 +440,12 @@ Examples:
     /// Experiments: frozen protocol, interleaved trials, statistical verdict.
     #[command(subcommand)]
     Exp(ExpCmd),
+    /// Claude Code PreToolUse hook for Bash (installed by `prova init`):
+    /// blocks prova output piped into other commands, reads of prova.db, and
+    /// a prova.toml suite's command run without prova. Reads the hook's JSON
+    /// on stdin; exit 2 blocks.
+    #[command(hide = true)]
+    Guard,
     #[command(name = "__exp", hide = true)]
     ExpWorker {
         #[arg(long)]
@@ -1292,6 +1299,16 @@ fn init() -> Result<u8> {
     if !created.is_empty() {
         println!("created {} with a prova section", created.join(", "));
     }
+    // The guard (ADR 0039 §7): Claude Code runs it before every Bash call.
+    let settings = root.join(".claude/settings.json");
+    match upsert_guard_hook(&settings) {
+        Ok(Section::Changed) => println!(
+            "added the `prova guard` hook to .claude/settings.json (blocks filtered prova output, prova.db reads, suite commands run without prova)"
+        ),
+        Ok(Section::Unchanged) => {}
+        Ok(Section::Skipped(why)) => eprintln!("skipped .claude/settings.json: {why}"),
+        Err(e) => failures.push(format!(".claude/settings.json: {e}")),
+    }
     if !updated.is_empty() {
         println!("updated the prova section in {}", updated.join(", "));
     }
@@ -1325,6 +1342,117 @@ fn init() -> Result<u8> {
         failures.len()
     );
     Ok(exit::INFRA)
+}
+
+/// `prova guard`: the verdict on a Claude Code Bash tool call. Never
+/// blocks on its own trouble (unreadable input, no prova.toml): exit 0.
+fn guard() -> Result<u8> {
+    use std::io::Read as _;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let v: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    let Some(command) = v["tool_input"]["command"].as_str() else {
+        return Ok(exit::PASSED);
+    };
+    let cwd = v["cwd"]
+        .as_str()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let suites: Vec<(String, Vec<String>)> = config::load(&config::find_root(&cwd))
+        .map(|c| {
+            c.suite
+                .iter()
+                .map(|(name, s)| (name.clone(), guard::suite_key(&s.run)))
+                .collect()
+        })
+        .unwrap_or_default();
+    match guard::check(command, &suites) {
+        Some(block) => {
+            eprintln!("{}", block.message());
+            Ok(2)
+        }
+        None => Ok(exit::PASSED),
+    }
+}
+
+/// The hook `prova init` puts into `.claude/settings.json`; a machine
+/// without prova on PATH skips it.
+const GUARD_HOOK: &str = "command -v prova >/dev/null 2>&1 || exit 0; exec prova guard";
+
+/// Merges the `prova guard` PreToolUse hook into a Claude Code settings
+/// file, keeping every other setting. A file that is not a JSON object is
+/// left alone and said.
+fn upsert_guard_hook(path: &Path) -> Result<Section> {
+    if path.is_symlink() {
+        return Ok(Section::Skipped(
+            "a symlink; add the `prova guard` hook by hand (see skill prova-test)".to_owned(),
+        ));
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut v: serde_json::Value = if text.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(&text) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            _ => {
+                return Ok(Section::Skipped(
+                    "not a JSON object; add the `prova guard` hook by hand (see skill prova-test)"
+                        .to_owned(),
+                ));
+            }
+        }
+    };
+    let has = |v: &serde_json::Value| {
+        v["hooks"]["PreToolUse"].as_array().is_some_and(|groups| {
+            groups.iter().any(|g| {
+                g["hooks"].as_array().is_some_and(|hs| {
+                    hs.iter().any(|h| {
+                        h["command"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("prova guard"))
+                    })
+                })
+            })
+        })
+    };
+    if has(&v) {
+        return Ok(Section::Unchanged);
+    }
+    let entry = serde_json::json!({
+        "matcher": "Bash",
+        "hooks": [{
+            "type": "command",
+            "command": GUARD_HOOK,
+            "statusMessage": "Checking tests and results go through prova"
+        }]
+    });
+    let shape_ok = v
+        .as_object_mut()
+        .map(|o| o.entry("hooks").or_insert_with(|| serde_json::json!({})))
+        .and_then(|h| h.as_object_mut())
+        .map(|h| {
+            h.entry("PreToolUse")
+                .or_insert_with(|| serde_json::json!([]))
+        })
+        .and_then(|p| p.as_array_mut())
+        .map(|p| p.push(entry))
+        .is_some();
+    if !shape_ok {
+        return Ok(Section::Skipped(
+            "its `hooks` is not in the expected shape; add the `prova guard` hook by hand"
+                .to_owned(),
+        ));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&v)? + "\n")?;
+    Ok(Section::Changed)
 }
 
 /// What `upsert_section` did to one instruction file.
@@ -3498,6 +3626,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             Ok(exit::PASSED)
         }
         Cmd::Init { .. } => init(),
+        Cmd::Guard => guard(),
         Cmd::Adopt {
             write,
             verify,

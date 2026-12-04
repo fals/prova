@@ -2493,13 +2493,8 @@ pub fn latest_comparison(store: &Store, exp: &str) -> Result<Option<String>> {
 
 pub fn comparison_report(store: &Store, e: &Experiment, id: &str) -> Result<ComparisonReport> {
     let mut c = comparison_summary(store, e, id)?;
-    c.metrics = crate::exp_view::metric_rows(
-        store,
-        e,
-        id,
-        c.status == "decided",
-        c.result.as_ref(),
-    )?;
+    c.metrics =
+        crate::exp_view::metric_rows(store, e, id, c.status == "decided", c.result.as_ref())?;
     c.left_out = crate::exp_view::left_out(store, id)?;
     Ok(c)
 }
