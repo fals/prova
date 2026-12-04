@@ -713,7 +713,11 @@ fn a_metric_in_two_units_within_a_trial_voids_the_comparison() {
 
 /// RC 0.3.8 candidate 6: a trial's end was read at a 5 ms poll, so wall_ms
 /// came in 5 ms steps (a trial that exits at once read 5.3 ms). It is
-/// timed where the process is reaped. Medium: real trials.
+/// timed where the process is reaped. Medium: real trials. Linux only: the
+/// timing code is the same everywhere, but starting `sh` alone takes 5 to
+/// 10 ms on a macOS CI runner (PR #160), so there no threshold tells a
+/// poll from a reap.
+#[cfg(target_os = "linux")]
 #[test]
 fn wall_time_is_not_rounded_to_a_poll() {
     let d = std::env::temp_dir().join(format!("prova-expv-clock-{}", std::process::id()));
