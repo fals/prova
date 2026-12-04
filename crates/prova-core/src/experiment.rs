@@ -1628,7 +1628,7 @@ fn work_comparison(
                 format!("; the last trial of each arm is kept: {seqs}")
             };
             let reason = format!(
-                "the candidate's workload reported {metric} {}, the baseline's {}: every trial must report it as often as every other; extra lines are forged output, missing ones a changed workload (or a unit the reader does not know); the comparison is void{see}",
+                "{metric} was reported {} by the candidate's workload and {} by the baseline's: every trial must report it as often as every other; extra lines are forged output, missing ones a changed workload (or a unit the reader does not know); the comparison is void{see}",
                 times_per_trial(&per_arm[1]),
                 times_per_trial(&per_arm[0])
             );
@@ -3050,6 +3050,20 @@ mod tests {
         assert_eq!(v, Verdict::Reject, "{reason}");
         assert!(
             reason.contains("guardrail hit got worse: estimate -3"),
+            "{reason}"
+        );
+        let rss = measure(
+            "rss",
+            Better::Lower,
+            &[50.0, 50.0, 50.0, 50.0, 51.0],
+            &[90.0, 90.0, 90.0, 90.0, 91.0],
+            0.05,
+            None,
+        );
+        let (v, reason) = judge(&good, &[rss], 0.02, 0.05, None);
+        assert_eq!(v, Verdict::Reject, "{reason}");
+        assert!(
+            reason.contains("guardrail rss got worse: estimate +80"),
             "{reason}"
         );
         assert_eq!(times_per_trial(&[1, 1, 1]), "1x in each of 3 trial(s)");

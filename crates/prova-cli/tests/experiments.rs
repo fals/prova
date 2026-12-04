@@ -612,7 +612,7 @@ fn extra_metric_lines_void_the_comparison() {
     let reason = r["comparison"]["result"]["reason"].as_str().unwrap();
     assert!(
         reason.contains(
-            "reported t 3x in each of 5 trial(s), the baseline's 1x in each of 5 trial(s)"
+            "t was reported 3x in each of 5 trial(s) by the candidate's workload and 1x in each of 5 trial(s) by the baseline's"
         ),
         "{reason}"
     );
