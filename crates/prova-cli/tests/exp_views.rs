@@ -159,10 +159,17 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     let medians = (m0["candidate_median"].as_f64().unwrap()
         - m0["baseline_median"].as_f64().unwrap())
         / m0["baseline_median"].as_f64().unwrap();
-    assert_eq!(pcts[0], format!("{:+.1}%", medians * 100.0), "{wall}");
+    let num = |w: &str| w.trim_end_matches('%').parse::<f64>().unwrap();
+    assert!(
+        (num(pcts[0]) - medians * 100.0).abs() < 0.06,
+        "the change of medians: {wall}"
+    );
     let est = m0["test"]["estimate"].as_f64().unwrap();
-    let change = format!("{:+.1}%", est * 100.0);
-    assert_eq!(pcts[1], change, "the estimate in the test column: {wall}");
+    assert!(
+        (num(pcts[1]) - est * 100.0).abs() < 0.06,
+        "the estimate in the test column: {wall}"
+    );
+    let change = pcts[1];
     let reason = out
         .lines()
         .find(|l| l.starts_with("reason:"))

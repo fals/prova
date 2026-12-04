@@ -1529,6 +1529,11 @@ mod direction_tests {
         // Before a verdict the word describes the medians.
         assert_eq!(d(&row(-5.0, None)), Some("better"));
         assert_eq!(d(&row(0.0, None)), None);
+        // Once tested the word follows the test's estimate, which it sits
+        // beside, even where the medians moved the other way.
+        let mut t = test(0.01, Some((-0.06, -0.01)));
+        t.estimate = Some(-0.03);
+        assert_eq!(d(&row(2.0, Some(t))), Some("better"));
         let mut one = row(-5.0, None);
         one.n_baseline = 1;
         assert_eq!(d(&one), None, "one trial in an arm has no direction");
