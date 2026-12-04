@@ -117,8 +117,9 @@ Do not run test commands directly or wrap them in timeouts.
   command. Experiments: `prova exp status` (every metric), `prova exp
   trials --since N`, `prova exp list`. A missing view is a prova bug to
   report, not a script to write. In Claude Code, the `prova guard` hook
-  that `prova init` installs blocks filtered output and suite commands run
-  without prova.
+  that `prova init` installs blocks filtered output, reads of prova's
+  store and, once `prova.toml` defines suites, their commands run without
+  prova.
 - The skills are in `.agents/skills/<name>/SKILL.md` (also `.claude/skills/`):
   read the one named above when its task comes up.
 <!-- prova:end -->

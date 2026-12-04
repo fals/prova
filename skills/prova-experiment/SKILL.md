@@ -112,9 +112,12 @@ in the checkout: rebuild them with the protocol's `--setup`.
 
 ## 4. Act on the verdict
 
-The verdict line gives the relative change, the medians and their ratio
-(`improved +97.3%, median 18.07 -> 0.48 (37.6x)`), the confidence interval
-and p. With few trials the exact rank test has a floor (5 + 5 trials:
+The verdict line gives the change of medians (the same number as the
+table's `change`: a time that drops is negative), the medians in their
+unit and their ratio (`improved: -97.3%, median 18.07 ms -> 480.0 µs
+(37.6x better)`), the confidence interval of the change and p. A
+baseline median of 0 has no relative change: the verdict is then
+inconclusive unless the metric got surely worse. With few trials the exact rank test has a floor (5 + 5 trials:
 p cannot go below 0.0079); the verdict says when p is at it. `adjusted`
 p accounts for every comparison in the experiment (Holm), so an
 improvement loop does not get lucky by trying many ideas.

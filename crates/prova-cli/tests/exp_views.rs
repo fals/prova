@@ -141,9 +141,25 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     }
     assert!(row(&out, "wall_ms").contains("primary"), "{out}");
     assert!(row(&out, "wall_ms").contains("p="), "{out}");
-    // The verdict says "improved +x%"; the table's change is the same number
-    // with its sign, and says which way is better (cold agent, #147).
-    assert!(row(&out, "wall_ms").contains("better"), "{out}");
+    // The table's change says which way is better (cold agent, #147), and
+    // the verdict gives the same change with the same sign and the unit
+    // (RC 0.3.8 cold agent: "+97.5%, positive = better" over "-97.5% better").
+    let wall = row(&out, "wall_ms");
+    assert!(wall.contains("better"), "{out}");
+    let change = wall
+        .split_whitespace()
+        .find(|w| w.ends_with('%'))
+        .unwrap_or_else(|| panic!("no change in {wall}"));
+    let reason = out
+        .lines()
+        .find(|l| l.starts_with("reason:"))
+        .unwrap_or_else(|| panic!("no reason:\n{out}"));
+    assert!(
+        reason.contains(&format!("improved: {change}")),
+        "{change} in {reason}"
+    );
+    assert!(reason.contains(" ms -> "), "medians in ms: {reason}");
+    assert!(!reason.contains("positive = better"), "{reason}");
     // No relative change of a zero baseline: the difference instead.
     let allocs = row(&out, "allocs");
     assert!(allocs.contains("+1 from 0"), "{allocs}:\n{out}");
@@ -332,6 +348,9 @@ fn a_comparison_without_a_verdict_shows_medians_and_no_test() {
     assert!(done["comparison"]["metrics"][0]["test"].is_null(), "{done}");
     let out = text(&prova(&d, &["exp", "status", "e"]));
     assert!(out.contains("cancelled, no verdict"), "{out}");
+    // Nothing failed: the next step is not a failure log (RC 0.3.8 probe).
+    assert!(!out.contains("read what failed"), "{out}");
+    assert!(out.contains("next: no verdict, it was cancelled"), "{out}");
     assert!(row(&out, "transfer_bytes").contains("14.80 GB"), "{out}");
     let l = text(&prova(&d, &["exp", "list"]));
     assert!(l.contains("CANCELLED"), "{l}");

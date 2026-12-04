@@ -34,8 +34,9 @@ needs attention.
    whole. A view you need is missing? Say so (a prova bug); do not build it
    with a script. In Claude Code, `prova init` installs a `prova guard`
    hook that blocks prova output piped into other commands, reads of
-   `prova.db`, and a `prova.toml` suite's command run without prova; its
-   message names the command to use. If your tool calls are shorter than 9 minutes, pass
+   `prova.db`, and a `prova.toml` suite's command run without prova (so
+   only once `prova.toml` exists: adopt first); its message names the
+   command to use. If your tool calls are shorter than 9 minutes, pass
    `--max-wait`. While it waits, prova prints each new failure as it happens on stderr; a
    person at a terminal also sees a live line (elapsed time, counts, the
    running test or the command's last output), and a log gets one line
