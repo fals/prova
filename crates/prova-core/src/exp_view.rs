@@ -299,6 +299,10 @@ pub fn human(v: f64, unit: Option<&str>) -> String {
         _ => None,
     };
     if let Some(scale) = time {
+        // 0 in the metric's own unit, not "0.000 ns" beside "4.500 ms".
+        if v == 0.0 {
+            return format!("0 {unit}");
+        }
         let s = v * scale;
         let a = s.abs();
         return if a >= 1.0 {

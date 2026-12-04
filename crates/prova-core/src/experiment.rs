@@ -390,12 +390,18 @@ pub fn judge(
             continue;
         }
         if g.p < alpha && glo > min_effect {
+            // The estimated change with its own sign, as the table gives it
+            // (RC 0.3.8 candidate 4: "+31.9%" for a hit rate that fell).
+            let change = match g.better {
+                Better::Lower => -g.improvement,
+                Better::Higher => g.improvement,
+            };
             return (
                 Verdict::Reject,
                 format!(
-                    "guardrail {} got worse by {} (p={:.3})",
+                    "guardrail {} got worse: estimate {} (p={:.4})",
                     g.metric,
-                    pct(-g.improvement),
+                    pct(change),
                     g.p
                 ),
             );
@@ -1005,9 +1011,9 @@ struct TrialResult {
     exit_code: Option<i32>,
     wall_ms: f64,
     metrics: Vec<(String, f64, Option<String>)>,
-    /// Lines that reported the primary metric (a forged extra line shows up
-    /// as a count the other arm does not have).
-    primary_lines: usize,
+    /// Lines that reported the primary metric, then each guardrail (a
+    /// forged extra line shows up as a count the other arm does not have).
+    watched_lines: Vec<usize>,
     /// Processes the workload left running after it ended (`pid comm`).
     leaked: Vec<String>,
 }
@@ -1080,7 +1086,7 @@ fn run_trial(
                 exit_code: None,
                 wall_ms: 0.0,
                 metrics: vec![],
-                primary_lines: 0,
+                watched_lines: vec![],
                 leaked: vec![],
             });
         }
@@ -1158,15 +1164,16 @@ fn run_trial(
         text.push_str(&String::from_utf8_lossy(&e));
     }
     let metrics = parse(&text);
-    let primary_lines = count(&text)
-        .into_iter()
-        .find(|(n, _)| *n == p.metric)
-        .map_or(0, |(_, c)| c);
+    let counts = count(&text);
+    let watched_lines = std::iter::once(&p.metric)
+        .chain(p.guardrails.iter().map(|g| &g.metric))
+        .map(|m| counts.iter().find(|(n, _)| n == m).map_or(0, |(_, c)| *c))
+        .collect();
     Ok(TrialResult {
         exit_code: status.and_then(|s| s.code()),
         wall_ms,
         metrics,
-        primary_lines,
+        watched_lines,
         leaked,
     })
 }
@@ -1353,8 +1360,9 @@ fn work_comparison(
     private_dir(&logs)?;
 
     let counter = std::cell::Cell::new(0u32);
-    // Primary-metric lines per trial, per arm; and the first leaked process.
-    let lines: std::cell::RefCell<[Vec<usize>; 2]> = Default::default();
+    // Lines of the primary metric and of each guardrail per trial, per arm;
+    // and the first leaked process.
+    let lines: std::cell::RefCell<[Vec<Vec<usize>>; 2]> = Default::default();
     let leaked: std::cell::RefCell<Option<String>> = Default::default();
     let run_one = |arm: Arm, warmup: bool| -> Result<bool> {
         counter.set(counter.get() + 1);
@@ -1371,7 +1379,7 @@ fn work_comparison(
             count,
         )?;
         if !warmup {
-            lines.borrow_mut()[i].push(r.primary_lines);
+            lines.borrow_mut()[i].push(r.watched_lines);
         }
         if let Some(l) = r.leaked.first() {
             leaked.borrow_mut().get_or_insert_with(|| {
@@ -1585,30 +1593,46 @@ fn work_comparison(
             }
             c.trial(&fingerprint_of(store, comparison, counter.get())?);
         }
-        // Each arm's workload must report the metric as often per trial as
-        // the other: extra lines are forged output (a candidate's code can
-        // print benchmark lines), missing ones a changed workload (round 8).
-        {
-            let l = lines.borrow();
-            let usual = |v: &Vec<usize>| v.iter().copied().max().unwrap_or(0);
-            let (b, c) = (usual(&l[0]), usual(&l[1]));
-            if b != c || l[1].iter().any(|n| *n != c) {
-                let seqs = last_trial_seqs(store, comparison)?
-                    .iter()
-                    .map(|s| format!("`prova exp log {exp} {s}`"))
-                    .collect::<Vec<_>>()
-                    .join(" or ");
-                let see = if seqs.is_empty() {
-                    String::new()
-                } else {
-                    format!("; the last trial of each arm is kept: {seqs}")
-                };
-                let reason = format!(
-                    "the candidate's workload reported {} {}x per trial, the baseline's {b}x: extra lines are forged output, missing ones a changed workload (or a unit the reader does not know); the comparison is void{see}",
-                    p.metric, c
-                );
-                return end_void(store, &exp, comparison, &cand_name, &reason);
+        // Each arm's workload must report the metric, and each guardrail, as
+        // often in every trial as the other arm: extra lines are forged
+        // output (a candidate's code can print benchmark lines; a second
+        // guardrail line was averaged into a regression's, RC 0.3.8
+        // candidate 4), missing ones a changed workload (round 8).
+        let watched: Vec<&String> = std::iter::once(&p.metric)
+            .chain(p.guardrails.iter().map(|g| &g.metric))
+            .collect();
+        for (k, metric) in watched.iter().enumerate() {
+            let per_arm = {
+                let l = lines.borrow();
+                [0, 1].map(|i| {
+                    l[i].iter()
+                        .map(|t| t.get(k).copied().unwrap_or(0))
+                        .collect::<Vec<_>>()
+                })
+            };
+            let all_same = per_arm
+                .iter()
+                .flatten()
+                .all(|n| Some(n) == per_arm[0].first());
+            if all_same {
+                continue;
             }
+            let seqs = last_trial_seqs(store, comparison)?
+                .iter()
+                .map(|s| format!("`prova exp log {exp} {s}`"))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let see = if seqs.is_empty() {
+                String::new()
+            } else {
+                format!("; the last trial of each arm is kept: {seqs}")
+            };
+            let reason = format!(
+                "the candidate's workload reported {metric} {}, the baseline's {}: every trial must report it as often as every other; extra lines are forged output, missing ones a changed workload (or a unit the reader does not know); the comparison is void{see}",
+                times_per_trial(&per_arm[1]),
+                times_per_trial(&per_arm[0])
+            );
+            return end_void(store, &exp, comparison, &cand_name, &reason);
         }
         // Every guardrail must be reported by every scored trial of both
         // arms: a candidate that stops printing its memory use would
@@ -2096,6 +2120,29 @@ fn decisive_line(text: &str) -> Option<&str> {
 enum SpecFail {
     Violated(String),
     Infra(String),
+}
+
+/// How often each trial reported a metric: "1x in each of 5 trials", or
+/// "1x in 3 trials and 0x in 2" (RC 0.3.8 candidate 4: "1x per trial, the
+/// baseline's 1x" for a candidate that missed it in 2 trials).
+fn times_per_trial(counts: &[usize]) -> String {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for c in counts {
+        match groups.iter_mut().find(|(v, _)| v == c) {
+            Some(g) => g.1 += 1,
+            None => groups.push((*c, 1)),
+        }
+    }
+    groups.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    match groups.as_slice() {
+        [] => "in no trial".to_owned(),
+        [(v, n)] => format!("{v}x in each of {n} trial(s)"),
+        _ => groups
+            .iter()
+            .map(|(v, n)| format!("{v}x in {n} trial(s)"))
+            .collect::<Vec<_>>()
+            .join(" and "),
+    }
 }
 
 fn fingerprint_of(store: &Store, comparison: &str, seq: u32) -> Result<String> {
@@ -2982,6 +3029,33 @@ mod tests {
         assert!(
             reason.contains("[-100.0%, -90.0%] (bound cut at -100%"),
             "{reason}"
+        );
+    }
+
+    /// RC 0.3.8 candidate 4: a higher-is-better guardrail that fell 31.9%
+    /// was reported as "got worse by +31.9%"; and a candidate that missed
+    /// the metric in 2 trials was "1x per trial, the baseline's 1x".
+    #[test]
+    fn a_guardrail_reject_gives_the_change_with_its_sign() {
+        let good = result((0.05, 0.2), 0.01);
+        let hit = measure(
+            "hit",
+            Better::Higher,
+            &[94.0, 94.0, 94.0, 94.0, 95.0],
+            &[64.0, 64.0, 64.0, 64.0, 65.0],
+            0.05,
+            None,
+        );
+        let (v, reason) = judge(&good, &[hit], 0.02, 0.05, None);
+        assert_eq!(v, Verdict::Reject, "{reason}");
+        assert!(
+            reason.contains("guardrail hit got worse: estimate -3"),
+            "{reason}"
+        );
+        assert_eq!(times_per_trial(&[1, 1, 1]), "1x in each of 3 trial(s)");
+        assert_eq!(
+            times_per_trial(&[1, 0, 1, 1, 0]),
+            "1x in 3 trial(s) and 0x in 2 trial(s)"
         );
     }
 

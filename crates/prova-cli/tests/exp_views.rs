@@ -70,6 +70,7 @@ fn repo(name: &str, delay: &str) -> PathBuf {
              if [ $(wc -l < '{gate}.count') -gt 6 ]; then while [ -f '{gate}.hold' ]; do sleep 0.05; done; fi\n\
              sleep $(cat delay)\n\
              [ \"$(cat mem)\" = 1 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100}}'\n\
+             [ \"$(cat mem)\" = 2 ] && echo '{{\"metric\":\"mem_kb\",\"value\":190}}' && echo '{{\"metric\":\"mem_kb\",\"value\":10}}'\n\
              echo \"{{\\\"metric\\\":\\\"transfer_bytes\\\",\\\"value\\\":$(cat bytes),\\\"unit\\\":\\\"bytes\\\"}}\"\n\
              echo \"{{\\\"metric\\\":\\\"allocs\\\",\\\"value\\\":$(cat allocs)}}\"\n"
         ),
@@ -467,10 +468,33 @@ fn a_guardrail_the_candidate_stops_reporting_voids_the_comparison() {
     assert!(!out.contains("ACCEPT"), "{out}");
     assert!(
         out.contains(
-            "guardrail mem_kb was reported in 5 of 5 baseline and 0 of 5 candidate trials"
+            "reported mem_kb 0x in each of 5 trial(s), the baseline's 1x in each of 5 trial(s)"
         ),
         "{out}"
     );
     let s = json(&prova(&d, &["exp", "status", "e", "--json"]));
     assert_eq!(s["best"], "baseline", "{s}");
+}
+
+/// RC 0.3.8 candidate 4: a candidate printing its guardrail twice per
+/// trial (190, a regression, and a forged 10) was averaged back to the
+/// baseline's 100 and accepted. Guardrail lines are counted per trial like
+/// the primary metric's: the comparison is void.
+#[test]
+fn a_forged_second_guardrail_line_voids_the_comparison() {
+    let d = repo("guardforge", "0.3");
+    new_exp(&d, "5");
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    std::fs::write(d.join("mem"), "2").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    let out = text(&o);
+    assert_ne!(o.status.code(), Some(0), "{out}");
+    assert!(!out.contains("ACCEPT"), "{out}");
+    assert!(
+        out.contains(
+            "reported mem_kb 2x in each of 5 trial(s), the baseline's 1x in each of 5 trial(s)"
+        ),
+        "{out}"
+    );
 }
