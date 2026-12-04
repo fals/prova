@@ -47,9 +47,21 @@ only in this repository (`.claude/hooks/require-prova.sh`).
    ends.
 7. **The guard ships with the binary.** `prova guard` reads a Claude Code
    PreToolUse hook's JSON and blocks three things:
-   - prova output piped into another command;
-   - direct reads of `prova.db`;
-   - a `prova.toml` suite command run without prova.
+   - prova output piped into another command (also through `bash -lc`,
+     `eval`, compound commands, `$(...)` or `<(...)` that feed another
+     command, wrappers such as `xargs` and `npx`, and a script fed to a
+     shell on stdin);
+   - direct reads of prova's store (`prova.db`, `catalog.db`);
+   - a `prova.toml` suite command run without prova, in any spelling of
+     the same command (`python3 -m pytest`, `make -C . test`,
+     `bash scripts/test.sh`). Listing and help flags (`--list`,
+     `--collect-only`, `--version`, `--help`) run no tests and pass, and
+     a `cd` out of the project root takes what follows out of the rule.
+
+   The guard reads the shape of a command, not its data flow: it does not
+   follow two-step flows (`prova status > f; grep f`, `x=$(prova status)`
+   then `echo "$x" | grep`) or globbed and computed paths. It stops the
+   careless filter, not a determined one.
 
    Each block names the prova command that gives the answer. `prova init`
    merges the hook into `.claude/settings.json`. It keeps every other

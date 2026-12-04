@@ -6,9 +6,20 @@
 //! It reads shell code the way the shell groups it (lists, pipelines,
 //! groups, substitutions, heredocs, comments), not the way a person would
 //! write it on purpose to slip past: code inside quotes is not read, except
-//! the script of `sh -c` / `bash -c`.
+//! what a shell runs from its arguments or stdin (`sh -lc`, `eval`,
+//! `script -c`, a heredoc or literal `echo` piped into `sh`) and
+//! substitutions inside double quotes.
+//!
+//! Deliberately NOT covered (a guard against the careless, not a sandbox):
+//! - two-step data flow: `prova status > f; grep x f`, `x=$(prova status);
+//!   echo "$x" | grep`, `cp prova.db x.db && sqlite3 x.db`. A plain
+//!   assignment of a substitution is allowed on purpose.
+//! - globbed or computed paths: `sqlite3 prov?.db`, `sqlite3 $(find ...)`.
+//! - a `cd` through a variable or symlink: the destination is unknown, so
+//!   the suite rule keeps applying (it never allows on a guess).
 
 use prova_core::config::shell_words;
+use std::path::{Component, Path, PathBuf};
 
 /// Why a command is blocked, with what to run instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +64,6 @@ Debugging prova itself? Say so, and run the command by hand outside this tool."
         }
     }
 }
-
 /// The words that identify a suite's command when typed by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Key {
@@ -67,59 +77,241 @@ impl Key {
         if self.words.is_empty() || words.is_empty() {
             return false;
         }
-        let starts =
-            |w: &[String]| w.len() >= self.words.len() && w[..self.words.len()] == self.words;
+        let mine = normalize(&self.words);
+        candidates(words)
+            .iter()
+            .any(|typed| self.matches_one(&mine, typed))
+    }
+
+    fn matches_one(&self, mine: &[String], typed: &[String]) -> bool {
+        let starts = |w: &[String]| w.len() >= mine.len() && w[..mine.len()] == *mine;
         // As typed, or with options left out (`make -j4 test`).
-        let plain: Vec<String> = std::iter::once(words[0].clone())
-            .chain(words[1..].iter().filter(|w| !is_option(w)).cloned())
+        let plain: Vec<String> = std::iter::once(typed[0].clone())
+            .chain(typed[1..].iter().filter(|w| !is_option(w)).cloned())
             .collect();
         if self.exact {
-            return plain == self.words;
+            return plain == mine;
         }
-        starts(words) || starts(&plain)
+        starts(typed) || starts(&plain)
     }
 }
 
-/// The verdict on one Bash command; `suites` are (name, key).
-pub fn check(command: &str, suites: &[(String, Key)]) -> Option<Block> {
-    check_depth(command, suites, 0)
+/// A command spelled one canonical way: no leading `./`, every python one
+/// `python`, `run-script` as `run`.
+fn normalize(words: &[String]) -> Vec<String> {
+    let mut w = words.to_vec();
+    let Some(first) = w.first_mut() else {
+        return w;
+    };
+    if let Some(rest) = first.strip_prefix("./") {
+        *first = rest.to_owned();
+    }
+    if is_python(first) {
+        *first = "python".to_owned();
+    }
+    if matches!(base(&w[0]), "npm" | "pnpm" | "yarn" | "bun") {
+        for word in w.iter_mut().take(4).skip(1) {
+            if word == "run-script" {
+                *word = "run".to_owned();
+            }
+        }
+    }
+    w
 }
 
-fn check_depth(command: &str, suites: &[(String, Key)], depth: usize) -> Option<Block> {
+/// Every reading of a typed command a suite key can match: as typed, a
+/// shell running a script file as that script (`bash scripts/test.sh`),
+/// `python -m x` as `x`.
+fn candidates(words: &[String]) -> Vec<Vec<String>> {
+    let w = strip_valued_options(words);
+    let mut out = vec![normalize(&w)];
+    if is_shell(&w[0])
+        && let Some(k) = first_operand(&w)
+    {
+        out.push(normalize(&w[k..]));
+    }
+    if is_python(&w[0])
+        && let Some(m) = w.iter().position(|a| a == "-m")
+        && m + 1 < w.len()
+    {
+        out.push(normalize(&w[m + 1..]));
+    }
+    out
+}
+
+/// Index of the first word after the program that is not an option (and
+/// not the value of `-o`/`-O`): the script file of `bash -x run.sh`.
+fn first_operand(words: &[String]) -> Option<usize> {
+    let mut i = 1;
+    while i < words.len() {
+        match words[i].as_str() {
+            "-o" | "-O" | "+o" | "+O" => i += 2,
+            w if w.starts_with('-') || w.starts_with('+') => i += 1,
+            _ => return Some(i),
+        }
+    }
+    None
+}
+
+/// Options that take a value as the next word, per tool, dropped with
+/// their value so the action word is found (`make -C dir test`).
+fn strip_valued_options(words: &[String]) -> Vec<String> {
+    let make = matches!(words.first().map(|w| base(w)), Some("make" | "gmake"));
+    let valued: &[&str] = match words.first().map(|w| base(w)) {
+        Some("make" | "gmake") => &[
+            "-C",
+            "-f",
+            "-I",
+            "-o",
+            "-W",
+            "-E",
+            "--directory",
+            "--file",
+            "--makefile",
+            "--include-dir",
+            "--old-file",
+            "--what-if",
+            "--eval",
+        ],
+        Some("npm" | "pnpm" | "yarn") => &[
+            "--prefix",
+            "--cwd",
+            "-C",
+            "--dir",
+            "--workspace",
+            "--filter",
+        ],
+        Some("cargo") => &["--manifest-path", "--config", "-C"],
+        _ => return words.to_vec(),
+    };
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        let number = |n: Option<&String>| {
+            n.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        };
+        if i > 0
+            && (valued.contains(&w) || make && matches!(w, "-j" | "-l") && number(words.get(i + 1)))
+        {
+            i += 2;
+            continue;
+        }
+        out.push(words[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Where the hook runs: the directory of the tool call and the project root.
+#[derive(Debug, Clone, Copy)]
+pub struct Where<'a> {
+    pub cwd: &'a Path,
+    pub root: &'a Path,
+}
+
+/// The verdict on one Bash command without a location; `suites` are (name, key).
+#[cfg(test)]
+pub fn check(command: &str, suites: &[(String, Key)]) -> Option<Block> {
+    check_with(command, suites, None)
+}
+
+/// Like [`check`], knowing where the command runs: a `cd` out of the
+/// project root takes what follows out of the suite rule's reach.
+pub fn check_in(command: &str, suites: &[(String, Key)], at: Where<'_>) -> Option<Block> {
+    check_with(command, suites, Some(at))
+}
+
+fn check_with(command: &str, suites: &[(String, Key)], at: Option<Where<'_>>) -> Option<Block> {
+    let cx = Cx {
+        suites,
+        root: at.map(|a| a.root),
+    };
+    check_depth(&cx, command, 0, at.map(|a| a.cwd.to_path_buf()))
+}
+
+struct Cx<'a> {
+    suites: &'a [(String, Key)],
+    root: Option<&'a Path>,
+}
+
+/// `dir` is where the command starts; `None` when unknown (the suite rule
+/// then applies).
+fn check_depth(cx: &Cx<'_>, command: &str, depth: usize, dir: Option<PathBuf>) -> Option<Block> {
+    // The directory in force per nesting level: a `cd` in a subshell or a
+    // substitution ends with it (nested pipelines are listed before the
+    // pipeline that holds them).
+    let mut dirs: Vec<Option<PathBuf>> = Vec::new();
     for pipeline in parse(command) {
+        dirs.truncate(pipeline.level + 1);
+        while dirs.len() <= pipeline.level {
+            dirs.push(dirs.last().cloned().unwrap_or_else(|| dir.clone()));
+        }
+        let level = pipeline.level;
         let last = pipeline.stages.len().saturating_sub(1);
         for (i, stage) in pipeline.stages.iter().enumerate() {
             let words = program_words(&stage.text);
             let prova = is_prova(&words);
             // Anything but the last stage carrying prova's output: filtered.
             // (`prova completions bash | sudo tee ...` is an install.)
-            if i < last && (stage.holds_prova || prova && !prints_a_file(&words)) {
+            if i < last
+                && (stage.holds_prova
+                    || prova && !prints_a_file(&words)
+                    || runs_prova(&words, depth))
+            {
                 return Some(Block::Piped);
             }
             let Some(program) = words.first() else {
                 continue;
             };
+            // `echo $(prova status)`: its output is another command's
+            // arguments. A plain assignment (`x=$(prova status)`) is not:
+            // the later use of `$x` is a two-step flow the guard cannot
+            // follow.
+            if stage.consumed
+                && !prova
+                && !matches!(
+                    base(program),
+                    "export" | "local" | "declare" | "readonly" | "typeset"
+                )
+            {
+                return Some(Block::Piped);
+            }
             if prova {
                 continue;
             }
-            // `sh -c '...'`: the script is code too.
-            if depth < 4
-                && matches!(base(program), "sh" | "bash" | "zsh" | "dash")
-                && let Some(script) = words
-                    .iter()
-                    .position(|w| w == "-c")
-                    .and_then(|i| words.get(i + 1))
-                && let Some(b) = check_depth(script, suites, depth + 1)
-            {
-                return Some(b);
+            if pipeline.stages.len() == 1 {
+                dirs[level] = changed_dir(&words, dirs[level].take());
             }
-            if STORE_READERS.contains(&base(program))
-                && (words.iter().any(|w| w.contains("prova.db"))
-                    || pipeline.heredoc.contains("prova.db"))
+            // `sh -c '...'`, `eval '...'`: the script is code too.
+            if depth < 4 {
+                let script = embedded_script(&words).or_else(|| {
+                    (i == last && reads_stdin_script(&words))
+                        .then(|| stdin_script(&pipeline, i))
+                        .filter(|s| !s.trim().is_empty())
+                });
+                if let Some(script) = script
+                    && let Some(b) = check_depth(cx, &script, depth + 1, dirs[level].clone())
+                {
+                    return Some(b);
+                }
+            }
+            if (STORE_READERS.contains(&base(program)) || is_python(program))
+                && (words
+                    .iter()
+                    .any(|w| STORE_FILES.iter().any(|f| w.contains(f)))
+                    || STORE_FILES.iter().any(|f| pipeline.heredoc.contains(f)))
             {
                 return Some(Block::Store);
             }
-            for (suite, key) in suites {
+            let outside = cx
+                .root
+                .zip(dirs[level].as_deref())
+                .is_some_and(|(root, d)| !d.starts_with(root));
+            if outside || is_listing(&words) {
+                continue;
+            }
+            for (suite, key) in cx.suites {
                 if key.matches(&words) {
                     return Some(Block::Suite {
                         suite: suite.clone(),
@@ -130,6 +322,176 @@ fn check_depth(command: &str, suites: &[(String, Key)], depth: usize) -> Option<
         }
     }
     None
+}
+
+/// The files of prova's store (`prova.db` per repository, `catalog.db` in
+/// the prova home, and their `-wal`/`-shm` companions by substring).
+const STORE_FILES: &[&str] = &["prova.db", "catalog.db"];
+
+/// Flags and subcommands that make a test tool list, describe or version
+/// itself without running a test. Kept explicit and small on purpose.
+fn is_listing(words: &[String]) -> bool {
+    const FLAGS: &[&str] = &[
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "--list",
+        "-list",
+        "--collect-only",
+        "--co",
+        "--listTests",
+        "--list-tests",
+    ];
+    if words.iter().any(|w| FLAGS.contains(&w.as_str())) {
+        return true;
+    }
+    let plain: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !is_option(w))
+        .collect();
+    plain
+        .windows(2)
+        .any(|p| matches!(p, ["nextest" | "vitest", "list"]))
+}
+
+/// The directory after a `cd` / `pushd` (lexically; no filesystem access),
+/// `None` when it cannot be told: no operand, `-`, a variable or a
+/// substitution, `popd`.
+fn changed_dir(words: &[String], current: Option<PathBuf>) -> Option<PathBuf> {
+    match words.first().map(|w| base(w)) {
+        Some("cd" | "pushd") => {}
+        Some("popd") => return None,
+        _ => return current,
+    }
+    let arg = words[1..]
+        .iter()
+        .find(|w| !(w.starts_with('-') && w.len() > 1))?;
+    if arg == "-" || arg.contains(['$', '`']) || arg.contains("SUBST") {
+        return None;
+    }
+    let target = match arg.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            let home = std::env::var_os("HOME")?;
+            PathBuf::from(home).join(rest.trim_start_matches('/'))
+        }
+        Some(_) => return None,
+        None => PathBuf::from(arg),
+    };
+    let full = if target.is_absolute() {
+        target
+    } else {
+        current?.join(target)
+    };
+    let mut out = PathBuf::new();
+    for part in full.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn is_shell(program: &str) -> bool {
+    matches!(base(program), "sh" | "bash" | "zsh" | "dash")
+}
+
+/// `python`, `python3`, `python3.12`.
+fn is_python(program: &str) -> bool {
+    base(program)
+        .strip_prefix("python")
+        .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Index of the `-c` word of a shell: a cluster of short flags holding `c`
+/// (`-c`, `-lc`, `-ec`, `-xc`), before the first operand. `-o NAME` is
+/// skipped.
+fn c_flag(words: &[String]) -> Option<usize> {
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i].as_str();
+        match w {
+            "-o" | "-O" | "+o" | "+O" => i += 2,
+            _ if w.starts_with("--") => i += 1,
+            _ if w.len() > 1
+                && w.starts_with('-')
+                && w[1..].chars().all(|c| c.is_ascii_alphabetic()) =>
+            {
+                if w.contains('c') {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ if w.starts_with('+') => i += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The shell code a command runs from its arguments: `sh -lc '...'`,
+/// `script -qc '...' /dev/null`, `eval ...` (its words joined).
+fn embedded_script(words: &[String]) -> Option<String> {
+    let program = base(words.first()?);
+    if is_shell(program) || program == "script" {
+        return words.get(c_flag(words)? + 1).cloned();
+    }
+    (program == "eval").then(|| words[1..].join(" "))
+}
+
+/// A shell with no script and no `-c`: it reads its code from stdin.
+fn reads_stdin_script(words: &[String]) -> bool {
+    words.first().is_some_and(|p| is_shell(p))
+        && c_flag(words).is_none()
+        && (words.iter().any(|w| w == "-s") || first_operand(words).is_none())
+}
+
+/// What is fed to a shell on stdin in a pipeline: its heredoc body, a
+/// here-string, and the literal arguments of `echo` / `printf` stages
+/// before it. Anything computed (`cat file | sh`) is out of reach.
+fn stdin_script(pipeline: &Pipeline, at: usize) -> String {
+    let mut script = pipeline.heredoc.clone();
+    let raw = shell_words(&pipeline.stages[at].text);
+    if let Some(p) = raw.iter().position(|w| w == "<<<")
+        && let Some(text) = raw.get(p + 1)
+    {
+        script.push('\n');
+        script.push_str(text);
+    }
+    for stage in &pipeline.stages[..at] {
+        let words = program_words(&stage.text);
+        if matches!(words.first().map(|p| base(p)), Some("echo" | "printf")) {
+            let body: Vec<&str> = words[1..]
+                .iter()
+                .map(String::as_str)
+                .filter(|a| !(a.starts_with('-') && a.len() <= 3))
+                .collect();
+            script.push('\n');
+            script.push_str(&body.join(" ").replace("\\n", "\n"));
+        }
+    }
+    script
+}
+
+/// Does running this command run prova (non-trivially) inside a script
+/// argument: `bash -lc 'prova status'`, `eval prova status`?
+fn runs_prova(words: &[String], depth: usize) -> bool {
+    if depth >= 4 {
+        return false;
+    }
+    embedded_script(words).is_some_and(|script| {
+        parse(&script).iter().any(|p| {
+            p.stages.iter().any(|s| {
+                let w = program_words(&s.text);
+                s.holds_prova || is_prova(&w) && !prints_a_file(&w) || runs_prova(&w, depth + 1)
+            })
+        })
+    })
 }
 
 /// prova subcommands whose output is meant for another program.
@@ -239,17 +601,20 @@ fn suite_key_depth(run: &str, depth: usize) -> Key {
     else {
         return none;
     };
+    let words = strip_valued_options(&words);
     let prog = words[0].as_str();
     let args: Vec<&String> = words[1..].iter().filter(|w| !is_option(w)).collect();
     let key = |words: Vec<String>, exact: bool| Key { words, exact };
-    if MULTI.contains(&prog) || matches!(prog, "npx" | "pnpx" | "bunx") {
+    if MULTI.contains(&prog) {
         return match args.first() {
             // `make` alone: only `make` alone is the suite.
             None => key(vec![prog.to_owned()], true),
             Some(a) if RUNS_NEXT.contains(&a.as_str()) => key(
-                std::iter::once(prog.to_owned())
-                    .chain(args.iter().take(2).map(|s| s.to_string()))
-                    .collect(),
+                normalize(
+                    &std::iter::once(prog.to_owned())
+                        .chain(args.iter().take(2).map(|s| s.to_string()))
+                        .collect::<Vec<_>>(),
+                ),
                 false,
             ),
             Some(a) => key(vec![prog.to_owned(), a.to_string()], false),
@@ -258,27 +623,31 @@ fn suite_key_depth(run: &str, depth: usize) -> Key {
     if RUNNERS.contains(&base(prog)) {
         return key(vec![prog.to_owned()], false);
     }
-    if matches!(base(prog), "sh" | "bash" | "zsh" | "dash")
-        && let Some(i) = words.iter().position(|w| w == "-c")
-    {
-        return match words.get(i + 1) {
-            Some(script) if depth < 4 => suite_key_depth(script, depth + 1),
-            _ => none,
-        };
-    }
-    if matches!(base(prog), "python" | "python3")
-        && let Some(i) = words.iter().position(|w| w == "-m")
-    {
-        return match words.get(i + 1) {
-            Some(m) => key(vec![prog.to_owned(), "-m".into(), m.clone()], false),
+    if is_shell(prog) {
+        if let Some(i) = c_flag(&words) {
+            return match words.get(i + 1) {
+                Some(script) if depth < 4 => suite_key_depth(script, depth + 1),
+                _ => none,
+            };
+        }
+        // A shell running a script file: the script is the suite.
+        return match first_operand(&words) {
+            Some(k) => key(normalize(&words[k..]).into_iter().take(1).collect(), false),
             None => none,
         };
     }
-    if matches!(
-        base(prog),
-        "python" | "python3" | "sh" | "bash" | "zsh" | "dash" | "node"
-    ) {
+    if is_python(prog)
+        && let Some(i) = words.iter().position(|w| w == "-m")
+    {
+        return match words.get(i + 1) {
+            Some(m) if RUNNERS.contains(&m.as_str()) => key(vec![m.clone()], false),
+            Some(m) => key(vec!["python".into(), "-m".into(), m.clone()], false),
+            None => none,
+        };
+    }
+    if is_python(prog) || prog == "node" {
         // The script, not the interpreter's flags (`python -u run.py`).
+        let prog = if prog == "node" { prog } else { "python" };
         return match args.first() {
             Some(script) => key(vec![prog.to_owned(), script.to_string()], false),
             None => none,
@@ -320,9 +689,14 @@ fn is_prova(words: &[String]) -> bool {
 /// assignments, shell keywords and wrappers (`sudo`, `env`, `time`,
 /// `timeout 60`, ...) are dropped, redirections too.
 fn program_words(stage: &str) -> Vec<String> {
+    let mut here_string = false;
     let mut words: Vec<String> = shell_words(stage)
         .into_iter()
-        .filter(|w| !is_redirection(w))
+        .filter(|w| {
+            // The word after `<<<` is the here-string, not an argument.
+            let skip = std::mem::replace(&mut here_string, w == "<<<");
+            !skip && !is_redirection(w)
+        })
         .collect();
     loop {
         let Some(first) = words.first() else {
@@ -333,6 +707,42 @@ fn program_words(stage: &str) -> Vec<String> {
         } else {
             match base(first) {
                 "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" => 1,
+                // Wrappers that run their argument: `xargs -n1 prova`,
+                // `npx prova`, `pnpm exec prova`.
+                "xargs" => {
+                    const VALUED: &[&str] = &[
+                        "-I",
+                        "-n",
+                        "-P",
+                        "-L",
+                        "-d",
+                        "-E",
+                        "-s",
+                        "-a",
+                        "-l",
+                        "--max-args",
+                        "--max-procs",
+                        "--delimiter",
+                        "--arg-file",
+                    ];
+                    let mut j = 1;
+                    while j < words.len() && words[j].starts_with('-') {
+                        j += if VALUED.contains(&words[j].as_str()) {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    j
+                }
+                "npx" | "bunx" | "pnpx" | "uvx" => {
+                    1 + words[1..].iter().take_while(|w| w.starts_with('-')).count()
+                }
+                "npm" | "pnpm" | "yarn" | "bun"
+                    if matches!(words.get(1).map(String::as_str), Some("exec" | "dlx" | "x")) =>
+                {
+                    2 + words[2..].iter().take_while(|w| w.starts_with('-')).count()
+                }
                 "sudo" | "time" | "nice" | "nohup" | "command" | "exec" | "builtin" => {
                     1 + words[1..].iter().take_while(|w| w.starts_with('-')).count()
                 }
@@ -375,10 +785,16 @@ fn is_redirection(w: &str) -> bool {
 struct Stage {
     text: String,
     holds_prova: bool,
+    /// A command or process substitution in it runs prova, so prova's
+    /// output becomes this command's arguments or input.
+    consumed: bool,
 }
 
 #[derive(Debug, Default)]
 struct Pipeline {
+    /// Nesting depth: 0 for the line itself, +1 inside a subshell group or
+    /// a substitution (a `cd` there does not leave it).
+    level: usize,
     stages: Vec<Stage>,
     /// Heredoc bodies fed to this pipeline (data, never commands).
     heredoc: String,
@@ -393,6 +809,7 @@ fn parse(code: &str) -> Vec<Pipeline> {
     Parser {
         chars: &chars,
         out: &mut out,
+        level: 0,
     }
     .list(&mut i, None);
     out
@@ -401,9 +818,32 @@ fn parse(code: &str) -> Vec<Pipeline> {
 struct Parser<'a> {
     chars: &'a [char],
     out: &'a mut Vec<Pipeline>,
+    level: usize,
+}
+
+/// Words that open and close a compound command.
+const OPENERS: &[&str] = &["if", "for", "while", "until", "case", "select"];
+const CLOSERS: &[&str] = &["fi", "done", "esac"];
+
+/// The keyword a stage starts with, past `then` / `do` / `else`.
+fn leading_keyword(text: &str) -> Option<String> {
+    shell_words(text).into_iter().find(|w| {
+        !matches!(
+            w.as_str(),
+            "then" | "do" | "else" | "elif" | "!" | "{" | "time"
+        )
+    })
 }
 
 impl Parser<'_> {
+    /// A nested list: a subshell, a substitution.
+    fn nested(&mut self, i: &mut usize, until: char) -> bool {
+        self.level += 1;
+        let holds = self.list(i, Some(until));
+        self.level -= 1;
+        holds
+    }
+
     /// Reads a list until `until` (`)`, `}` or a backquote) or the end;
     /// returns whether any command in it runs prova.
     fn list(&mut self, i: &mut usize, until: Option<char>) -> bool {
@@ -412,6 +852,8 @@ impl Parser<'_> {
         let mut stage = Stage::default();
         let mut pending: Vec<String> = Vec::new();
         let mut any_prova = false;
+        // Per open compound command (`if`, `for`, ...): does it run prova.
+        let mut compound: Vec<bool> = Vec::new();
         let at_word_start = |s: &Stage| s.text.is_empty() || s.text.ends_with(char::is_whitespace);
         let finish_stage = |stage: &mut Stage, pipeline: &mut Pipeline| {
             if !stage.text.trim().is_empty() || stage.holds_prova {
@@ -422,13 +864,29 @@ impl Parser<'_> {
         macro_rules! finish_pipeline {
             () => {{
                 finish_stage(&mut stage, &mut pipeline);
-                if pipeline
-                    .stages
-                    .iter()
-                    .any(|s| s.holds_prova || is_prova(&program_words(&s.text)))
+                // `done | grep`: the loop's output is piped, prova's if
+                // prova ran anywhere in it.
+                if let Some(first) = pipeline.stages.first()
+                    && leading_keyword(&first.text).is_some_and(|k| CLOSERS.contains(&k.as_str()))
+                    && compound.pop().unwrap_or(false)
                 {
-                    any_prova = true;
+                    pipeline.stages[0].holds_prova = true;
                 }
+                for s in &pipeline.stages {
+                    if leading_keyword(&s.text).is_some_and(|k| OPENERS.contains(&k.as_str())) {
+                        compound.push(false);
+                    }
+                }
+                if pipeline.stages.iter().any(|s| {
+                    let w = program_words(&s.text);
+                    s.holds_prova || is_prova(&w) && !prints_a_file(&w)
+                }) {
+                    any_prova = true;
+                    if let Some(top) = compound.last_mut() {
+                        *top = true;
+                    }
+                }
+                pipeline.level = self.level;
                 let done = std::mem::take(&mut pipeline);
                 if !done.stages.is_empty() {
                     self.out.push(done);
@@ -479,6 +937,20 @@ impl Parser<'_> {
                     *i += 1;
                     while *i < c.len() {
                         let q = c[*i];
+                        let n = c.get(*i + 1).copied();
+                        // Substitutions run inside double quotes.
+                        if q == '$' && n == Some('(') && c.get(*i + 2) != Some(&'(') {
+                            *i += 2;
+                            stage.consumed |= self.nested(i, ')');
+                            stage.text.push_str("SUBST");
+                            continue;
+                        }
+                        if q == '`' {
+                            *i += 1;
+                            stage.consumed |= self.nested(i, '`');
+                            stage.text.push_str("SUBST");
+                            continue;
+                        }
                         stage.text.push(q);
                         *i += 1;
                         if q == '\\' && *i < c.len() {
@@ -519,26 +991,28 @@ impl Parser<'_> {
                 }
                 '$' if next == Some('(') => {
                     *i += 2;
-                    self.list(i, Some(')'));
+                    stage.consumed |= self.nested(i, ')');
                     stage.text.push_str("SUBST");
                     continue;
                 }
                 '`' => {
                     *i += 1;
-                    self.list(i, Some('`'));
+                    stage.consumed |= self.nested(i, '`');
                     stage.text.push_str("SUBST");
                     continue;
                 }
                 '<' | '>' if next == Some('(') => {
                     // Process substitution: its output is this stage's input.
                     *i += 2;
-                    stage.holds_prova |= self.list(i, Some(')'));
+                    let holds = self.nested(i, ')');
+                    stage.holds_prova |= holds;
+                    stage.consumed |= holds && ch == '<';
                     stage.text.push_str(" SUBST ");
                     continue;
                 }
                 '(' if stage.text.trim().is_empty() => {
                     *i += 1;
-                    stage.holds_prova |= self.list(i, Some(')'));
+                    stage.holds_prova |= self.nested(i, ')');
                     stage.text.push_str("GROUP ");
                     continue;
                 }
@@ -620,7 +1094,15 @@ impl Parser<'_> {
                     continue;
                 }
                 // Lists end a pipeline; so does a stray closer.
-                '&' | ';' | ')' | '}' | '(' | '{' if ch != '}' || at_word_start(&stage) => {
+                '&' | ';' | ')' | '(' => {
+                    finish_pipeline!();
+                }
+                // `{` and `}` are keywords only as a word of their own
+                // (`xargs -I {}` and `{a,b}` are arguments).
+                '{' | '}'
+                    if at_word_start(&stage)
+                        && next.is_none_or(|n| n.is_whitespace() || n == ';') =>
+                {
                     finish_pipeline!();
                 }
                 _ => stage.text.push(ch),
@@ -634,7 +1116,8 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, Key, check, suite_key};
+    use super::{Block, Key, Where, check, check_in, suite_key};
+    use std::path::Path;
 
     fn suites() -> Vec<(String, Key)> {
         [
@@ -666,7 +1149,12 @@ mod tests {
         assert_eq!(k("go test -count=1 ./..."), "go test");
         assert_eq!(k("cd api && uv run pytest -q"), "uv run pytest");
         assert_eq!(k("pytest -q tests"), "pytest");
-        assert_eq!(k("python -m pytest -x"), "python -m pytest");
+        assert_eq!(k("python -m pytest -x"), "pytest");
+        assert_eq!(k("python3 -m http.server"), "python -m http.server");
+        assert_eq!(k("npm run-script test:integ"), "npm run test:integ");
+        assert_eq!(k("bash ../scripts/t.sh --x"), "../scripts/t.sh");
+        assert_eq!(k("make -C sub test"), "make test");
+        assert_eq!(k("npx vitest run"), "vitest");
         assert_eq!(k("python -u run_tests.py"), "python run_tests.py");
         assert_eq!(k("npm ci && npm test"), "npm test");
         assert_eq!(k("npm run test"), "npm run test");
@@ -763,6 +1251,214 @@ mod tests {
         suite("npm run test -- --watch=false", "js");
         suite("./scripts/ci.sh --all", "ci");
         suite("cargo nextest run -p prova-core", "medium");
+    }
+
+    /// The suites of the RC038 probe's prova.toml.
+    fn probe_suites() -> Vec<(String, Key)> {
+        [
+            "make test",
+            "npm run test:integ",
+            "pytest -q tests",
+            "cargo nextest run --workspace",
+            "./scripts/test.sh --fast",
+        ]
+        .iter()
+        .map(|r| (r.to_string(), suite_key(r)))
+        .collect()
+    }
+
+    #[test]
+    fn guard_blocks_piped_prova_in_the_shapes_the_rc038_probe_found() {
+        let s = suites();
+        let piped = |c: &str| assert_eq!(check(c, &s), Some(Block::Piped), "{c:?}");
+        // Shells with combined short flags.
+        piped("bash -lc \"prova status | head\"");
+        piped("sh -lc 'prova status | head'");
+        piped("bash -l -c 'prova status | head'");
+        piped("bash -ec 'prova status | head'");
+        piped("zsh -xc 'prova status | head'");
+        piped("bash -o pipefail -c 'prova status | head'");
+        piped("bash -c 'prova status' | head");
+        // Substitutions whose output becomes input or arguments.
+        piped("echo $(prova status) | grep x");
+        piped("echo $(prova status)");
+        piped("echo \"$(prova status)\" | grep x");
+        piped("echo `prova status`");
+        piped("grep FAIL <(prova status)");
+        piped("cat <(prova exp status e)");
+        piped("while read l; do echo $l; done < <(prova status)");
+        // Compound commands piped.
+        piped("if true; then prova status; fi | grep x");
+        piped("for i in 1; do prova status; done | grep x");
+        piped("while true; do prova status; break; done | grep x");
+        piped("until false; do prova status; break; done | grep x");
+        piped("case x in x) prova status;; esac | grep x");
+        piped("{ prova status; } | grep x");
+        piped("( prova status ) | grep x");
+        piped("for i in 1; do if true; then prova status; fi; done | grep x");
+        // Wrappers that run prova.
+        piped("xargs -n1 prova status | grep x");
+        piped("xargs -I {} prova status {} | grep x");
+        piped("eval 'prova status | grep x'");
+        piped("eval prova status \\| grep x");
+        piped("script -qc 'prova status' /dev/null | grep x");
+        piped("npx prova status | grep x");
+        piped("npx --yes prova status | grep x");
+        piped("bunx prova status | grep x");
+        piped("uvx prova status | grep x");
+        piped("pnpm exec prova status | grep x");
+        piped("npm exec -- prova status | grep x");
+        // A script fed to a shell on stdin.
+        piped("echo 'prova status | grep x' | bash");
+        piped("printf 'prova status | grep x\\n' | sudo sh");
+        piped("sh <<'EOF'\nprova status | grep x\nEOF\n");
+        piped("bash <<< 'prova status | grep x'");
+        piped("bash -s <<'EOF'\nprova status | grep x\nEOF\n");
+    }
+
+    #[test]
+    fn guard_allows_prova_output_that_is_not_consumed() {
+        let s = suites();
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        // Documented: a plain assignment is a two-step flow the guard
+        // cannot follow (the later use is not tracked).
+        ok("x=$(prova status r)");
+        ok("export RUN=$(prova run unit --detach)");
+        ok("prova wait $(prova run unit --detach)");
+        ok("echo $(prova --version)");
+        ok("for i in 1; do prova status; done");
+        ok("if true; then prova status; fi");
+        ok("bash -lc 'prova status'");
+        ok("xargs -n1 prova status < ids");
+        ok("echo 'prova status | grep x' > notes.txt");
+        ok("echo 'prova status | grep x' | tee notes.txt");
+        ok("cat <<'EOF' | tee notes.txt\nprova status | grep x\nEOF\n");
+        ok("echo 'x' | bash script-that-reads-stdin.sh");
+    }
+
+    #[test]
+    fn guard_blocks_suite_commands_in_the_shapes_the_rc038_probe_found() {
+        let s = probe_suites();
+        let blocked = |c: &str| {
+            assert!(
+                matches!(check(c, &s), Some(Block::Suite { .. })),
+                "{c:?}: {:?}",
+                check(c, &s)
+            )
+        };
+        blocked("make test");
+        blocked("python3 -m pytest -q tests");
+        blocked("python -m pytest tests");
+        blocked("python3.12 -m pytest tests");
+        blocked("npm run-script test:integ");
+        blocked("npm run test:integ");
+        blocked("make -C . test");
+        blocked("make -f Makefile.ci test");
+        blocked("make -j 4 test");
+        blocked("make --directory=. test");
+        blocked("make --directory . test");
+        blocked("scripts/test.sh --fast");
+        blocked("./scripts/test.sh --fast");
+        blocked("bash scripts/test.sh --fast");
+        blocked("sh ./scripts/test.sh --fast");
+        blocked("bash -x scripts/test.sh --fast");
+        blocked("eval \"make test\"");
+        blocked("echo 'make test' | sh");
+        blocked("cat <<'EOF' | sh\nmake test\nEOF\n");
+        blocked("bash -lc 'npm run test:integ'");
+        blocked("sh -ec 'cd x && make test'");
+        blocked("npx pytest -q");
+        blocked("cargo nextest run -p x");
+        blocked("cd sub && make test");
+    }
+
+    #[test]
+    fn guard_allows_listing_and_help_that_run_no_tests() {
+        let s = probe_suites();
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        ok("cargo nextest list");
+        ok("cargo nextest list --workspace");
+        ok("pytest --version");
+        ok("pytest --collect-only -q tests");
+        ok("pytest --co -q");
+        ok("pytest -h");
+        ok("make --help");
+        ok("make -h");
+        ok("cargo nextest run --help");
+        ok("npm run test:integ -- --help");
+        let s = suites();
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        ok("go test -list .");
+        ok("go test -list . ./...");
+        ok("go test --help");
+        ok("npm run test -- --help");
+        let s = vec![
+            ("rs".to_owned(), suite_key("cargo test")),
+            ("js".to_owned(), suite_key("npx vitest run")),
+            ("jest".to_owned(), suite_key("jest")),
+        ];
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        ok("cargo test -- --list");
+        ok("npx vitest list");
+        ok("jest --listTests");
+        assert!(check("cargo test", &s).is_some());
+    }
+
+    #[test]
+    fn guard_scopes_the_suite_rule_to_the_project() {
+        let s = probe_suites();
+        let at = Where {
+            cwd: Path::new("/work/proj"),
+            root: Path::new("/work/proj"),
+        };
+        let verdict = |c: &str| check_in(c, &s, at);
+        let allowed = |c: &str| assert_eq!(verdict(c), None, "{c:?}");
+        let blocked = |c: &str| {
+            assert!(
+                matches!(verdict(c), Some(Block::Suite { .. })),
+                "{c:?}: {:?}",
+                verdict(c)
+            )
+        };
+        allowed("cd /tmp && make test");
+        allowed("cd ../other-repo && make test");
+        allowed("cd /tmp; make test");
+        allowed("cd /tmp\nmake test");
+        allowed("cd /work/other && bash -c 'make test'");
+        allowed("(cd /tmp && make test)");
+        blocked("cd sub && make test");
+        blocked("cd /work/proj/sub && make test");
+        blocked("cd . && make test");
+        blocked("cd /tmp && cd /work/proj && make test");
+        // Conservative where the destination is unknown.
+        blocked("cd && make test");
+        blocked("cd - && make test");
+        blocked("cd $SOMEWHERE && make test");
+        blocked("cd \"$(mktemp -d)\" && make test");
+        // A subshell's cd does not leak out of it.
+        blocked("(cd /tmp && true); make test");
+        // Without location knowledge the rule applies as before.
+        assert!(matches!(
+            check("cd /tmp && make test", &s),
+            Some(Block::Suite { .. })
+        ));
+    }
+
+    #[test]
+    fn guard_blocks_reads_of_every_store_file() {
+        let s = suites();
+        for c in [
+            "sqlite3 $PROVA_HOME/catalog.db .tables",
+            "sqlite3 ~/.local/share/prova/catalog.db 'select * from repos'",
+            "python3 - <<EOF\nimport sqlite3; sqlite3.connect('/x/catalog.db')\nEOF\n",
+            "python3.12 -c \"import sqlite3; sqlite3.connect('prova.db')\"",
+            "bash -lc 'sqlite3 prova.db .tables'",
+            "sqlite3 prova.db-wal .tables",
+        ] {
+            assert_eq!(check(c, &s), Some(Block::Store), "{c:?}");
+        }
+        assert_eq!(check("rg catalog.db docs", &s), None);
+        assert_eq!(check("ls -l $PROVA_HOME/catalog.db", &s), None);
     }
 
     #[test]

@@ -1359,7 +1359,8 @@ fn guard() -> Result<u8> {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let suites: Vec<(String, guard::Key)> = config::load(&config::find_root(&cwd))
+    let root = config::find_root(&cwd);
+    let suites: Vec<(String, guard::Key)> = config::load(&root)
         .map(|c| {
             c.suite
                 .iter()
@@ -1367,7 +1368,14 @@ fn guard() -> Result<u8> {
                 .collect()
         })
         .unwrap_or_default();
-    match guard::check(command, &suites) {
+    match guard::check_in(
+        command,
+        &suites,
+        guard::Where {
+            cwd: &cwd,
+            root: &root,
+        },
+    ) {
         Some(block) => {
             eprintln!("{}", block.message());
             Ok(2)
