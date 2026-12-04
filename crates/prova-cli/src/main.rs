@@ -511,7 +511,8 @@ struct ProtocolChange {
     /// Unmeasured runs per arm first.
     #[arg(long)]
     warmup: Option<u32>,
-    /// Replaces the guardrails (NAME or NAME:higher), repeatable.
+    /// Replaces the guardrails (NAME:lower or NAME:higher; a bare NAME only
+    /// for a cost such as `mem_kb`), repeatable.
     #[arg(long = "guardrail")]
     guardrails: Vec<String>,
     /// Kill a single trial after this long.
@@ -543,8 +544,9 @@ struct ProtocolArgs {
     /// lists them; `wall_ms` is always recorded.
     #[arg(long, default_value = "wall_ms")]
     metric: String,
-    /// Whether lower or higher is better (default lower; a metric named like
-    /// a rate, `*_per_s`, `hz`, `throughput`, must say).
+    /// Whether lower or higher is better. Required unless the metric's name
+    /// says it is a cost (a time, size, allocations, errors: `wall_ms`,
+    /// `*.ns_per_op`, `mem_kb`), which defaults to lower.
     #[arg(long, value_enum)]
     better: Option<BetterArg>,
     /// Unit of the metric, for reports.
@@ -568,7 +570,8 @@ struct ProtocolArgs {
     /// Unmeasured runs per arm first.
     #[arg(long, default_value_t = 1)]
     warmup: u32,
-    /// Metric that must not get worse: NAME or NAME:higher (higher is better).
+    /// Metric that must not get worse: NAME:lower or NAME:higher (a bare NAME
+    /// only for a cost such as `mem_kb`, which is lower).
     #[arg(long = "guardrail")]
     guardrails: Vec<String>,
     /// Kill a single trial after this long.
@@ -1027,12 +1030,10 @@ fn warn_unfrozen_oracle_paths(p: &experiment::Protocol, root: &Path) {
     );
 }
 
-/// A metric named like a rate (`BenchmarkX.mb_per_s`, `countPrimes.hz`,
-/// `throughput`): lower-is-better by default turned a 2x slowdown into
-/// "1.99x better" (RC 0.3.8 candidate 6), so its direction must be said.
-fn looks_like_rate(metric: &str) -> bool {
-    // Words split at separators and at camelCase: `opsPerSec` is `ops per
-    // sec`, `qps_p50` is `qps p50` (RC 0.3.8 candidate 7).
+/// A metric name's words, lowercase, split at separators and at camelCase:
+/// `opsPerSec` is `ops per sec`, `qps_p50` is `qps p50`, `peakMemoryBytes`
+/// is `peak memory bytes` (RC 0.3.8 candidate 7).
+fn metric_words(metric: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut prev_lower = false;
@@ -1053,6 +1054,14 @@ fn looks_like_rate(metric: &str) -> bool {
     if !cur.is_empty() {
         words.push(cur);
     }
+    words
+}
+
+/// A metric named like a rate (`BenchmarkX.mb_per_s`, `countPrimes.hz`,
+/// `throughput`): lower-is-better by default turned a 2x slowdown into
+/// "1.99x better" (RC 0.3.8 candidate 6), so its direction must be said.
+fn looks_like_rate(metric: &str) -> bool {
+    let words = metric_words(metric);
     // A name that ends in a time or size is not a rate, whatever it starts
     // with: `throughput_latency_ms`, `fps_drop_ms` (review of #160).
     const NOT_RATE_END: &[&str] = &[
@@ -1123,8 +1132,134 @@ fn looks_like_rate(metric: &str) -> bool {
         || matches!(words.as_slice(), [w] if w == "rate" || w == "ops")
 }
 
+/// A metric whose name says it is a cost, so that lower is better: a time,
+/// a size, allocations, a latency, errors, misses, retries (`wall_ms`,
+/// `BenchmarkX.ns_per_op`, `mem_kb`, `allocs`, `page_faults`). Any other
+/// name must say its direction: a silent "lower" reversed the verdict of
+/// `cache_hit_rate`, `accuracy` and every rate prova did not recognise
+/// (RC 0.3.8 candidates 6 to 8).
+fn looks_like_cost(metric: &str) -> bool {
+    if looks_like_rate(metric) {
+        return false;
+    }
+    let words = metric_words(metric);
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    const TIME: &[&str] = &[
+        "ns", "us", "ms", "s", "sec", "secs", "second", "seconds", "min", "mins", "minute",
+        "minutes", "hour", "h",
+    ];
+    // `ops_per_ms`, `bytes_per_sec_p99_ms`: something per a time is a rate,
+    // or ambiguous, never a plain cost.
+    if w.windows(2).any(|p| p[0] == "per" && TIME.contains(&p[1])) {
+        return false;
+    }
+    const COST: &[&str] = &[
+        "ns",
+        "us",
+        "ms",
+        "s",
+        "sec",
+        "secs",
+        "seconds",
+        "min",
+        "mins",
+        "minutes",
+        "b",
+        "bytes",
+        "kb",
+        "mb",
+        "gb",
+        "kib",
+        "mib",
+        "gib",
+        "alloc",
+        "allocs",
+        "allocations",
+        "latency",
+        "time",
+        "duration",
+        "elapsed",
+        "size",
+        "rss",
+        "mem",
+        "memory",
+        "heap",
+        "error",
+        "errors",
+        "failure",
+        "failures",
+        "miss",
+        "misses",
+        "retry",
+        "retries",
+        "fault",
+        "faults",
+        "cycles",
+        "instructions",
+        "rtt",
+        "ttfb",
+    ];
+    match w.as_slice() {
+        // `X_per_op` is a cost when what it counts is (`ns_per_op`,
+        // `bytes_per_op`, `allocs_per_op`); a Go `b.ReportMetric(x,
+        // "hits/op")` is not (review of #162).
+        [.., noun, "per", "op"] => COST.contains(noun),
+        [.., last] => COST.contains(last),
+        [] => false,
+    }
+}
+
 #[cfg(test)]
 mod rate_tests {
+    #[test]
+    fn only_costs_default_to_lower() {
+        for m in [
+            "wall_ms",
+            "BenchmarkX.ns_per_op",
+            "BenchmarkX.allocs_per_op",
+            "BenchmarkX.bytes_per_op",
+            "count_primes.time_ns",
+            "mem_kb",
+            "allocs",
+            "transfer_bytes",
+            "latency_ms",
+            "latency_p99_ms",
+            "errors",
+            "peakMemoryBytes",
+            "cache_miss",
+            "page_faults",
+            "heapSize",
+        ] {
+            assert!(super::looks_like_cost(m), "{m}");
+        }
+        // RC 0.3.8 candidate 8: these defaulted to lower is better.
+        for m in [
+            "cache_hit_rate",
+            "success_rate",
+            "accuracy",
+            "recall",
+            "score",
+            "hit_ratio",
+            "goodput",
+            "error_rate",
+            "steps",
+            "t",
+            "ops_per_ms",
+            "events_per_ms",
+            "BenchmarkWork.mb_per_s",
+            "msgs_per_us",
+            "bytes_per_sec_p99_ms",
+            // Review of #162: a Go custom metric counts something per op;
+            // and no suffix match without a word boundary.
+            "BenchmarkX.hits_per_op",
+            "uptime",
+            "lifetime",
+            "admins",
+        ] {
+            assert!(!super::looks_like_cost(m), "{m}");
+        }
+    }
+
     #[test]
     fn rates_are_told_by_their_words() {
         for m in [
@@ -1183,13 +1318,13 @@ fn parse_guardrails(list: &[String]) -> Result<Vec<experiment::Guardrail>> {
                 Some((_, other)) => {
                     bail!("guardrail direction must be higher or lower, got {other:?}")
                 }
-                None if looks_like_rate(g) => {
+                None if looks_like_cost(g) => (g.as_str(), experiment::Better::Lower),
+                None => {
                     return Err(UsageError(format!(
-                        "guardrail {g} looks like a rate, where higher is usually better: write {g}:higher (or {g}:lower)"
+                        "say which way is better for guardrail {g}: write {g}:lower or {g}:higher (prova assumes lower only for a time, a size or a count of cost)"
                     ))
                     .into());
                 }
-                None => (g.as_str(), experiment::Better::Lower),
             };
             Ok(experiment::Guardrail {
                 metric: m.to_owned(),
@@ -1211,14 +1346,14 @@ fn protocol_from(
         unit: a.unit.clone(),
         better: match a.better {
             Some(b) => b.into(),
-            None if looks_like_rate(&a.metric) => {
+            None if looks_like_cost(&a.metric) => experiment::Better::Lower,
+            None => {
                 return Err(UsageError(format!(
-                    "{} looks like a rate, where higher is usually better: pass --better higher (or --better lower if lower is better here)",
+                    "say which way is better for {}: pass --better lower or --better higher (prova assumes lower only for a time, a size or a count of cost)",
                     a.metric
                 ))
                 .into());
             }
-            None => experiment::Better::Lower,
         },
         min_effect: parse_effect(&a.min_effect)?,
         alpha: a.alpha,
