@@ -30,7 +30,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # Above the test step's limit plus a cold build, so that limit fires
+    # first and the log names a hung test.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,8 +43,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       # A step limit, unlike cancelling, keeps the log: a hung test is then
       # named by libtest's "has been running for over 60 seconds". macOS
-      # runners took 380-490 s in December 2026 and hit 8 minutes; 12 stays
-      # under the job's 15.
+      # runners have taken up to about 8 minutes for it.
       - run: cargo test --no-fail-fast
         timeout-minutes: 12
 
