@@ -108,6 +108,9 @@ fn normalize(words: &[String]) -> Vec<String> {
     }
     if is_python(first) {
         *first = "python".to_owned();
+    } else if first.contains('/') && RUNNERS.contains(&base(first)) {
+        // `.venv/bin/pytest` is `pytest`.
+        *first = base(first).to_owned();
     }
     if matches!(base(&w[0]), "npm" | "pnpm" | "yarn" | "bun") {
         for word in w.iter_mut().take(4).skip(1) {
@@ -123,8 +126,19 @@ fn normalize(words: &[String]) -> Vec<String> {
 /// shell running a script file as that script (`bash scripts/test.sh`),
 /// `python -m x` as `x`.
 fn candidates(words: &[String]) -> Vec<Vec<String>> {
-    let w = strip_valued_options(words);
+    let mut w = strip_valued_options(words);
+    let make = matches!(base(&w[0]), "make" | "gmake");
+    if make {
+        // `make V=1 test`: variable assignments are not targets.
+        w.retain(|x| !is_assignment(x));
+    }
     let mut out = vec![normalize(&w)];
+    if make {
+        // `make clean test`: each target alone is a way to run it.
+        for target in w[1..].iter().filter(|x| !is_option(x)) {
+            out.push(normalize(&[w[0].clone(), target.clone()]));
+        }
+    }
     if is_shell(&w[0])
         && let Some(k) = first_operand(&w)
     {
@@ -261,6 +275,10 @@ fn check_depth(cx: &Cx<'_>, command: &str, depth: usize, dir: Option<PathBuf>) -
             {
                 return Some(Block::Piped);
             }
+            // `prova status > >(grep x)`: its output goes into a command.
+            if stage.sinks && (prova && !prints_a_file(&words) || runs_prova(&words, depth)) {
+                return Some(Block::Piped);
+            }
             let Some(program) = words.first() else {
                 continue;
             };
@@ -304,9 +322,10 @@ fn check_depth(cx: &Cx<'_>, command: &str, depth: usize, dir: Option<PathBuf>) -
             {
                 return Some(Block::Store);
             }
+            let effective = effective_dir(&words, dirs[level].clone());
             let outside = cx
                 .root
-                .zip(dirs[level].as_deref())
+                .zip(effective.as_deref())
                 .is_some_and(|(root, d)| !d.starts_with(root));
             if outside || is_listing(&words) {
                 continue;
@@ -333,9 +352,7 @@ const STORE_FILES: &[&str] = &["prova.db", "catalog.db"];
 fn is_listing(words: &[String]) -> bool {
     const FLAGS: &[&str] = &[
         "--help",
-        "-h",
         "--version",
-        "-V",
         "--list",
         "-list",
         "--collect-only",
@@ -344,6 +361,19 @@ fn is_listing(words: &[String]) -> bool {
         "--list-tests",
     ];
     if words.iter().any(|w| FLAGS.contains(&w.as_str())) {
+        return true;
+    }
+    // `-h` alone is help; with other words it may mean something else, and
+    // `-V` is verbose for `ctest` and `mvn` (they run tests).
+    if words.len() == 2 && words[1] == "-h" {
+        return true;
+    }
+    // `make -n` prints the recipes and runs none.
+    if matches!(words.first().map(|w| base(w)), Some("make" | "gmake"))
+        && words
+            .iter()
+            .any(|w| matches!(w.as_str(), "-n" | "--dry-run" | "--just-print" | "--recon"))
+    {
         return true;
     }
     let plain: Vec<&str> = words
@@ -368,6 +398,11 @@ fn changed_dir(words: &[String], current: Option<PathBuf>) -> Option<PathBuf> {
     let arg = words[1..]
         .iter()
         .find(|w| !(w.starts_with('-') && w.len() > 1))?;
+    resolve_dir(arg, current)
+}
+
+/// `arg` as a directory from `current` (lexically; no filesystem access).
+fn resolve_dir(arg: &str, current: Option<PathBuf>) -> Option<PathBuf> {
     if arg == "-" || arg.contains(['$', '`']) || arg.contains("SUBST") {
         return None;
     }
@@ -395,6 +430,45 @@ fn changed_dir(words: &[String], current: Option<PathBuf>) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+/// Where a suite tool runs given its own directory options (`make -C dir`,
+/// `cargo --manifest-path dir/Cargo.toml`, `npm --prefix dir`).
+fn effective_dir(words: &[String], mut dir: Option<PathBuf>) -> Option<PathBuf> {
+    let tool = words.first().map(|w| base(w))?;
+    let (flags, manifest): (&[&str], bool) = match tool {
+        "make" | "gmake" => (&["-C", "--directory"], false),
+        "cargo" => (&["--manifest-path"], true),
+        "npm" | "pnpm" | "yarn" => (&["--prefix", "--cwd", "--dir"], false),
+        _ => return dir,
+    };
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i].clone();
+        let value = if flags.contains(&w.as_str()) {
+            i += 1;
+            words.get(i).cloned()
+        } else if let Some(v) = flags.iter().find_map(|f| w.strip_prefix(&format!("{f}="))) {
+            Some(v.to_owned())
+        } else if tool.ends_with("make") && w.starts_with("-C") && w.len() > 2 {
+            Some(w[2..].to_owned())
+        } else {
+            None
+        };
+        if let Some(v) = value {
+            let target = if manifest {
+                match Path::new(&v).parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.to_string_lossy().into_owned(),
+                    _ => ".".to_owned(),
+                }
+            } else {
+                v
+            };
+            dir = resolve_dir(&target, dir);
+        }
+        i += 1;
+    }
+    dir
 }
 
 fn is_shell(program: &str) -> bool {
@@ -653,16 +727,6 @@ fn suite_key_depth(run: &str, depth: usize) -> Key {
             None => none,
         };
     }
-    if matches!(prog, "uv" | "poetry" | "pipenv" | "pdm" | "hatch")
-        && args.first().is_some_and(|a| a.as_str() == "run")
-    {
-        return key(
-            std::iter::once(prog.to_owned())
-                .chain(args.iter().take(2).map(|s| s.to_string()))
-                .collect(),
-            false,
-        );
-    }
     key(words, false)
 }
 
@@ -709,8 +773,10 @@ fn program_words(stage: &str) -> Vec<String> {
                 "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" => 1,
                 // Wrappers that run their argument: `xargs -n1 prova`,
                 // `npx prova`, `pnpm exec prova`.
-                "xargs" => {
-                    const VALUED: &[&str] = &[
+                "xargs" => skip_opts(
+                    &words,
+                    1,
+                    &[
                         "-I",
                         "-n",
                         "-P",
@@ -724,16 +790,27 @@ fn program_words(stage: &str) -> Vec<String> {
                         "--max-procs",
                         "--delimiter",
                         "--arg-file",
-                    ];
-                    let mut j = 1;
-                    while j < words.len() && words[j].starts_with('-') {
-                        j += if VALUED.contains(&words[j].as_str()) {
-                            2
-                        } else {
-                            1
-                        };
-                    }
-                    j
+                    ],
+                ),
+                // A project's environment runs its argument: `uv run pytest`.
+                "uv" | "poetry" | "pipenv" | "pdm" | "hatch"
+                    if words.get(1).map(String::as_str) == Some("run") =>
+                {
+                    skip_opts(
+                        &words,
+                        2,
+                        &[
+                            "--with",
+                            "-p",
+                            "--python",
+                            "--group",
+                            "--extra",
+                            "--directory",
+                            "--project",
+                            "--env-file",
+                            "--package",
+                        ],
+                    )
                 }
                 "npx" | "bunx" | "pnpx" | "uvx" => {
                     1 + words[1..].iter().take_while(|w| w.starts_with('-')).count()
@@ -743,25 +820,53 @@ fn program_words(stage: &str) -> Vec<String> {
                 {
                     2 + words[2..].iter().take_while(|w| w.starts_with('-')).count()
                 }
-                "sudo" | "time" | "nice" | "nohup" | "command" | "exec" | "builtin" => {
-                    1 + words[1..].iter().take_while(|w| w.starts_with('-')).count()
-                }
+                "sudo" => skip_opts(
+                    &words,
+                    1,
+                    &[
+                        "-u", "-g", "-h", "-p", "-C", "-r", "-t", "-U", "-D", "-R", "-T",
+                    ],
+                ),
+                "time" => skip_opts(&words, 1, &["-f", "-o", "--format", "--output"]),
+                "nice" => skip_opts(&words, 1, &["-n", "--adjustment"]),
+                "nohup" | "command" | "builtin" => skip_opts(&words, 1, &[]),
+                "exec" => skip_opts(&words, 1, &["-a"]),
                 "env" => {
-                    1 + words[1..]
-                        .iter()
-                        .take_while(|w| w.starts_with('-') || is_assignment(w))
-                        .count()
+                    let mut j = 1;
+                    while j < words.len() {
+                        let w = words[j].as_str();
+                        if matches!(w, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                            j += 2;
+                        } else if w.starts_with('-') || is_assignment(w) {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    j
                 }
                 // `timeout [-s SIG] 60 cmd`: options, then the duration.
-                "timeout" | "stdbuf" => {
-                    let opts = words[1..].iter().take_while(|w| w.starts_with('-')).count();
-                    1 + opts + usize::from(base(first) == "timeout")
-                }
+                "timeout" => skip_opts(&words, 1, &["-s", "-k", "--signal", "--kill-after"]) + 1,
+                "stdbuf" => skip_opts(&words, 1, &["-i", "-o", "-e"]),
                 _ => return words,
             }
         };
         words.drain(..skip.min(words.len()));
     }
+}
+
+/// Index of the first word from `start` that is not an option or an
+/// option's value (`valued` take the next word).
+fn skip_opts(words: &[String], start: usize, valued: &[&str]) -> usize {
+    let mut j = start;
+    while j < words.len() && words[j].starts_with('-') {
+        j += if valued.contains(&words[j].as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    j
 }
 
 fn is_assignment(w: &str) -> bool {
@@ -788,6 +893,10 @@ struct Stage {
     /// A command or process substitution in it runs prova, so prova's
     /// output becomes this command's arguments or input.
     consumed: bool,
+    /// Its output goes into a process substitution (`> >(grep x)`).
+    sinks: bool,
+    /// Heredocs opened by this command (indices into the parser's bodies).
+    heredocs: Vec<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -806,19 +915,39 @@ fn parse(code: &str) -> Vec<Pipeline> {
     let chars: Vec<char> = code.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
-    Parser {
+    let mut parser = Parser {
         chars: &chars,
         out: &mut out,
         level: 0,
+        depth: 0,
+        pending: Vec::new(),
+        bodies: Vec::new(),
+    };
+    parser.list(&mut i, None);
+    let bodies = parser.bodies;
+    // A heredoc body belongs to the command that opened it.
+    for pipeline in &mut out {
+        for stage in &pipeline.stages {
+            for &id in &stage.heredocs {
+                pipeline.heredoc.push_str(&bodies[id]);
+            }
+        }
     }
-    .list(&mut i, None);
     out
 }
+
+/// Nesting the parser follows; deeper input is skipped to its closer.
+const MAX_DEPTH: usize = 64;
 
 struct Parser<'a> {
     chars: &'a [char],
     out: &'a mut Vec<Pipeline>,
     level: usize,
+    depth: usize,
+    /// Heredocs opened and not yet read: (id, tag). The body follows the
+    /// next newline, which may be outside the group that opened it.
+    pending: Vec<(usize, String)>,
+    bodies: Vec<String>,
 }
 
 /// Words that open and close a compound command.
@@ -839,8 +968,37 @@ impl Parser<'_> {
     /// A nested list: a subshell, a substitution.
     fn nested(&mut self, i: &mut usize, until: char) -> bool {
         self.level += 1;
-        let holds = self.list(i, Some(until));
+        let holds = self.descend(i, until);
         self.level -= 1;
+        holds
+    }
+
+    /// A list inside a list, past `MAX_DEPTH` skipped to its closer.
+    fn descend(&mut self, i: &mut usize, until: char) -> bool {
+        if self.depth >= MAX_DEPTH {
+            let open = match until {
+                ')' => Some('('),
+                '}' => Some('{'),
+                _ => None,
+            };
+            let mut nest = 0usize;
+            while *i < self.chars.len() {
+                let ch = self.chars[*i];
+                *i += 1;
+                if Some(ch) == open {
+                    nest += 1;
+                } else if ch == until {
+                    if nest == 0 {
+                        break;
+                    }
+                    nest -= 1;
+                }
+            }
+            return false;
+        }
+        self.depth += 1;
+        let holds = self.list(i, Some(until));
+        self.depth -= 1;
         holds
     }
 
@@ -850,7 +1008,6 @@ impl Parser<'_> {
         let c = self.chars;
         let mut pipeline = Pipeline::default();
         let mut stage = Stage::default();
-        let mut pending: Vec<String> = Vec::new();
         let mut any_prova = false;
         // Per open compound command (`if`, `for`, ...): does it run prova.
         let mut compound: Vec<bool> = Vec::new();
@@ -965,6 +1122,7 @@ impl Parser<'_> {
                 '$' if next == Some('(') && c.get(*i + 2) == Some(&'(') => {
                     // Arithmetic `$((1 << 3))`: no commands, no heredoc.
                     let mut depth = 0;
+                    *i += 1;
                     while *i < c.len() {
                         match c[*i] {
                             '(' => depth += 1,
@@ -1003,10 +1161,22 @@ impl Parser<'_> {
                 }
                 '<' | '>' if next == Some('(') => {
                     // Process substitution: its output is this stage's input.
+                    let open = *i;
                     *i += 2;
                     let holds = self.nested(i, ')');
                     stage.holds_prova |= holds;
                     stage.consumed |= holds && ch == '<';
+                    // `prova status > >(grep x)`: stdout goes into a command
+                    // (but `2> >(tee log)` is stderr).
+                    if ch == '>' {
+                        let mut j = open;
+                        while j > 0 && c[j - 1].is_whitespace() {
+                            j -= 1;
+                        }
+                        // `> >(...)`, not `2> >(...)` and not `cmd >(...)`.
+                        stage.sinks |=
+                            j > 0 && c[j - 1] == '>' && !(j > 1 && matches!(c[j - 2], '2'..='9'));
+                    }
                     stage.text.push_str(" SUBST ");
                     continue;
                 }
@@ -1018,7 +1188,7 @@ impl Parser<'_> {
                 }
                 '{' if stage.text.trim().is_empty() && next.is_some_and(char::is_whitespace) => {
                     *i += 1;
-                    stage.holds_prova |= self.list(i, Some('}'));
+                    stage.holds_prova |= self.descend(i, '}');
                     stage.text.push_str("GROUP ");
                     continue;
                 }
@@ -1039,7 +1209,9 @@ impl Parser<'_> {
                         *i += 1;
                     }
                     if !tag.is_empty() {
-                        pending.push(tag);
+                        stage.heredocs.push(self.bodies.len());
+                        self.pending.push((self.bodies.len(), tag));
+                        self.bodies.push(String::new());
                     }
                     continue;
                 }
@@ -1075,7 +1247,7 @@ impl Parser<'_> {
                 '\n' => {
                     *i += 1;
                     // Heredoc bodies follow the line that opened them.
-                    for tag in pending.drain(..) {
+                    for (id, tag) in std::mem::take(&mut self.pending) {
                         while *i < c.len() {
                             let end = c[*i..]
                                 .iter()
@@ -1086,8 +1258,8 @@ impl Parser<'_> {
                             if line.trim() == tag {
                                 break;
                             }
-                            pipeline.heredoc.push_str(&line);
-                            pipeline.heredoc.push('\n');
+                            self.bodies[id].push_str(&line);
+                            self.bodies[id].push('\n');
                         }
                     }
                     finish_pipeline!();
@@ -1147,7 +1319,7 @@ mod tests {
         };
         assert_eq!(k("go test ./..."), "go test");
         assert_eq!(k("go test -count=1 ./..."), "go test");
-        assert_eq!(k("cd api && uv run pytest -q"), "uv run pytest");
+        assert_eq!(k("cd api && uv run pytest -q"), "pytest");
         assert_eq!(k("pytest -q tests"), "pytest");
         assert_eq!(k("python -m pytest -x"), "pytest");
         assert_eq!(k("python3 -m http.server"), "python -m http.server");
@@ -1459,6 +1631,168 @@ mod tests {
         }
         assert_eq!(check("rg catalog.db docs", &s), None);
         assert_eq!(check("ls -l $PROVA_HOME/catalog.db", &s), None);
+    }
+
+    // Review of #150.
+
+    #[test]
+    fn guard_sees_through_environment_wrappers_before_a_runner() {
+        let s = probe_suites();
+        let blocked = |c: &str| {
+            assert!(
+                matches!(check(c, &s), Some(Block::Suite { .. })),
+                "{c:?}: {:?}",
+                check(c, &s)
+            )
+        };
+        blocked("uv run pytest tests");
+        blocked("uv run --with extra pytest tests");
+        blocked("poetry run pytest tests");
+        blocked("uv run python -m pytest tests");
+        blocked(".venv/bin/pytest -q tests");
+        blocked("pipenv run pytest tests");
+        let s = suites();
+        for c in [
+            "uv run python -c \"import sqlite3; sqlite3.connect('.prova/prova.db')\"",
+            "poetry run python -c \"import sqlite3; sqlite3.connect('catalog.db')\"",
+            "uv run sqlite3 prova.db .tables",
+        ] {
+            assert_eq!(check(c, &s), Some(Block::Store), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn guard_finds_make_targets_among_assignments_and_other_targets() {
+        let s = probe_suites();
+        let blocked = |c: &str| {
+            assert!(
+                matches!(check(c, &s), Some(Block::Suite { .. })),
+                "{c:?}: {:?}",
+                check(c, &s)
+            )
+        };
+        blocked("make V=1 test");
+        blocked("make TESTS=foo test");
+        blocked("make clean test");
+        blocked("make test V=1");
+        blocked("make -j4 clean test");
+        assert_eq!(check("make clean", &s), None);
+        assert_eq!(check("make V=1 build", &s), None);
+        assert_eq!(check("make -n test", &s), None);
+        assert_eq!(check("make --dry-run test", &s), None);
+    }
+
+    #[test]
+    fn guard_does_not_take_verbose_for_version_or_help() {
+        let s = vec![
+            ("ct".to_owned(), suite_key("ctest")),
+            ("mvn".to_owned(), suite_key("mvn test")),
+        ];
+        let blocked = |c: &str| {
+            assert!(
+                matches!(check(c, &s), Some(Block::Suite { .. })),
+                "{c:?}: {:?}",
+                check(c, &s)
+            )
+        };
+        blocked("ctest -V");
+        blocked("mvn -V test");
+        blocked("mvn -h test");
+        assert_eq!(check("ctest --version", &s), None);
+        assert_eq!(check("ctest -h", &s), None);
+    }
+
+    #[test]
+    fn a_heredoc_body_belongs_to_the_command_that_opened_it() {
+        let s = probe_suites();
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        ok("{ cat <<'EOF'; } > notes.md\nprova status | grep x\nEOF\n");
+        ok("(cat <<'EOF') > f\nmake test\nEOF\n");
+        ok("cat > notes.md <<'EOF' && python3 scripts/render.py\nsee .prova/prova.db\nEOF\n");
+        ok("echo $(cat <<'EOF'\nmake test\nEOF\n)");
+        // Still read when the opener is the reader.
+        assert_eq!(
+            check(
+                "python3 - <<EOF && true\nconnect('prova.db')\nEOF\n",
+                &suites()
+            ),
+            Some(Block::Store)
+        );
+        assert_eq!(
+            check("cat <<'EOF' | sh\nprova status | grep x\nEOF\n", &suites()),
+            Some(Block::Piped)
+        );
+    }
+
+    #[test]
+    fn guard_resolves_the_directory_options_of_a_suite_tool() {
+        let s = probe_suites();
+        let at = Where {
+            cwd: Path::new("/work/proj"),
+            root: Path::new("/work/proj"),
+        };
+        let verdict = |c: &str| check_in(c, &s, at);
+        for c in [
+            "make -C ../other test",
+            "make --directory=/tmp/x test",
+            "make -C /tmp/x test",
+            "cargo nextest run --manifest-path ../other/Cargo.toml",
+            "npm --prefix ../other run test:integ",
+        ] {
+            assert_eq!(verdict(c), None, "{c:?}");
+        }
+        for c in [
+            "cd /tmp && make -C /work/proj/sub test",
+            "make -C sub test",
+            "make -C . test",
+            "make -C /work/proj test",
+            "cargo nextest run --manifest-path Cargo.toml",
+            "make -C $DIR test",
+        ] {
+            assert!(
+                matches!(verdict(c), Some(Block::Suite { .. })),
+                "{c:?}: {:?}",
+                verdict(c)
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_nested_input_does_not_overflow_the_stack() {
+        let s = suites();
+        let n = 5000;
+        for (open, close) in [("$(", ")"), ("(", ")"), ("{ ", "; }"), ("`", "`")] {
+            let c = format!("{}echo hi{}", open.repeat(n), close.repeat(n));
+            let _ = check(&c, &s);
+        }
+        let c = format!("{}prova status{}", "$(".repeat(n), ")".repeat(n));
+        let _ = check(&c, &s);
+    }
+
+    #[test]
+    fn arithmetic_is_not_a_heredoc() {
+        let s = suites();
+        let piped = |c: &str| assert_eq!(check(c, &s), Some(Block::Piped), "{c:?}");
+        piped("echo $((1 << 3))\nprova status r | grep x");
+        piped("x=$((1 << 3)); y=$((2 << 4))\nprova status r | grep x");
+        piped("echo $(( $(echo 1) << 3 ))\nprova status r | grep x");
+    }
+
+    #[test]
+    fn guard_reads_wrappers_with_valued_options() {
+        let s = suites();
+        let piped = |c: &str| assert_eq!(check(c, &s), Some(Block::Piped), "{c:?}");
+        piped("nice -n 10 prova status | grep x");
+        piped("timeout -s KILL 60 prova status | grep x");
+        piped("timeout -k 5 60 prova status | grep x");
+        piped("sudo -u x prova status | grep x");
+        piped("env -u FOO prova status | grep x");
+        piped("env -C /tmp A=1 prova status | grep x");
+        piped("stdbuf -o L prova status | grep x");
+        piped("prova status > >(grep x)");
+        piped("prova status 1> >(grep x)");
+        assert_eq!(check("prova run unit 2> >(tee log)", &s), None);
+        assert_eq!(check("timeout -s KILL 60 prova run unit", &s), None);
     }
 
     #[test]
