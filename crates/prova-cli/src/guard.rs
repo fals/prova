@@ -112,14 +112,39 @@ fn normalize(words: &[String]) -> Vec<String> {
         // `.venv/bin/pytest` is `pytest`.
         *first = base(first).to_owned();
     }
-    if matches!(base(&w[0]), "npm" | "pnpm" | "yarn" | "bun") {
-        for word in w.iter_mut().take(4).skip(1) {
-            if word == "run-script" {
-                *word = "run".to_owned();
-            }
-        }
-    }
+    js_canonical(&mut w);
     w
+}
+
+/// One spelling for a JavaScript package manager running a script: `npm
+/// t`, `npm run test`, `npm run-script test`, `pnpm test` and `yarn test`
+/// all run the `test` script (RC 0.3.8 candidate 7: each passed the guard
+/// for a suite `npm test`). Options are left where they are.
+fn js_canonical(w: &mut Vec<String>) {
+    if !w
+        .first()
+        .is_some_and(|p| matches!(base(p), "npm" | "pnpm" | "yarn" | "bun"))
+    {
+        return;
+    }
+    w[0] = "npm".to_owned();
+    let Some(i) = (1..w.len()).find(|&i| !is_option(&w[i])) else {
+        return;
+    };
+    match w[i].as_str() {
+        "t" | "tst" => w[i] = "test".to_owned(),
+        "run-script" => w[i] = "run".to_owned(),
+        _ => {}
+    }
+    // `npm run -s test` is `npm -s test` (review of #161): options between
+    // `run` and the script stay, the `run` goes.
+    if w[i] == "run"
+        && (i + 1..w.len())
+            .find(|&j| !is_option(&w[j]))
+            .is_some_and(|j| w[j] == "test")
+    {
+        w.remove(i);
+    }
 }
 
 /// Every reading of a typed command a suite key can match: as typed, a
@@ -194,6 +219,7 @@ fn strip_valued_options(words: &[String]) -> Vec<String> {
             "--dir",
             "--workspace",
             "--filter",
+            "-F",
         ],
         Some("cargo") => &["--manifest-path", "--config", "-C"],
         _ => return words.to_vec(),
@@ -377,6 +403,22 @@ fn is_listing(words: &[String]) -> bool {
                 "-n" | "--dry-run" | "--just-print" | "--recon" | "-q" | "--question"
             )
         })
+    {
+        return true;
+    }
+    // `go test -c` builds the test binary; `go test -run '^$' -bench .`
+    // runs benchmarks and no test (RC 0.3.8 candidate 7: both blocked).
+    // Words after `-args` go to the test binary, not to `go test`.
+    let go: Vec<&String> = words.iter().take_while(|w| *w != "-args").collect();
+    if words.first().map(|w| base(w)) == Some("go")
+        && words.get(1).map(String::as_str) == Some("test")
+        && (go.iter().any(|w| *w == "-c")
+            || go
+                .iter()
+                .any(|w| matches!(w.as_str(), "-run=^$" | "--run=^$"))
+            || go
+                .windows(2)
+                .any(|p| matches!(p[0].as_str(), "-run" | "--run") && p[1] == "^$"))
     {
         return true;
     }
@@ -684,7 +726,7 @@ fn suite_key_depth(run: &str, depth: usize) -> Key {
     let args: Vec<&String> = words[1..].iter().filter(|w| !is_option(w)).collect();
     let key = |words: Vec<String>, exact: bool| Key { words, exact };
     if MULTI.contains(&prog) {
-        return match args.first() {
+        let mut k = match args.first() {
             // `make` alone: only `make` alone is the suite.
             None => key(vec![prog.to_owned()], true),
             Some(a) if RUNS_NEXT.contains(&a.as_str()) => key(
@@ -697,6 +739,8 @@ fn suite_key_depth(run: &str, depth: usize) -> Key {
             ),
             Some(a) => key(vec![prog.to_owned(), a.to_string()], false),
         };
+        js_canonical(&mut k.words);
+        return k;
     }
     if RUNNERS.contains(&base(prog)) {
         return key(vec![prog.to_owned()], false);
@@ -1390,7 +1434,9 @@ mod tests {
         assert_eq!(k("npx vitest run"), "vitest");
         assert_eq!(k("python -u run_tests.py"), "python run_tests.py");
         assert_eq!(k("npm ci && npm test"), "npm test");
-        assert_eq!(k("npm run test"), "npm run test");
+        // One spelling for the `test` script (RC 0.3.8 candidate 7).
+        assert_eq!(k("npm run test"), "npm test");
+        assert_eq!(k("pnpm test"), "npm test");
         assert_eq!(k("bundle exec rspec"), "bundle exec rspec");
         assert_eq!(k("make -j4 test"), "make test");
         assert_eq!(k("make"), "make (exact)");
@@ -1503,6 +1549,53 @@ mod tests {
         .iter()
         .map(|r| (r.to_string(), suite_key(r)))
         .collect()
+    }
+
+    /// RC 0.3.8 candidate 7: `npm t`, `npm run test`, `pnpm test` and
+    /// `yarn test` passed for a suite `npm test`; `go test -c` and a
+    /// benchmark-only `go test -run '^$' -bench .` were blocked.
+    #[test]
+    fn js_aliases_block_and_go_builds_and_benchmarks_pass() {
+        let s: Vec<(String, Key)> = ["npm test", "go test ./..."]
+            .iter()
+            .map(|r| (r.to_string(), suite_key(r)))
+            .collect();
+        let blocked = |c: &str| {
+            assert!(
+                matches!(check(c, &s), Some(Block::Suite { .. })),
+                "{c:?}: {:?}",
+                check(c, &s)
+            )
+        };
+        for c in [
+            "npm test",
+            "npm t",
+            "npm tst",
+            "npm run test",
+            "npm run-script test",
+            "npm run test -- -t foo",
+            "npm run -s test",
+            "pnpm run --silent test",
+            "pnpm -F a test",
+            "go test ./... -args -c",
+            "pnpm test",
+            "yarn test",
+            "go test ./...",
+            "go test -run TestX ./...",
+        ] {
+            blocked(c);
+        }
+        for c in [
+            "npm run build",
+            "npm run test:e2e",
+            "pnpm install",
+            "go test -c -o /dev/null ./...",
+            "go test -run '^$' -bench . ./...",
+            "go test -run=^$ -bench . ./...",
+            "go vet ./...",
+        ] {
+            assert_eq!(check(c, &s), None, "{c:?}");
+        }
     }
 
     #[test]

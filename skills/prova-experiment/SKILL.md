@@ -227,7 +227,7 @@ its samples, and the decisions and best resets. It is the evidence to
 attach to a report, not a view to script over. It only reads, so it is
 safe while a comparison runs, and says `"partial": true` then.
 `prova exp protocol` is not a read: it changes the protocol and is refused
-after the first trial.
+after the first trial. A new `--metric` needs its own `--better`.
 
 Before reporting: `prova exp revalidate <name>` runs the best against the
 original baseline with fresh trials. `prova exp status <name>` shows the

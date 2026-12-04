@@ -1031,33 +1031,102 @@ fn warn_unfrozen_oracle_paths(p: &experiment::Protocol, root: &Path) {
 /// `throughput`): lower-is-better by default turned a 2x slowdown into
 /// "1.99x better" (RC 0.3.8 candidate 6), so its direction must be said.
 fn looks_like_rate(metric: &str) -> bool {
-    let m = metric.to_ascii_lowercase();
-    // The last word decides: `throughput_latency_ms` is a time (review of
-    // #160), `ops_per_s` and `BenchmarkX.hz` are rates.
-    let last = m
-        .rsplit(|c: char| !c.is_ascii_alphanumeric())
-        .next()
-        .unwrap_or("");
-    ["per_s", "per_sec", "per_second", "/s"]
-        .iter()
-        .any(|end| m.ends_with(end))
-        || [
-            "hz",
-            "qps",
-            "rps",
-            "fps",
-            "iops",
-            "mbps",
-            "gbps",
-            "throughput",
-        ]
-        .contains(&last)
+    // Words split at separators and at camelCase: `opsPerSec` is `ops per
+    // sec`, `qps_p50` is `qps p50` (RC 0.3.8 candidate 7).
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in metric.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    // A name that ends in a time or size is not a rate, whatever it starts
+    // with: `throughput_latency_ms`, `fps_drop_ms` (review of #160).
+    const NOT_RATE_END: &[&str] = &[
+        "ns", "us", "ms", "s", "sec", "seconds", "min", "b", "bytes", "kb", "mb", "gb", "kib",
+        "mib", "gib", "op", "count", "total",
+    ];
+    let time = |w: &str| matches!(w, "s" | "sec" | "second" | "min" | "minute");
+    let n = words.len();
+    // Ends in a rate: `mb_per_s`, `ops_s`, `req_s`, `.../s` (review of #161:
+    // `ops_s` ended in `s`, a time, and passed).
+    if metric.ends_with("/s")
+        || (n >= 2 && words[n - 2] == "per" && time(&words[n - 1]))
+        || (n >= 2
+            && words[n - 1] == "s"
+            && matches!(
+                words[n - 2].as_str(),
+                "ops"
+                    | "op"
+                    | "req"
+                    | "reqs"
+                    | "requests"
+                    | "mb"
+                    | "kb"
+                    | "gb"
+                    | "bytes"
+                    | "items"
+                    | "msgs"
+                    | "events"
+            ))
+    {
+        return true;
+    }
+    if words
+        .last()
+        .is_some_and(|w| NOT_RATE_END.contains(&w.as_str()))
+    {
+        return false;
+    }
+    // Lower is wrong for these whatever their place: a forced `--better`
+    // costs a word, a wrong default reverses a verdict.
+    const RATE: &[&str] = &[
+        "hz",
+        "khz",
+        "mhz",
+        "ghz",
+        "qps",
+        "rps",
+        "tps",
+        "fps",
+        "pps",
+        "rpm",
+        "tpm",
+        "qph",
+        "iops",
+        "mops",
+        "kops",
+        "bps",
+        "kbps",
+        "mbps",
+        "gbps",
+        "throughput",
+        "persec",
+    ];
+    // `rate` and `ops` alone are rates; in `error_rate` or `io_ops` they are
+    // a failure share or a count (review of #161).
+    words.windows(2).any(|p| p[0] == "per" && time(&p[1]))
+        || words.iter().any(|w| RATE.contains(&w.as_str()))
+        || matches!(words.as_slice(), [w] if w == "rate" || w == "ops")
 }
 
 #[cfg(test)]
 mod rate_tests {
     #[test]
-    fn rates_are_told_by_their_last_word() {
+    fn rates_are_told_by_their_words() {
         for m in [
             "BenchmarkWork.mb_per_s",
             "PrimesBench.countPrimes.ops_per_s",
@@ -1065,6 +1134,21 @@ mod rate_tests {
             "throughput",
             "api.qps",
             "disk_iops",
+            // RC 0.3.8 candidate 7: these defaulted to lower is better.
+            "rate",
+            "ops",
+            "OPS",
+            "tps",
+            "qps_p50",
+            "throughput_avg",
+            "opsPerSec",
+            "reqPerSec",
+            "ops-per-sec",
+            "req_per_min",
+            "BenchmarkW.MHz",
+            "ops_s",
+            "req_s",
+            "mops",
         ] {
             assert!(super::looks_like_rate(m), "{m}");
         }
@@ -1072,8 +1156,18 @@ mod rate_tests {
             "wall_ms",
             "throughput_latency_ms",
             "BenchmarkX.ns_per_op",
+            "BenchmarkX.allocs_per_op",
             "errors",
             "steps",
+            "latency_p99_ms",
+            "requests_total",
+            "fps_drop_ms",
+            "count_primes.time_ns",
+            // Review of #161: a failure share and counts, lower is better.
+            "error_rate",
+            "miss_rate",
+            "io_ops",
+            "bytes_per_sec_p99_ms",
         ] {
             assert!(!super::looks_like_rate(m), "{m}");
         }
@@ -2106,14 +2200,20 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
         }
         ExpCmd::Protocol { name, change: c } => {
             let mut p = experiment::get(&store, &name)?.protocol;
-            // A new metric named like a rate must say its direction, as in
-            // `exp new` (review of #160).
+            // A new metric must say its direction: the old one's would be
+            // kept silently (RC 0.3.8 candidate 7: latency_ms judged with
+            // ops_per_s's "higher is better", the verdict reversed).
             if let Some(v) = &c.metric
+                && *v != p.metric
                 && c.better.is_none()
-                && looks_like_rate(v)
             {
                 return Err(UsageError(format!(
-                    "{v} looks like a rate, where higher is usually better: pass --better higher (or --better lower if lower is better here)"
+                    "the protocol's metric changes from {} ({} is better) to {v}: pass --better lower or --better higher for it",
+                    p.metric,
+                    match p.better {
+                        experiment::Better::Lower => "lower",
+                        experiment::Better::Higher => "higher",
+                    }
                 ))
                 .into());
             }
