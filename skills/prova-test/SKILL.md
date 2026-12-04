@@ -30,7 +30,12 @@ needs attention.
    `next:` command; filtering drops exactly those, so an unverified pass or
    the command to continue goes unseen. Need one thing? Ask prova for it:
    `prova status <run>`, `prova output <run> --tail N`,
-   `prova history <test>`. If your tool calls are shorter than 9 minutes, pass
+   `prova history <test>`. Do not script over `--json` either: read it
+   whole. A view you need is missing? Say so (a prova bug); do not build it
+   with a script. In Claude Code, `prova init` installs a `prova guard`
+   hook that blocks prova output piped into other commands, reads of
+   `prova.db`, and a `prova.toml` suite's command run without prova; its
+   message names the command to use. If your tool calls are shorter than 9 minutes, pass
    `--max-wait`. While it waits, prova prints each new failure as it happens on stderr; a
    person at a terminal also sees a live line (elapsed time, counts, the
    running test or the command's last output), and a log gets one line

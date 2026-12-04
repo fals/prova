@@ -97,7 +97,8 @@ minimum of five trials each. Keep `--trials 5` for them; more adds nothing.
 <edit code>
 prova exp candidate <name> --label <idea>   # records the working tree
 prova exp run <name> --detach
-prova exp wait <name> --max-wait 30s
+prova exp wait <name> --max-wait 30s       # short while running; full report at the end
+prova exp trials <name> --since <seq>      # the trials that finished since you last looked
 ```
 
 `prova exp candidate` snapshots the working tree (a commit under
@@ -160,23 +161,50 @@ read the candidate's diff before reporting a win, large or not.
 
 ## Reading the evidence
 
-Everything about an experiment is readable through prova; never query
-`prova.db` or parse the text output.
+Everything about an experiment is readable through prova, in the views
+below. Read them whole: never query `prova.db`, filter the text with
+`grep` or `sed`, or write scripts over the JSON. A view you need is
+missing? Say so (a prova bug) rather than script around it.
 
 ```sh
-prova exp status <name> --json          protocol, hash, best, latest comparison with its statistics, decisions
-prova exp status <name> --comparison <id> --json     an older comparison (ids are in the decisions)
-prova exp wait <name> --max-wait 1h     wait for the running comparison; exit 5 = still running
-prova exp log <name> [<trial>|oracle-candidate] [--comparison <id>]    kept logs of what failed
-prova exp export <name> [--comparison <id>] [--output FILE]    every trial and sample, JSON
+prova exp status <name>                 the best, the latest comparison, every metric, the decisions
+prova exp trials <name> --since <seq>   trials after <seq>: what is new since the last look
+prova exp list                          every experiment: best, latest verdict or state, primary change
+prova exp wait <name> --max-wait 1h     wait; while running it prints only the state and next:
+prova exp log <name> [<trial>|oracle-candidate] [--comparison <id>]   kept logs of what failed
+prova exp status <name> --comparison <id>    an older comparison (ids are in the decisions)
 ```
 
-`exp export` prints `prova.exp-export.v1` (schema `schemas/exp-export.v1.json`
-in the repository): the frozen protocol, each comparison with its full
-verdict, every trial (arm, warmup or scored, complete or failed, exit code,
-machine fingerprint, times) with its samples (metric, value, unit), the
-decisions and best resets. It only reads, so it is safe while a comparison
-runs, and says `"partial": true` then. Attach it to a report.
+`exp status` has a table of every metric the workload printed: its role
+(primary, guardrail, secondary), n per arm, both medians, and the change of
+medians. Warmups and failed trials are left out and counted. Running,
+cancelled and failed comparisons show the same table, labelled
+descriptive: p and the interval come only with the verdict, so no one
+stops early on a lucky p. A decided comparison adds the test of each
+metric. Secondary metrics get a raw p, marked "not in the verdict".
+
+For fields, `--json` on `exp status`, `exp wait`, `exp trials` and `exp
+list`. `exp status --json` is `prova.exp-status.v1` (schema
+`schemas/exp-status.v1.json`):
+
+- `comparison.metrics[]`: `metric`, `unit`, `role`, `n_baseline`,
+  `n_candidate`, `baseline_median`, `candidate_median`, `*_mad`, `change`,
+  and `test` (`p`, `p_adjusted`, `change_ci`, `in_verdict`), which is null
+  until decided;
+- `comparison.left_out`: `warmup`, `failed`;
+- `comparison.result`: the verdict's own statistics;
+- `decisions[]`: `comparison`, `candidate`, `decision`, `reason`.
+
+`exp trials --json` gives trials as `exp export` has them: `seq`, `arm`,
+`warmup`, `state`, `exit_code`, `samples[]` with `metric`, `value` and
+`unit`.
+
+`prova exp export <name> [--comparison <id>] [--output FILE]` prints
+`prova.exp-export.v1` (schema `schemas/exp-export.v1.json`). It holds the
+frozen protocol, each comparison with its full verdict, every trial with
+its samples, and the decisions and best resets. It is the evidence to
+attach to a report, not a view to script over. It only reads, so it is
+safe while a comparison runs, and says `"partial": true` then.
 `prova exp protocol` is not a read: it changes the protocol and is refused
 after the first trial.
 

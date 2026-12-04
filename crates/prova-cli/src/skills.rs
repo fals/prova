@@ -112,8 +112,13 @@ Do not run test commands directly or wrap them in timeouts.
 - Suites are in `prova.toml`; no `prova.toml` yet? Start with skill
   `prova-adopt`. History lives in the prova home (`PROVA_HOME`, default
   `~/.local/share/prova`), shared by all clones and worktrees.
-- Read prova's output whole; never filter it with grep, head or tail: it is
-  short and ends with warnings and the `next:` command.
+- Read prova's output whole; never filter it with grep, head or tail, or
+  script over its JSON: it is short and ends with warnings and the `next:`
+  command. Experiments: `prova exp status` (every metric), `prova exp
+  trials --since N`, `prova exp list`. A missing view is a prova bug to
+  report, not a script to write. In Claude Code, the `prova guard` hook
+  that `prova init` installs blocks filtered output and suite commands run
+  without prova.
 - The skills are in `.agents/skills/<name>/SKILL.md` (also `.claude/skills/`):
   read the one named above when its task comes up.
 <!-- prova:end -->
