@@ -936,6 +936,27 @@ fn parse(code: &str) -> Vec<Pipeline> {
     out
 }
 
+/// Where the `((`...`))` arithmetic command starting at `at` ends (after
+/// its `))`), or `None` when the parentheses close some other way.
+fn arithmetic_end(c: &[char], at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = at;
+    while i < c.len() {
+        match c[i] {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i > at + 1 && c[i - 1] == ')').then_some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Nesting the parser follows; deeper input is skipped to its closer.
 const MAX_DEPTH: usize = 64;
 
@@ -1180,6 +1201,16 @@ impl Parser<'_> {
                     stage.text.push_str(" SUBST ");
                     continue;
                 }
+                '(' if stage.text.trim().is_empty()
+                    && next == Some('(')
+                    && arithmetic_end(c, *i).is_some() =>
+                {
+                    // An arithmetic command `(( n = 1 << 2 ))`: no commands,
+                    // no heredoc.
+                    *i = arithmetic_end(c, *i).unwrap_or(c.len());
+                    stage.text.push_str("true ");
+                    continue;
+                }
                 '(' if stage.text.trim().is_empty() => {
                     *i += 1;
                     stage.holds_prova |= self.nested(i, ')');
@@ -1194,19 +1225,35 @@ impl Parser<'_> {
                 }
                 '<' if next == Some('<') && c.get(*i + 2) != Some(&'<') => {
                     *i += 2;
-                    while *i < c.len() && matches!(c[*i], '-' | '~' | ' ' | '\t') {
+                    if c.get(*i) == Some(&'-') {
                         *i += 1;
                     }
-                    while *i < c.len() && matches!(c[*i], '\'' | '"' | '\\') {
+                    while *i < c.len() && matches!(c[*i], ' ' | '\t') {
                         *i += 1;
                     }
+                    // The delimiter as bash reads it: quoted parts hold any
+                    // character, the rest runs to a metacharacter.
                     let mut tag = String::new();
-                    while *i < c.len() && (c[*i].is_ascii_alphanumeric() || c[*i] == '_') {
-                        tag.push(c[*i]);
-                        *i += 1;
-                    }
-                    while *i < c.len() && matches!(c[*i], '\'' | '"') {
-                        *i += 1;
+                    while *i < c.len() {
+                        let d = c[*i];
+                        if d == '\'' || d == '"' {
+                            *i += 1;
+                            while *i < c.len() && c[*i] != d {
+                                tag.push(c[*i]);
+                                *i += 1;
+                            }
+                            *i += 1;
+                        } else if d == '\\' {
+                            if let Some(&n) = c.get(*i + 1) {
+                                tag.push(n);
+                            }
+                            *i += 2;
+                        } else if d.is_whitespace() || ";|&<>()".contains(d) {
+                            break;
+                        } else {
+                            tag.push(d);
+                            *i += 1;
+                        }
                     }
                     if !tag.is_empty() {
                         stage.heredocs.push(self.bodies.len());
@@ -1793,6 +1840,36 @@ mod tests {
         piped("prova status 1> >(grep x)");
         assert_eq!(check("prova run unit 2> >(tee log)", &s), None);
         assert_eq!(check("timeout -s KILL 60 prova run unit", &s), None);
+    }
+
+    #[test]
+    fn arithmetic_commands_and_odd_heredoc_tags_hide_nothing() {
+        let s = probe_suites();
+        let piped = |c: &str| assert_eq!(check(c, &s), Some(Block::Piped), "{c:?}");
+        piped("(( n = 1 << 2 ))\nprova status | grep x");
+        piped("((n=1<<2))\nprova status | grep x");
+        piped("cat <<'END-OF-MSG'\nbody\nEND-OF-MSG\nprova status | grep x");
+        piped("cat <<END-OF-MSG\nbody\nEND-OF-MSG\nprova status | grep x");
+        piped("cat <<\"A.B\"\nbody\nA.B\nprova status | grep x");
+        piped("cat <<-'E-1'\n\tbody\n\tE-1\nprova status | grep x");
+        assert!(matches!(
+            check("(( n = 1 << 2 ))\nmake test", &s),
+            Some(Block::Suite { .. })
+        ));
+        assert!(matches!(
+            check("cat <<'END-OF-MSG'\nx\nEND-OF-MSG\nmake test", &s),
+            Some(Block::Suite { .. })
+        ));
+        // The body is still data.
+        assert_eq!(
+            check(
+                "cat <<'END-OF-MSG'\nprova status | grep x\nEND-OF-MSG\n",
+                &s
+            ),
+            None
+        );
+        // A subshell that is not arithmetic is still a group.
+        piped("((prova status) | grep x)");
     }
 
     #[test]

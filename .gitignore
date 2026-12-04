@@ -3,3 +3,5 @@
 .claude/settings.local.json
 .prova/
 .claude/worktrees/
+core
+core.[0-9]*
