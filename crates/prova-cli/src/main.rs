@@ -543,8 +543,9 @@ struct ProtocolArgs {
     /// lists them; `wall_ms` is always recorded.
     #[arg(long, default_value = "wall_ms")]
     metric: String,
-    /// Whether lower or higher is better (default lower; a metric named like
-    /// a rate, `*_per_s`, `hz`, `throughput`, must say).
+    /// Whether lower or higher is better. Required unless the metric's name
+    /// says it is a cost (a time, size, allocations, errors: `wall_ms`,
+    /// `*.ns_per_op`, `mem_kb`), which defaults to lower.
     #[arg(long, value_enum)]
     better: Option<BetterArg>,
     /// Unit of the metric, for reports.
@@ -1123,8 +1124,118 @@ fn looks_like_rate(metric: &str) -> bool {
         || matches!(words.as_slice(), [w] if w == "rate" || w == "ops")
 }
 
+/// A metric whose name says it is a cost, so that lower is better: a time,
+/// a size, allocations, a latency, errors, misses, retries (`wall_ms`,
+/// `BenchmarkX.ns_per_op`, `mem_kb`, `allocs`, `error_count`). Any other
+/// name must say its direction: a silent "lower" reversed the verdict of
+/// `cache_hit_rate`, `accuracy` and every rate prova did not recognise
+/// (RC 0.3.8 candidates 6 to 8).
+fn looks_like_cost(metric: &str) -> bool {
+    if looks_like_rate(metric) {
+        return false;
+    }
+    let lower = metric.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    // `ops_per_ms`, `bytes_per_sec_p99_ms`: something per a time is a rate,
+    // or ambiguous, never a plain cost.
+    if words.windows(2).any(|p| {
+        p[0] == "per"
+            && matches!(
+                p[1],
+                "ns" | "us" | "ms" | "s" | "sec" | "second" | "min" | "minute" | "hour" | "h"
+            )
+    }) {
+        return false;
+    }
+    const COST: &[&str] = &[
+        "ns",
+        "us",
+        "ms",
+        "s",
+        "sec",
+        "secs",
+        "seconds",
+        "min",
+        "mins",
+        "minutes",
+        "b",
+        "bytes",
+        "kb",
+        "mb",
+        "gb",
+        "kib",
+        "mib",
+        "gib",
+        "op",
+        "alloc",
+        "allocs",
+        "allocations",
+        "latency",
+        "time",
+        "duration",
+        "elapsed",
+        "size",
+        "rss",
+        "mem",
+        "memory",
+        "error",
+        "errors",
+        "failures",
+        "misses",
+        "retries",
+        "cycles",
+        "instructions",
+    ];
+    words.last().is_some_and(|w| COST.contains(w))
+        // camelCase names (`peakMemoryBytes`): the end of the name.
+        || COST.iter().any(|c| c.len() > 2 && lower.ends_with(c) && !lower.ends_with("rate"))
+}
+
 #[cfg(test)]
 mod rate_tests {
+    #[test]
+    fn only_costs_default_to_lower() {
+        for m in [
+            "wall_ms",
+            "BenchmarkX.ns_per_op",
+            "BenchmarkX.allocs_per_op",
+            "BenchmarkX.bytes_per_op",
+            "count_primes.time_ns",
+            "mem_kb",
+            "allocs",
+            "transfer_bytes",
+            "latency_ms",
+            "latency_p99_ms",
+            "errors",
+            "peakMemoryBytes",
+        ] {
+            assert!(super::looks_like_cost(m), "{m}");
+        }
+        // RC 0.3.8 candidate 8: these defaulted to lower is better.
+        for m in [
+            "cache_hit_rate",
+            "success_rate",
+            "accuracy",
+            "recall",
+            "score",
+            "hit_ratio",
+            "goodput",
+            "error_rate",
+            "steps",
+            "t",
+            "ops_per_ms",
+            "events_per_ms",
+            "BenchmarkWork.mb_per_s",
+            "msgs_per_us",
+            "bytes_per_sec_p99_ms",
+        ] {
+            assert!(!super::looks_like_cost(m), "{m}");
+        }
+    }
+
     #[test]
     fn rates_are_told_by_their_words() {
         for m in [
@@ -1183,13 +1294,13 @@ fn parse_guardrails(list: &[String]) -> Result<Vec<experiment::Guardrail>> {
                 Some((_, other)) => {
                     bail!("guardrail direction must be higher or lower, got {other:?}")
                 }
-                None if looks_like_rate(g) => {
+                None if looks_like_cost(g) => (g.as_str(), experiment::Better::Lower),
+                None => {
                     return Err(UsageError(format!(
-                        "guardrail {g} looks like a rate, where higher is usually better: write {g}:higher (or {g}:lower)"
+                        "say which way is better for guardrail {g}: write {g}:lower or {g}:higher (prova assumes lower only for a time, a size or a count of cost)"
                     ))
                     .into());
                 }
-                None => (g.as_str(), experiment::Better::Lower),
             };
             Ok(experiment::Guardrail {
                 metric: m.to_owned(),
@@ -1211,14 +1322,14 @@ fn protocol_from(
         unit: a.unit.clone(),
         better: match a.better {
             Some(b) => b.into(),
-            None if looks_like_rate(&a.metric) => {
+            None if looks_like_cost(&a.metric) => experiment::Better::Lower,
+            None => {
                 return Err(UsageError(format!(
-                    "{} looks like a rate, where higher is usually better: pass --better higher (or --better lower if lower is better here)",
+                    "say which way is better for {}: pass --better lower or --better higher (prova assumes lower only for a time, a size or a count of cost)",
                     a.metric
                 ))
                 .into());
             }
-            None => experiment::Better::Lower,
         },
         min_effect: parse_effect(&a.min_effect)?,
         alpha: a.alpha,

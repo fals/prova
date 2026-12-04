@@ -652,7 +652,11 @@ fn a_rate_must_say_which_way_is_better() {
         ],
     );
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
-    assert!(text(&o).contains("looks like a rate"), "{}", text(&o));
+    assert!(
+        text(&o).contains("say which way is better for BenchmarkWork.mb_per_s"),
+        "{}",
+        text(&o)
+    );
     let o = prova(
         &d,
         &[
@@ -668,7 +672,11 @@ fn a_rate_must_say_which_way_is_better() {
         ],
     );
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
-    assert!(text(&o).contains("throughput:higher"), "{}", text(&o));
+    assert!(
+        text(&o).contains("throughput:lower or throughput:higher"),
+        "{}",
+        text(&o)
+    );
     let o = prova(
         &d,
         &[
@@ -810,4 +818,52 @@ fn a_rate_counted_lower_is_better_gets_a_caveat() {
         ),
         "{out}"
     );
+}
+
+/// RC 0.3.8 candidate 8: `--metric cache_hit_rate` (and a guardrail
+/// `success_rate`) defaulted to lower is better, and a cache shrunk to 5
+/// entries was accepted. Only a name that says it is a cost defaults to
+/// lower; any other must say its direction.
+#[test]
+fn a_metric_that_is_not_a_cost_must_say_which_way_is_better() {
+    let d = repo("direction", "0.01");
+    for (args, want) in [
+        (
+            vec!["--metric", "cache_hit_rate"],
+            "say which way is better for cache_hit_rate",
+        ),
+        (
+            vec!["--metric", "accuracy"],
+            "say which way is better for accuracy",
+        ),
+        (
+            vec!["--guardrail", "success_rate"],
+            "success_rate:lower or success_rate:higher",
+        ),
+    ] {
+        let mut a = vec!["exp", "new", "e", "--hypothesis", "h"];
+        a.extend(args);
+        a.extend(["--", "./work.sh"]);
+        let o = prova(&d, &a);
+        assert_eq!(o.status.code(), Some(2), "{a:?}: {}", text(&o));
+        assert!(text(&o).contains(want), "{}", text(&o));
+    }
+    // A cost keeps its default.
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "transfer_bytes",
+            "--guardrail",
+            "mem_kb",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
 }
