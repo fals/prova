@@ -70,3 +70,22 @@ fn go_no_tests_to_run_is_not_called_quiet_output() {
     assert_eq!(code, Some(0), "{v}");
     assert!(v["notes"].to_string().contains("without -v"), "{v}");
 }
+
+/// Item 4: a libtest panic is the failing test's own output. Capture (rustc
+/// 1.95, `rustc --test` of a two-test lib run directly, exit 101): the
+/// panic line names the test that failed. Under exit 0 (a swallowed
+/// failure) the run says the failure was reported; it must not also call
+/// that same panic "an error outside any failing test".
+#[test]
+fn a_libtest_panic_belongs_to_its_failing_test() {
+    let d = workspace("libtestpanic");
+    let (code, v) = run_sh(
+        &d,
+        &format!("cat {}; exit 0", fixture("libtest-failing-panic.txt")),
+    );
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["outcome"], "passed", "{v}");
+    let all = v.to_string();
+    assert!(all.contains("divides_by_zero_is_five"), "{all}");
+    assert!(!all.contains("outside any failing test"), "{all}");
+}

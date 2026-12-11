@@ -2104,7 +2104,22 @@ fn observe_child(
         // A retried test's panic on its first try is its own (round 16:
         // a nextest retry that passed was "an error outside any failing
         // test").
-        let own_crashes: Vec<String> = rerun_all.clone();
+        // So is the panic of a test that failed and stayed failed (a failure
+        // an exit 0 hid): it is that test's own output, not an error
+        // outside any test (#176).
+        let mut own_crashes: Vec<String> = rerun_all.clone();
+        {
+            let mut stmt = store.conn().prepare(
+                "SELECT DISTINCT t.display FROM attempts a JOIN tests t ON t.id = a.test_id
+                  WHERE a.run_id = ?1 AND a.outcome IN ('failed','errored')",
+            )?;
+            for d in stmt.query_map(rusqlite::params![run], |r| r.get::<_, String>(0))? {
+                let d = d?;
+                if !own_crashes.contains(&d) {
+                    own_crashes.push(d);
+                }
+            }
+        }
         if let Some((line, text)) = unexplained_crash(
             store,
             run,
