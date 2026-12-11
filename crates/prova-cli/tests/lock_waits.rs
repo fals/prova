@@ -369,3 +369,54 @@ fn lockwait_one_arm_far_noisier_than_the_other_is_a_caveat_without_history() {
     assert!(said.contains("candidate arm"), "{said}");
     assert!(said.contains("prova exp revalidate e"), "{said}");
 }
+
+#[test]
+fn lockwait_a_batch_treats_a_waiting_suite_as_still_running_and_goes_on_when_released() {
+    // Medium: a batch, a real supervisor and a real lock holder together.
+    let toml = format!(
+        "{}\n[suite.ok2]\nrun = \"true\"\nexpect_tests = false\n",
+        suite("")
+    );
+    let d = workspace("batch", &toml);
+    let holder = hold(&d.join("lock"));
+    let o = prova(
+        &d,
+        &[
+            "run",
+            "locked",
+            "ok2",
+            "--until",
+            "done",
+            "--max-wait",
+            "4s",
+        ],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    // Past the 1 s stall budget: not a stall (exit 3), the suite is still running.
+    assert_eq!(o.status.code(), Some(5), "{text}");
+    let l: Vec<&str> = text.lines().collect();
+    assert!(
+        l.iter()
+            .any(|x| x.starts_with("WAITING") && x.contains("suite locked")),
+        "{text}"
+    );
+    assert!(!text.contains("STALLED"), "{text}");
+    assert!(l.contains(&"not run: ok2"), "{text}");
+    let batch = l[0]
+        .split_whitespace()
+        .find(|w| w.starts_with("b-"))
+        .unwrap()
+        .to_owned();
+    assert!(batch.starts_with("b-"), "{text}");
+    assert_eq!(
+        l.last().unwrap(),
+        &format!("next: prova wait {batch}"),
+        "{text}"
+    );
+    // Released: the one printed command waits for the suite, then runs the rest.
+    drop(holder);
+    let w = prova(&d, &["wait", &batch, "--max-wait", "60s"]);
+    let t = String::from_utf8_lossy(&w.stdout).into_owned();
+    assert!(t.contains("suite ok2  run "), "{t}");
+    assert!(t.contains("suite locked  run "), "{t}");
+}
