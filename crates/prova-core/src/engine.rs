@@ -4382,26 +4382,71 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
     // At most this many recent passes are checked for one: each check
     // reads a test's flake history.
     const CHECKED_PASSES: usize = 20;
-    let mut last_passed = None;
-    let mut flaky_passes = std::collections::BTreeSet::new();
-    for r in prev
-        .iter()
-        .filter(|r| {
-            r.status == Status::Finished
-                && r.outcome == Some(Outcome::Passed)
-                // A pass recorded before ADR 0034 with a quarantined failure
-                // set aside is no "last green" (round 15).
-                && r.exit_code == Some(0)
-                && !thin.contains(&r.id)
-        })
-        .take(CHECKED_PASSES)
-    {
-        if flaky_passed_in(store, r)?.is_empty() {
-            last_passed = Some(r);
-            break;
+    // Which verified passes are candidates for "last green", by worktree
+    // (ADR 0040 section 4: history stays shared, this choice does not): a
+    // pass of this worktree, else one of an ancestor commit, else none.
+    let (scope, _, _) = crate::scope::of_run(store, &row.id)?;
+    let in_scope_of = |r: &RunRow| {
+        r.origin["scope"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                std::path::Path::new(&r.cwd)
+                    .canonicalize()
+                    .unwrap_or_else(|_| r.cwd.clone().into())
+                    .display()
+                    .to_string()
+            })
+            == scope
+    };
+    let flaky_passes = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let find = |_: &str, mine: bool| -> Result<Vec<crate::scope::Cand>> {
+        let mut out = Vec::new();
+        for r in prev
+            .iter()
+            .filter(|r| {
+                r.status == Status::Finished
+                    && r.outcome == Some(Outcome::Passed)
+                    // A pass recorded before ADR 0034 with a quarantined
+                    // failure set aside is no "last green" (round 15).
+                    && r.exit_code == Some(0)
+                    && !thin.contains(&r.id)
+                    && in_scope_of(r) == mine
+                    && (mine || r.origin["head"].as_str().is_some())
+            })
+            .take(CHECKED_PASSES)
+        {
+            if flaky_passed_in(store, r)?.is_empty() {
+                out.push(crate::scope::Cand {
+                    id: r.id.clone(),
+                    head: r.origin["head"].as_str().map(str::to_owned),
+                    extra: 0,
+                });
+                if mine {
+                    break;
+                }
+            } else {
+                flaky_passes.borrow_mut().insert(r.id.clone());
+            }
         }
-        flaky_passes.insert(r.id.clone());
-    }
+        Ok(out)
+    };
+    let (pick, _) = crate::scope::choose(store, &row.id, &find)?;
+    let by_id = |id: &str| prev.iter().find(|r| r.id == id);
+    let last_passed = pick.id().and_then(by_id);
+    let from = match &pick {
+        crate::scope::Pick::Scope(_) => Some("this worktree"),
+        crate::scope::Pick::Ancestor(_) => Some("ancestor commit of another worktree"),
+        crate::scope::Pick::None => None,
+    };
+    // The newest verified pass of another worktree, when this one has none
+    // and none of them is an ancestor: said, not compared.
+    let other_worktree_pass = if last_passed.is_none() {
+        find("", false)?.into_iter().next().map(|c| c.id)
+    } else {
+        None
+    };
+    let flaky_passes = flaky_passes.borrow().clone();
     // A pass that relied on a known flaky test is a pass with a warning,
     // never "none of them passed" (round 14).
     let thin: std::collections::BTreeSet<String> = thin.union(&flaky_passes).cloned().collect();
@@ -4484,7 +4529,8 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
             })
             .map(|r| r.id.clone())
             .collect::<Vec<_>>(),
-        "last_passed": last_passed.map(|r| serde_json::json!({ "run": r.id, "code": r.code })),
+        "last_passed": last_passed.map(|r| serde_json::json!({ "run": r.id, "code": r.code, "from": from })),
+        "other_worktree_pass": other_worktree_pass,
         "same_failure_seen": same.len(),
         "same_failure_first_run": same.last().map(|r| r.id.clone()),
         "same_code_outcomes": same_code_outcomes,

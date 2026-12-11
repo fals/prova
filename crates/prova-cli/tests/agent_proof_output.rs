@@ -702,3 +702,70 @@ fn status_from_a_subdirectory_sees_the_runs_of_the_worktree() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 2, "{}", out(&o));
 }
+
+/// RC1 of 0.4.0: the `history:` line's "last green" named the run of another
+/// worktree. It is chosen like the last passing run (ADR 0040 section 4):
+/// a pass of this worktree, else one of an ancestor commit, else none, and
+/// the line says which.
+#[test]
+fn the_last_green_of_the_history_line_is_of_this_worktree() {
+    let main = repo("histscope");
+    let w = worktree(&main, "7", "HEAD");
+    let first = run_tests(&main, &["a"]);
+    let theirs = run_tests(&w, &["a"]);
+    assert_eq!(theirs["outcome"], "passed", "{theirs}");
+    let again = run_tests(&main, &["a"]);
+    assert_eq!(
+        again["history"]["last_passed"]["run"], first["run"],
+        "the newest pass overall is the other worktree's: {again}"
+    );
+    assert_eq!(again["history"]["last_passed"]["from"], "this worktree");
+    let text = out(&prova(&main, &["status", again["run"].as_str().unwrap()]));
+    assert!(
+        text.contains(&format!(
+            "last green: run {}",
+            first["run"].as_str().unwrap()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("another worktree"), "{text}");
+}
+
+#[test]
+fn without_a_pass_here_the_history_line_names_an_ancestors_pass_or_says_none() {
+    let main = repo("histanc");
+    let old = git(&main, &["rev-parse", "HEAD"]);
+    commit(&main, "c2");
+    let base = run_tests(&main, &["a"]);
+    // A child commit in another worktree: the main pass is its ancestor.
+    let w = worktree(&main, "8", "HEAD");
+    commit(&w, "c3");
+    let r = run_tests(&w, &["a"]);
+    // The first run of this worktree has an earlier run of the suite in
+    // another worktree: history is shared, "last green" is scoped.
+    assert_eq!(r["history"]["last_passed"]["run"], base["run"], "{r}");
+    assert_eq!(
+        r["history"]["last_passed"]["from"], "ancestor commit of another worktree",
+        "{r}"
+    );
+    let text = out(&prova(&w, &["status", r["run"].as_str().unwrap()]));
+    assert!(
+        text.contains("last green: run")
+            && text.contains("another worktree")
+            && text.contains("ancestor"),
+        "{text}"
+    );
+    let r8_id = r["run"].clone();
+    // A worktree at an older commit: the only passes are of newer code.
+    let w = worktree(&main, "9", &old);
+    let r = run_tests(&w, &["a"]);
+    assert!(r["history"]["last_passed"].is_null(), "{r}");
+    assert_eq!(r["history"]["other_worktree_pass"], r8_id, "{r}");
+    let text = out(&prova(&w, &["status", r["run"].as_str().unwrap()]));
+    assert!(
+        text.contains("no pass in this worktree")
+            && text.contains("not an ancestor of this commit"),
+        "{text}"
+    );
+    assert!(!text.contains("last green: run"), "{text}");
+}

@@ -616,9 +616,19 @@ fn history_line(h: &serde_json::Value) -> String {
     }
     match h["last_passed"].as_object() {
         Some(p) => parts.push(format!(
-            "last green: run {} at {}",
+            "last green: run {} at {}{}",
             p["run"].as_str().unwrap_or(""),
-            p["code"].as_str().unwrap_or("")
+            p["code"].as_str().unwrap_or(""),
+            // The pass of this worktree says nothing more; another
+            // worktree's is named as such (ADR 0040 section 4).
+            match p["from"].as_str() {
+                Some("this worktree") | None => "",
+                Some(_) => " (of another worktree, at an ancestor of this commit)",
+            }
+        )),
+        None if h["other_worktree_pass"].is_string() => parts.push(format!(
+            "no pass in this worktree, and the last green of another worktree (run {}) is not an ancestor of this commit",
+            h["other_worktree_pass"].as_str().unwrap_or("")
         )),
         // "None of them passed" about zero runs reads as a verdict (round 9).
         None if n > 0 => parts.push(match h["unverified_passes"].as_u64().unwrap_or(0) {
