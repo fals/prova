@@ -660,27 +660,49 @@ fn inside(rel: &str) -> bool {
     !rel.is_empty() && !rel.starts_with('/') && !rel.split('/').any(|p| p == "..")
 }
 
-/// A file the line runs: `./x.sh`, `sh x.sh`, or any `./script` /
-/// `scripts/test` whose first line is a shebang.
+/// A file the segment runs, only where a command is: the head of the
+/// segment, after `env`, `X=1` assignments, `time` or `exec`, or the script
+/// given to `sh`, `bash`, `zsh`, `dash`, `.` or `source`. An argument
+/// (`shellcheck lint.sh`, `python3 run.py`) never runs as a script of ours.
 fn script_called(root: &Path, dir: &str, w: &[&str], i: usize) -> Option<String> {
+    let mut c = 0;
+    while c < w.len()
+        && (matches!(w[c], "env" | "time" | "exec")
+            || (w[c].contains('=') && !w[c].contains('/'))
+            || (c > 0 && w[c - 1] == "env" && w[c].starts_with('-')))
+    {
+        c += 1;
+    }
+    let by_shell = w
+        .get(c)
+        .is_some_and(|x| matches!(*x, "sh" | "bash" | "zsh" | "dash" | "source" | "."));
+    let target = if by_shell {
+        (c + 1..w.len()).find(|&k| !w[k].starts_with('-'))
+    } else {
+        Some(c)
+    };
+    if target != Some(i) {
+        return None;
+    }
     let tok = w[i].trim_start_matches("./");
-    let by_shell = i > 0 && matches!(w[i - 1], "sh" | "bash" | "zsh" | "source" | ".");
     let rel = if dir.is_empty() {
         tok.to_owned()
     } else {
         format!("{dir}/{tok}")
     };
-    if !inside(tok) || !inside(&rel) {
+    if !inside(tok) || !inside(&rel) || !root.join(&rel).is_file() {
         return None;
     }
-    let path = root.join(&rel);
-    if !path.is_file() {
-        return None;
-    }
-    // Any word that resolves to a file in the project (after `&&`, `;`,
-    // `env X=1`, `time`, a shell): a script by shebang or by its `.sh` name.
-    let shebang = read(root, &rel).starts_with("#!");
-    (by_shell || tok.ends_with(".sh") || shebang).then_some(rel)
+    let text = read(root, &rel);
+    let ok = match text.lines().next().filter(|l| l.starts_with("#!")) {
+        // A shebang must name a shell: a python or node script is opaque.
+        Some(l) => ["sh", "bash", "zsh", "dash"].iter().any(|sh| {
+            l.split(|c: char| c == '/' || c.is_whitespace())
+                .any(|t| t == *sh)
+        }),
+        None => by_shell || tok.ends_with(".sh"),
+    };
+    ok.then_some(rel)
 }
 
 /// Walk the chain from the project's test command to the runner: the
@@ -2035,6 +2057,36 @@ mod swallow_tests {
                     ("run.sh", "#!/bin/sh\npytest | tee o\n"),
                 ],
                 &[("run.sh", "a pipe without")],
+            ),
+            (
+                "interpreter_script_is_opaque",
+                &[
+                    ("Makefile", "test:\n\tpython3 scripts/run_tests.py\n"),
+                    (
+                        "scripts/run_tests.py",
+                        "#!/usr/bin/env python3\ndef f(x: int | None):\n    pass\n",
+                    ),
+                ],
+                &[],
+            ),
+            (
+                "python_shebang_script_is_opaque",
+                &[
+                    ("Makefile", "test:\n\t./scripts/run_tests.py\n"),
+                    (
+                        "scripts/run_tests.py",
+                        "#!/usr/bin/env python3\ndef f(x: int | None):\n    pass\n",
+                    ),
+                ],
+                &[],
+            ),
+            (
+                "argument_is_not_run",
+                &[
+                    ("Makefile", "test:\n\tshellcheck lint.sh && pytest\n"),
+                    ("lint.sh", "#!/bin/sh\nfoo | bar\n"),
+                ],
+                &[],
             ),
             (
                 "script_with_its_own_pipefail_is_clean",
