@@ -118,6 +118,9 @@ One command per intent ([ADR 0019](adr/0019-one-command-per-intent.md)):
   on the first failure, a slow test, a stall, or the end.
 - `--until done` (9 min budget) returns only at the end, or on a stall: a
   stall ends every wait ([ADR 0020](adr/0020-oracle-evidence-and-stalls.md)).
+  A run blocked on a file lock held by another process is waiting, not
+  stalled, and `--until done` goes on waiting
+  ([ADR 0040](adr/0040-output-an-agent-reads-whole.md) section 2).
 - When the budget runs out, the command exits 5 and prints a `next:` line
   with the command that continues the wait.
 
@@ -160,6 +163,9 @@ flowchart LR
     AG -->|prova cancel| K["SIGTERM to the group,<br/>grace, SIGKILL"]
     AG -->|prova wait --after N| R
     R -->|kill_after reached| K
+    R -->|a process blocked on a lock<br/>held outside the run| W["run_waiting event<br/>clocks paused"]
+    W -->|lock released| R
+    W -->|lock_wait_max reached| K
 ```
 
 - Slow budget per test: three times its historical p95, else a default by
@@ -167,6 +173,14 @@ flowchart LR
 - Stall is measured on the whole process tree, so a busy compile is never a
   stall. Under 2% of one core counts as idle, so a hung test in an idle JVM
   or .NET runtime is still a stall.
+- A run waits while one of its processes is blocked on a file lock held by a
+  process that is not its own (`/proc/locks`, Linux): the stall and kill
+  clocks stand still (`spec/run.qnt` `tick`, `lockBlocked`), `run_waiting`
+  and `run_resumed` events mark it, and `lock_wait_max` (four times
+  `kill_after`) bounds it: past it the run is killed and ends errored. A
+  holder inside the run's own tree is a deadlock and stalls. An experiment
+  trial leaves such a wait out of its `wall_ms` and its limit
+  (`spec/experiment.qnt` `runTrial`).
 - Processes that outlive the run are reported as leaked and killed.
 - The tree is the group plus every descendant, even one in a group of its
   own: nextest starts each test so.
@@ -499,11 +513,11 @@ match is evidence, and the run fails when a declared `pass` line never appears.
 
 **Events** are JSON Lines with schema [`schemas/event.v1.json`](../schemas/event.v1.json):
 `run_started`, `test_started`, `test_slow`, `test_finished`, `run_stalled`,
-`run_note`, `run_warning`, `run_totals`, `test_size`, `run_size`, `run_finished`. Each has `run`, a
+`run_waiting`, `run_resumed`, `run_note`, `run_warning`, `run_totals`, `test_size`, `run_size`, `run_finished`. Each has `run`, a
 monotonic `seq` and `ts_ms`.
 
 **Configuration** is optional: `prova.toml` names suites (`run`, `select` with
-`{filter}`, `size`, `stall_after`, `kill_after`, `results`, `adapter`,
+`{filter}`, `size`, `stall_after`, `kill_after`, `lock_wait_max`, `results`, `adapter`,
 `inject`, `expect_tests`, `pass`, `fail`), and a top-level `env = [...]` lists extra
 environment variables whose values are recorded with each run.
 Environment read by prova: `PROVA_HOME`, `PROVA_ACTOR`. Given to the
@@ -527,6 +541,8 @@ Each rule is stated once in a spec and checked again at runtime.
 | The verdict exists exactly when the run ended | `spec/run.qnt` `verdictAtEnd` | `Lifecycle::end` | — |
 | A test starts again only after its last attempt failed | `spec/run.qnt` `retriesFollowFailures` | `Lifecycle` | — |
 | A command that could not start (126, 127) is an error, not a test failure | `spec/run.qnt` `couldNotStartIsAnError` | `Lifecycle` | — |
+| A waiting run is never stalled, its kill clock stands still, and its wait is bounded (a run that outwaits the ceiling is errored) | `spec/run.qnt` `noStallWhileWaiting`, `killClockExcludesTheWait`, `lockWaitIsBounded`, `ceilingIsAnError` | `Clocks` in `lifecycle.rs` | — |
+| A trial's measured time and kill limit leave out its lock wait | `spec/experiment.qnt` `wallExcludesTheLockWait`, `killLimitExcludesTheLockWait` | `Comparison::trial_timed` | — |
 | A candidate that violates the specification is never accepted | `spec/experiment.qnt` `violatorNeverAccepted` | `Comparison::reject_violation` | — |
 | No trial before the specification holds on both arms | `spec/experiment.qnt` `trialsNeedTheSpec` | `Comparison::check_spec` | — |
 | Arms alternate (ABBA pairs) | `spec/experiment.qnt` `armsInterleaved` | `Comparison::next_arm` | — |

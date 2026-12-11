@@ -40,6 +40,108 @@ pub struct Lifecycle {
     /// Names re-keyed under another test's (spec/run.qnt `superseded`):
     /// they never start or finish again.
     superseded: BTreeSet<String>,
+    /// Stall and kill clocks, and the lock wait (ADR 0040 section 2).
+    clocks: Clocks,
+}
+
+/// The run's clocks (spec/run.qnt `tick`, `lockBlocked`, `lockReleased`,
+/// `lockWaitExceeded`), in whatever unit the caller ticks: milliseconds in
+/// the supervisor, one tick in the spec.
+///
+/// A run blocked on a file lock held by a process that is not its own is
+/// waiting: its `idle` (stall) clock and its `active` (kill) clock stand
+/// still, and the time goes to `waited`, which has its own ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clocks {
+    stall: u64,
+    kill: u64,
+    ceiling: u64,
+    idle: u64,
+    active: u64,
+    waited: u64,
+    waiting: bool,
+    lock_killed: bool,
+}
+
+impl Clocks {
+    pub fn new(stall: u64, kill: u64, ceiling: u64) -> Clocks {
+        Clocks {
+            stall,
+            kill,
+            ceiling,
+            idle: 0,
+            active: 0,
+            waited: 0,
+            waiting: false,
+            lock_killed: false,
+        }
+    }
+
+    /// Time passes: to the wait while the run waits, else to both clocks.
+    pub fn tick(&mut self, dt: u64) {
+        if self.waiting {
+            self.waited += dt;
+        } else {
+            self.idle += dt;
+            self.active += dt;
+        }
+    }
+
+    /// Something happened (output, CPU, a new process): the stall clock restarts.
+    pub fn activity(&mut self) {
+        self.idle = 0;
+    }
+
+    /// A process of the run is blocked on a lock whose holder is not one of
+    /// the run's own: the run waits. Refused for a holder of its own (a
+    /// deadlock: the run stalls) and past the kill limit.
+    pub fn block(&mut self, foreign: bool) -> bool {
+        if self.waiting || !foreign || self.active >= self.kill {
+            return false;
+        }
+        self.waiting = true;
+        self.idle = 0;
+        true
+    }
+
+    /// The lock was released: the clocks go on, the stall clock from zero.
+    pub fn release(&mut self) -> bool {
+        if !self.waiting {
+            return false;
+        }
+        self.waiting = false;
+        self.idle = 0;
+        true
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+    pub fn idle(&self) -> u64 {
+        self.idle
+    }
+    pub fn active(&self) -> u64 {
+        self.active
+    }
+    pub fn waited(&self) -> u64 {
+        self.waited
+    }
+    /// The run is stalled: idle for the stall budget, and not waiting.
+    pub fn stalled(&self) -> bool {
+        !self.waiting && self.idle >= self.stall
+    }
+    /// `kill_after` ran out on the time the run was not waiting.
+    pub fn kill_due(&self) -> bool {
+        self.active >= self.kill
+    }
+    /// The lock wait ran out its ceiling (`lock_wait_max`).
+    pub fn ceiling_due(&self) -> bool {
+        self.waiting && self.waited >= self.ceiling
+    }
+    /// The run ended by running out the lock-wait ceiling.
+    pub fn lock_killed(&self) -> bool {
+        self.lock_killed
+    }
 }
 
 /// What the suite's declared patterns saw (ADR 0040 section 5).
@@ -107,7 +209,54 @@ impl Lifecycle {
             pass_seen: false,
             fail_seen: false,
             superseded: BTreeSet::new(),
+            clocks: Clocks::new(u64::MAX, u64::MAX, u64::MAX),
         }
+    }
+
+    /// The clock limits: stall, kill, lock-wait ceiling, in the unit of `tick`.
+    pub fn set_limits(&mut self, stall: u64, kill: u64, ceiling: u64) {
+        self.clocks = Clocks::new(stall, kill, ceiling);
+    }
+
+    pub fn clocks(&self) -> &Clocks {
+        &self.clocks
+    }
+
+    /// Time passes while the run runs (`tick`). The spec bounds the clocks:
+    /// no tick past the kill limit, or past the ceiling while waiting.
+    pub fn tick(&mut self, dt: u64) -> Result<(), LifecycleError> {
+        if self.status != Status::Running {
+            return Err(LifecycleError::WrongState(self.status));
+        }
+        self.clocks.tick(dt);
+        Ok(())
+    }
+
+    /// A process of the run blocks on a lock (`lockBlocked`).
+    pub fn lock_blocked(&mut self, foreign: bool) -> Result<(), LifecycleError> {
+        if self.status != Status::Running || !self.clocks.block(foreign) {
+            return Err(LifecycleError::WrongState(self.status));
+        }
+        Ok(())
+    }
+
+    /// The lock was released (`lockReleased`).
+    pub fn lock_released(&mut self) -> Result<(), LifecycleError> {
+        if self.status != Status::Running || !self.clocks.release() {
+            return Err(LifecycleError::WrongState(self.status));
+        }
+        Ok(())
+    }
+
+    /// The wait ran out its ceiling: the run is killed and ends aborted, so
+    /// errored (`lockWaitExceeded`).
+    pub fn lock_wait_exceeded(&mut self) -> Result<Vec<String>, LifecycleError> {
+        if self.status != Status::Running || !self.clocks.ceiling_due() {
+            return Err(LifecycleError::WrongState(self.status));
+        }
+        let closed = self.end(Status::Aborted)?;
+        self.clocks.lock_killed = true;
+        Ok(closed)
     }
 
     /// Rebuild from a stored status, for processes that only need to guard
@@ -284,6 +433,8 @@ impl Lifecycle {
             s if s.is_terminal() => return Err(LifecycleError::RunTerminal),
             s => return Err(LifecycleError::WrongState(s)),
         }
+        // Nothing is waited for once the run ended.
+        self.clocks.waiting = false;
         let closed: Vec<String> = std::mem::take(&mut self.open).into_iter().collect();
         for t in &closed {
             self.outcomes.insert(t.clone(), Outcome::Errored);

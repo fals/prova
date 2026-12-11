@@ -57,6 +57,21 @@ needs attention.
    - `FLAKY` or `likely FLAKY`: the same code both passed and failed. Do not
      chase it as your bug; confirm with `prova history <test>` and report it.
    - `SLOW`, or a stall: cancel, or keep waiting if it is expected.
+   - `WAITING (on a lock; not stalled)` with `waiting: lock held by pid N
+     (<command>)`: a process of the run is blocked on a file lock that a
+     process outside the run holds (another agent's machine lock, say). The
+     run is not hung: its stall and kill clocks are paused. Do nothing but
+     keep waiting: run the printed `next:` command, once per tool call. Do
+     not `prova cancel`, do not grep for the run id, and do not take it for
+     a result: it has none yet. `--until done` goes on waiting through it,
+     within `--max-wait`. If the holder never lets go, the run is killed
+     after `lock_wait_max` (4 times `kill_after` unless the suite sets it in
+     `prova.toml`) and ends errored with `detail: lock held by pid N`: that
+     is the holder's problem, not a test failure. When no pid is named, the
+     holder is in another container or a lock prova cannot attribute
+     (still waiting). A stall that is not a lock wait still exits 3.
+     Linux only; a lock polled in a loop (`flock -n`, a `mkdir` lock) is
+     not seen and reads as a stall (docs/scope.md).
    - `UNFINISHED`, `[run cancelled or aborted: ...]`: the run did not
      finish; no evidence about the code.
    - `PASSED (unverified: ...)` with `warning:` lines: the command succeeded
@@ -86,7 +101,7 @@ needs attention.
 
 3. React immediately: fix the first failure while the run continues, or
    `prova cancel <run>`. On `SLOW` or `STALLED`, decide: cancel, or keep
-   waiting if expected.
+   waiting if expected. On `WAITING`, keep waiting.
 
 4. Rerun only what failed: `prova run <suite> --select <test name>`. To
    check whether a test is flaky, run it several times in one command:
@@ -97,6 +112,48 @@ needs attention.
 
 5. When green, run the whole suite once more. Before calling a failure
    new or flaky, check `prova history <test>`.
+
+## Worked example: a suite behind another agent's machine lock
+
+The suite's command takes a lock the whole machine shares
+(`flock -x /var/lock/qemu.lock make test`), and another agent holds it.
+prova names the lock and its holder instead of calling the run stalled:
+
+```
+$ prova run ci --until done --max-wait 3s
+run 270129ba  suite ci  `flock -x /var/lock/qemu.lock make test`
+WAITING (on a lock; not stalled)  3.0s  level so far opaque (run outcome only)  code nogit
+waiting: lock held by pid 2331410 (flock -x machine.lock sleep 6), for 2.4s; the stall and kill clocks are paused: keep waiting
+next: prova wait 270129ba --until done
+```
+
+Exit 5, as for any run still going. Run the `next:` command as printed (it
+waits again, `--max-wait` or the 9 min budget). When the holder lets go the
+run proceeds and the same command returns its verdict:
+
+```
+$ prova wait 270129ba --until done
+run 270129ba  suite ci  `flock -x /var/lock/qemu.lock make test`
+PASSED (unverified: verdict from exit code only, no test seen)  5.7s  exit 0  level opaque (run outcome only)  code nogit
+warning: no test was observed: this verdict rests on the exit code only
+next: done, but this pass is unverified: act on the warnings above
+```
+
+(The pass is "unverified" here only because this demo suite prints no test;
+a suite that shows its tests ends `PASSED` with their counts.)
+
+A holder that never lets go ends the run, bounded by `lock_wait_max`:
+
+```
+$ prova run ci --until done
+run 6e0f749f  suite ci  `flock -x machine.lock make test`
+ABORTED  2.6s  level opaque (run outcome only)  code nogit
+detail: lock held by pid 2334830: waited 2.1s, past lock_wait_max 2.0s
+next: prova output 6e0f749f --tail 200
+```
+
+Exit 3 or 4: nothing failed, nothing ran; ask whoever owns pid 2334830, or
+raise `lock_wait_max` in the suite and run again.
 
 ## Useful
 

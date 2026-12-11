@@ -156,6 +156,111 @@ fn parse_ps(out: &str, pgid: u32) -> GroupSample {
     s
 }
 
+/// A run blocked on a file lock held by a process that is not its own (ADR
+/// 0040 section 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockWait {
+    /// The holder's pid, when it is known: `None` for an OFD lock (`-1`),
+    /// a holder in another pid namespace (`0`) or one that has gone.
+    pub holder: Option<u32>,
+}
+
+/// The first of `pids` found blocked on a lock whose holder is not one of
+/// `pids`, read from `/proc/locks`: a blocked waiter is a `->` line under
+/// the holder's entry, for `flock`, POSIX and OFD locks alike. A holder
+/// inside `pids` is a run deadlocked on itself and does not make it wait.
+/// `alive` says whether a holder pid still exists.
+///
+/// Waiters are matched by pid, which an OFD lock does not carry (`-1`): a
+/// run blocked on an OFD lock is not seen, and stalls.
+pub fn foreign_lock_wait(
+    proc_locks: &str,
+    pids: &BTreeSet<u32>,
+    alive: &dyn Fn(u32) -> bool,
+) -> Option<LockWait> {
+    // The lock id and holder pid of the entry the waiters below belong to.
+    let mut holder: Option<(&str, i64)> = None;
+    let mut found: Option<LockWait> = None;
+    for line in proc_locks.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let Some(id) = f.first().copied() else {
+            continue;
+        };
+        if f.get(1) == Some(&"->") {
+            // `N: -> POSIX ADVISORY WRITE pid maj:min:ino start end`
+            let (Some((hid, hpid)), Some(wpid)) =
+                (holder, f.get(5).and_then(|p| p.parse::<i64>().ok()))
+            else {
+                continue;
+            };
+            if hid != id || wpid <= 0 || !pids.contains(&(wpid as u32)) {
+                continue;
+            }
+            if hpid > 0 && pids.contains(&(hpid as u32)) {
+                continue;
+            }
+            let known = (hpid > 0 && alive(hpid as u32)).then_some(hpid as u32);
+            // A wait on a known holder is the better thing to name.
+            if found.as_ref().is_none_or(|w| w.holder.is_none()) {
+                found = Some(LockWait { holder: known });
+            }
+        } else {
+            // `N: FLOCK ADVISORY WRITE pid maj:min:ino start end`
+            holder = f
+                .get(4)
+                .and_then(|p| p.parse::<i64>().ok())
+                .map(|p| (id, p));
+        }
+    }
+    found
+}
+
+/// Whether the run's processes `pids` are blocked on a lock held by a
+/// process outside them. Linux only: elsewhere there is no `/proc/locks`,
+/// and a lock wait is a stall.
+#[cfg(target_os = "linux")]
+pub fn lock_wait(pids: &BTreeSet<u32>) -> Option<LockWait> {
+    let text = std::fs::read_to_string("/proc/locks").ok()?;
+    foreign_lock_wait(&text, pids, &|p| {
+        std::path::Path::new(&format!("/proc/{p}")).exists()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn lock_wait(_pids: &BTreeSet<u32>) -> Option<LockWait> {
+    None
+}
+
+/// What a process is running, for a status line: its command line (cut).
+#[cfg(target_os = "linux")]
+pub fn command_of(pid: u32) -> Option<String> {
+    let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let words: Vec<String> = cmd
+        .split(|b| *b == 0)
+        .filter(|w| !w.is_empty())
+        .map(|w| String::from_utf8_lossy(w).into_owned())
+        .collect();
+    let line = if words.is_empty() {
+        process_name(pid)
+    } else {
+        words.join(" ")
+    };
+    let line = line.trim().to_owned();
+    if line.is_empty() {
+        return None;
+    }
+    Some(if line.chars().count() > 60 {
+        format!("{}...", line.chars().take(57).collect::<String>())
+    } else {
+        line
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn command_of(_pid: u32) -> Option<String> {
+    None
+}
+
 /// Returns (pgrp, utime + stime, is_zombie) from `/proc/<pid>/stat`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_stat(stat: &str) -> Option<(u32, u64, bool)> {
@@ -454,6 +559,68 @@ mod tests {
         let t = tree_of(10, &all);
         assert_eq!(t.pids, [10, 11, 12].into_iter().collect());
         assert_eq!(t.cpu_ticks, 13);
+    }
+
+    const LOCKS: &str = "\
+1: FLOCK  ADVISORY  WRITE 100 08:01:11 0 EOF
+1: -> FLOCK  ADVISORY  WRITE 200 08:01:11 0 EOF
+2: POSIX  ADVISORY  WRITE 300 08:01:22 0 EOF
+2: -> POSIX  ADVISORY  WRITE 201 08:01:22 0 EOF
+3: OFDLCK ADVISORY  WRITE -1 08:01:33 0 EOF
+3: -> FLOCK  ADVISORY  WRITE 202 08:01:33 0 EOF
+4: FLOCK  ADVISORY  WRITE 0 08:01:44 0 EOF
+4: -> FLOCK  ADVISORY  WRITE 203 08:01:44 0 EOF
+5: FLOCK  ADVISORY  WRITE 205 08:01:55 0 EOF
+5: -> FLOCK  ADVISORY  WRITE 204 08:01:55 0 EOF
+";
+
+    fn pids(p: &[u32]) -> BTreeSet<u32> {
+        p.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_waiter_under_a_foreign_holder_is_a_lock_wait() {
+        let all = |_: u32| true;
+        // flock and POSIX holders; the waiter's pid decides who waits.
+        assert_eq!(
+            foreign_lock_wait(LOCKS, &pids(&[200]), &all),
+            Some(LockWait { holder: Some(100) })
+        );
+        assert_eq!(
+            foreign_lock_wait(LOCKS, &pids(&[201]), &all),
+            Some(LockWait { holder: Some(300) })
+        );
+        assert_eq!(foreign_lock_wait(LOCKS, &pids(&[999]), &all), None);
+    }
+
+    #[test]
+    fn an_unknown_holder_waits_and_names_no_pid() {
+        let all = |_: u32| true;
+        // An OFD lock (-1), a holder in another pid namespace (0).
+        assert_eq!(
+            foreign_lock_wait(LOCKS, &pids(&[202]), &all),
+            Some(LockWait { holder: None })
+        );
+        assert_eq!(
+            foreign_lock_wait(LOCKS, &pids(&[203]), &all),
+            Some(LockWait { holder: None })
+        );
+        // A holder that no longer exists.
+        assert_eq!(
+            foreign_lock_wait(LOCKS, &pids(&[200]), &|p| p != 100),
+            Some(LockWait { holder: None })
+        );
+    }
+
+    #[test]
+    fn a_holder_inside_the_run_is_a_deadlock_not_a_wait() {
+        let all = |_: u32| true;
+        assert_eq!(foreign_lock_wait(LOCKS, &pids(&[204, 205]), &all), None);
+        // One waiter is on the run's own holder, another on a foreign one.
+        assert_eq!(
+            foreign_lock_wait(LOCKS, &pids(&[204, 205, 200]), &all),
+            Some(LockWait { holder: Some(100) })
+        );
     }
 
     #[test]

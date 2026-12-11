@@ -134,7 +134,10 @@ Examples:
   prova run unit --until done                the result (waits up to 9m, then prints `next:`)
   prova run unit --select tests::divides     rerun one test (the suite's `select` template)
   prova run unit --repeat 10                 is it flaky? each test's pass/fail tally
-  prova run unit --detach                    start, print the run id, return; then `prova wait`")]
+  prova run unit --detach                    start, print the run id, return; then `prova wait`
+
+A line `waiting: lock held by pid N` is not a stall: the run waits on a lock
+that a process outside it holds; run the printed `next:` command (Linux).")]
     Run {
         /// Suite name from prova.toml (omit it and give a command after `--`).
         #[arg(add = ArgValueCompleter::new(complete_suites))]
@@ -3201,6 +3204,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                     selection: None,
                     stall_after_ms: DEFAULT_STALL_AFTER.as_millis() as u64,
                     kill_after_ms: DEFAULT_KILL_AFTER.as_millis() as u64,
+                    lock_wait_max_ms: None,
                     results: Vec::new(),
                     adapter: None,
                     inject: Vec::new(),

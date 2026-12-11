@@ -123,6 +123,9 @@ pub struct SuiteConfig {
     pub size: Option<Size>,
     pub stall_after: Option<String>,
     pub kill_after: Option<String>,
+    /// How long a run may wait on a file lock held by another process before
+    /// it is killed (ADR 0040 section 2); four times `kill_after` by default.
+    pub lock_wait_max: Option<String>,
     /// Extra result file globs, relative to the workspace root.
     #[serde(default)]
     pub results: Vec<String>,
@@ -222,6 +225,9 @@ pub struct RunSpec {
     pub selection: Option<String>,
     pub stall_after_ms: u64,
     pub kill_after_ms: u64,
+    /// The ceiling of a lock wait; `None`: four times `kill_after_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_wait_max_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -943,6 +949,11 @@ impl Config {
             selection: selection.map(str::to_owned),
             stall_after_ms: dur(name, "stall_after", &s.stall_after, default_stall)?,
             kill_after_ms: dur(name, "kill_after", &s.kill_after, DEFAULT_KILL_AFTER)?,
+            lock_wait_max_ms: s
+                .lock_wait_max
+                .is_some()
+                .then(|| dur(name, "lock_wait_max", &s.lock_wait_max, DEFAULT_KILL_AFTER))
+                .transpose()?,
             results: s.results.clone(),
             adapter: s.adapter.clone(),
             // A recipe for a tool the select command does not run is not

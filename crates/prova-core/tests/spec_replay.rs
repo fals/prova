@@ -56,6 +56,8 @@ fn replay(path: &PathBuf) -> usize {
     let trace: Value = serde_json::from_str(&text).expect("parse trace");
     let states = trace["states"].as_array().expect("states");
     let mut l = Lifecycle::new();
+    // STALL, KILL and CEILING of the spec, in ticks.
+    l.set_limits(2, 3, 3);
     for (i, s) in states.iter().enumerate() {
         let action = s["mbt::actionTaken"].as_str().unwrap_or("init");
         let t = || pick(s, "t").as_str().expect("t").to_owned();
@@ -71,6 +73,10 @@ fn replay(path: &PathBuf) -> usize {
             "declarePass" => l.declare_pass(),
             "passMatched" => l.pass_matched(),
             "failMatched" => l.fail_matched(),
+            "tick" => l.tick(1),
+            "lockBlocked" => l.lock_blocked(pick(s, "foreign").as_bool().expect("foreign")),
+            "lockReleased" => l.lock_released(),
+            "lockWaitExceeded" => l.lock_wait_exceeded().map(|_| ()),
             "end" => {
                 // The spec's exit code defaults to 0 before an `exited` step.
                 if l.exit_code().is_none() {
@@ -108,6 +114,22 @@ fn replay(path: &PathBuf) -> usize {
             s["failSeen"].as_bool().unwrap(),
             "{ctx}: failSeen"
         );
+        let c = l.clocks();
+        assert_eq!(
+            c.waiting(),
+            s["waiting"].as_bool().unwrap(),
+            "{ctx}: waiting"
+        );
+        assert_eq!(c.idle(), int(&s["idle"]), "{ctx}: idle clock");
+        assert_eq!(c.active(), int(&s["active"]), "{ctx}: kill clock");
+        assert_eq!(c.waited(), int(&s["waited"]), "{ctx}: lock wait");
+        assert_eq!(
+            c.lock_killed(),
+            s["lockKilled"].as_bool().unwrap(),
+            "{ctx}: lockKilled"
+        );
+        // A waiting run is never stalled, and the ceiling bounds the wait.
+        assert!(!(c.waiting() && c.stalled()), "{ctx}: waiting and stalled");
         let spec_verdict = match tag(&s["verdict"]) {
             "Undecided" => None,
             "Pass" => Some(Outcome::Passed),

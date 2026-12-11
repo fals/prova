@@ -1,0 +1,371 @@
+//! Medium tests for ADR 0040 section 2: a run blocked on a file lock held by
+//! a process that is not its own is waiting, not stalled. Medium because the
+//! evidence is the kernel's `/proc/locks` and real `flock(1)` processes; a
+//! smaller test cannot see a waiter, a holder and a supervisor together.
+//! Linux only: elsewhere there is no `/proc/locks`, and a lock wait is a stall.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+const PROVA: &str = env!("CARGO_BIN_EXE_prova");
+
+fn workspace(name: &str, toml: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("prova-lw-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("prova.toml"), toml).unwrap();
+    d
+}
+
+fn prova(dir: &Path, args: &[&str]) -> Output {
+    Command::new(PROVA)
+        .args(args)
+        .current_dir(dir)
+        .env("PROVA_HOME", format!("{}.home", dir.display()))
+        .output()
+        .expect("run prova")
+}
+
+fn json(o: &Output) -> serde_json::Value {
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    })
+}
+
+/// A process outside any run that holds a lock. Its whole group is killed
+/// when it is dropped, so a failed test leaves nothing holding the lock.
+struct Holder(Child);
+
+impl Holder {
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.0.id())])
+            .status();
+        let _ = self.0.wait();
+    }
+}
+
+/// Holds `lock` for `secs` seconds. Returns once it holds the lock (it says
+/// so), so nothing waits on a guess.
+fn hold_for(lock: &Path, secs: u32) -> Holder {
+    use std::os::unix::process::CommandExt;
+    let mut holder = Command::new("flock")
+        .args(["-x"])
+        .arg(lock)
+        .args(["sh", "-c", &format!("echo held; exec sleep {secs}")])
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("flock(1) is needed for these tests");
+    let mut line = String::new();
+    BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "held");
+    Holder(holder)
+}
+
+fn hold(lock: &Path) -> Holder {
+    hold_for(lock, 120)
+}
+
+fn suite(extra: &str) -> String {
+    format!("[suite.locked]\nrun = \"flock -x lock echo got-it\"\nstall_after = \"1s\"\n{extra}\n")
+}
+
+fn wait(dir: &Path, id: &str, until: &str, max: &str) -> Output {
+    prova(
+        dir,
+        &["wait", id, "--until", until, "--max-wait", max, "--json"],
+    )
+}
+
+fn start(dir: &Path) -> String {
+    let o = prova(dir, &["run", "locked", "--detach", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    json(&o)["run"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn lockwait_a_run_blocked_on_a_foreign_lock_waits_and_finishes_when_it_is_released() {
+    let d = workspace("wait", &suite(""));
+    let holder = hold(&d.join("lock"));
+    let id = start(&d);
+    // Past the 1 s stall budget, three times over: not stalled, still running.
+    let w = wait(&d, &id, "stall", "4s");
+    let s = json(&w);
+    assert_eq!(w.status.code(), Some(5), "still running, not a stall: {s}");
+    assert_eq!(s["reason"], "running");
+    assert_eq!(s["waiting"]["holder_pid"], holder.pid());
+    let cmd = s["waiting"]["holder_command"].as_str().unwrap();
+    assert!(cmd.starts_with("flock -x "), "{cmd}");
+    // Status says so, in words an agent can act on.
+    let st = prova(&d, &["status", &id]);
+    let text = String::from_utf8_lossy(&st.stdout).into_owned();
+    assert!(
+        text.contains(&format!("waiting: lock held by pid {}", holder.pid())),
+        "{text}"
+    );
+    // `--until done` goes on waiting, within --max-wait.
+    let w = wait(&d, &id, "done", "2s");
+    assert_eq!(w.status.code(), Some(5), "{}", json(&w));
+    // Released: the run completes, and its verdict is what `--until done` returns.
+    drop(holder);
+    let done = wait(&d, &id, "done", "20s");
+    let s = json(&done);
+    assert_eq!(done.status.code(), Some(0), "{s}");
+    assert_eq!(s["outcome"], "passed");
+    assert!(
+        s["lock_waited_ms"].as_u64().unwrap() >= 1000,
+        "the wait is recorded: {s}"
+    );
+}
+
+#[test]
+fn lockwait_a_lock_wait_past_lock_wait_max_ends_errored_with_the_holder() {
+    // kill_after 1 s is paused while waiting; the ceiling is its own.
+    let d = workspace(
+        "ceiling",
+        &suite("kill_after = \"60s\"\nlock_wait_max = \"2s\""),
+    );
+    let holder = hold(&d.join("lock"));
+    let id = start(&d);
+    let done = wait(&d, &id, "done", "20s");
+    let s = json(&done);
+    assert_eq!(s["outcome"], "errored", "{s}");
+    assert_eq!(s["status"], "aborted", "{s}");
+    let why = s["detail"].as_str().unwrap();
+    assert!(
+        why.starts_with(&format!("lock held by pid {}", holder.pid())),
+        "{why}"
+    );
+    drop(holder);
+}
+
+#[test]
+fn lockwait_the_ceiling_defaults_to_four_times_kill_after_and_kill_after_does_not_run_while_waiting()
+ {
+    let d = workspace("default", &suite("kill_after = \"1s\""));
+    let holder = hold(&d.join("lock"));
+    let id = start(&d);
+    // 1 s of kill_after has long passed when this returns: it was not the limit.
+    let w = wait(&d, &id, "done", "3s");
+    assert_eq!(
+        w.status.code(),
+        Some(5),
+        "waiting, not killed: {}",
+        json(&w)
+    );
+    let done = wait(&d, &id, "done", "20s");
+    let s = json(&done);
+    let why = s["detail"].as_str().unwrap();
+    assert!(why.starts_with("lock held by pid"), "{why}");
+    assert_eq!(s["outcome"], "errored");
+    drop(holder);
+}
+
+#[test]
+fn lockwait_a_lock_held_by_the_runs_own_child_is_a_deadlock_and_still_stalls() {
+    // The child takes the lock and says so; the run's own foreground process
+    // then blocks on it. The holder is inside the run: nothing to wait for.
+    let toml = "[suite.locked]\nrun = \"mkfifo f; flock -x lock sh -c 'echo held > f; exec sleep 60' & read x < f; flock -x lock echo never\"\nstall_after = \"1s\"\n";
+    let d = workspace("own", toml);
+    let id = start(&d);
+    let w = wait(&d, &id, "stall", "20s");
+    let s = json(&w);
+    assert_eq!(w.status.code(), Some(3), "stalled, as before: {s}");
+    assert_eq!(s["reason"], "stall");
+    assert!(s.get("waiting").is_none(), "{s}");
+    prova(&d, &["cancel", &id]);
+    wait(&d, &id, "done", "20s");
+}
+
+// ---------------------------------------------------------------- experiments
+
+fn sh(dir: &Path, script: &str) {
+    assert!(
+        Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success(),
+        "{script}"
+    );
+}
+
+/// A git repo whose workload is `body`, with a tracked `note` file a
+/// candidate can change.
+fn repo(name: &str, body: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("prova-lwx-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("work.sh"), format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::write(d.join("note"), "1").unwrap();
+    std::fs::write(d.join(".gitignore"), ".prova/\ncount\n").unwrap();
+    sh(
+        &d,
+        "chmod +x work.sh && git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm base",
+    );
+    d
+}
+
+fn new_exp(d: &Path, name: &str, extra: &[&str]) {
+    let mut a = vec!["exp", "new", name, "--hypothesis", "h", "--warmup", "0"];
+    a.extend_from_slice(extra);
+    a.extend_from_slice(&["--", "./work.sh"]);
+    let o = prova(d, &a);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+fn candidate_and_run(d: &Path, name: &str, note: &str) -> serde_json::Value {
+    std::fs::write(d.join("note"), note).unwrap();
+    let c = prova(d, &["exp", "candidate", name]);
+    assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+    json(&prova(d, &["exp", "run", name, "--json"]))
+}
+
+fn caveats(r: &serde_json::Value) -> Vec<String> {
+    r["comparison"]["result"]["caveats"]
+        .as_array()
+        .map(|a| a.iter().map(|c| c.as_str().unwrap().to_owned()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn lockwait_a_trial_that_waits_on_a_foreign_lock_is_not_killed_and_its_wall_time_leaves_the_wait_out()
+ {
+    let lock = std::env::temp_dir().join(format!("prova-lwx-lock-{}", std::process::id()));
+    let d = repo("trial", &format!("flock -x {} sleep 0.2", lock.display()));
+    // The first trial's limit is 2 s; the lock is held for 5.
+    new_exp(
+        &d,
+        "e",
+        &[
+            "--trials",
+            "5",
+            "--min-trials",
+            "5",
+            "--max-trials",
+            "5",
+            "--kill-after",
+            "2s",
+            "--min-effect",
+            "20%",
+        ],
+    );
+    let holder = hold_for(&lock, 5);
+    let r = candidate_and_run(&d, "e", "2");
+    drop(holder);
+    assert_eq!(
+        r["comparison"]["status"], "decided",
+        "the trial that waited was not killed: {r}"
+    );
+    let base = r["comparison"]["result"]["primary"]["baseline_median"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        base < 1500.0,
+        "wall_ms is the work (0.2 s), not the 5 s wait: {base}"
+    );
+    let said = caveats(&r)
+        .into_iter()
+        .find(|c| c.contains("waited on a file lock"))
+        .unwrap_or_else(|| panic!("the comparison says a trial waited: {r}"));
+    assert!(said.contains("trial(s)"), "{said}");
+}
+
+#[test]
+fn lockwait_a_baseline_that_moved_since_an_earlier_comparison_of_it_is_a_caveat() {
+    let vals = std::env::temp_dir().join(format!("prova-lwx-vals-{}", std::process::id()));
+    std::fs::write(&vals, "100").unwrap();
+    let d = repo(
+        "history",
+        &format!(
+            "echo \"{{\\\"metric\\\":\\\"score\\\",\\\"value\\\":$(cat {})}}\"",
+            vals.display()
+        ),
+    );
+    let flags = [
+        "--metric",
+        "score",
+        "--better",
+        "lower",
+        "--trials",
+        "5",
+        "--min-trials",
+        "5",
+        "--max-trials",
+        "5",
+        "--min-effect",
+        "10%",
+    ];
+    new_exp(&d, "e1", &flags);
+    let first = candidate_and_run(&d, "e1", "2");
+    assert!(
+        !caveats(&first)
+            .iter()
+            .any(|c| c.contains("baseline's score")),
+        "no history, no caveat: {first}"
+    );
+    let first_id = first["comparison"]["id"].as_str().unwrap().to_owned();
+    // The same baseline commit, measured on a busier machine.
+    std::fs::write(&vals, "300").unwrap();
+    new_exp(&d, "e2", &flags);
+    let second = candidate_and_run(&d, "e2", "3");
+    let said = caveats(&second)
+        .into_iter()
+        .find(|c| c.contains("baseline's score"))
+        .unwrap_or_else(|| panic!("a moved baseline is said: {second}"));
+    assert!(said.contains(&first_id), "{said}");
+    assert!(said.contains("prova exp revalidate e2"), "{said}");
+}
+
+#[test]
+fn lockwait_one_arm_far_noisier_than_the_other_is_a_caveat_without_history() {
+    // The candidate reads its values from `note`: a list cycled by a counter.
+    let d = repo(
+        "mad",
+        "n=$(cat count 2>/dev/null || echo 0); echo $((n+1)) > count; set -- $(cat note); shift $((n % $#)); echo \"{\\\"metric\\\":\\\"score\\\",\\\"value\\\":$1}\"",
+    );
+    new_exp(
+        &d,
+        "e",
+        &[
+            "--metric",
+            "score",
+            "--better",
+            "lower",
+            "--trials",
+            "6",
+            "--min-trials",
+            "6",
+            "--max-trials",
+            "6",
+            "--min-effect",
+            "10%",
+        ],
+    );
+    // The baseline's note is "1": steady. The candidate's cycles widely.
+    let r = candidate_and_run(&d, "e", "100 400 30 500 90 700");
+    let said = caveats(&r)
+        .into_iter()
+        .find(|c| c.contains("varied"))
+        .unwrap_or_else(|| panic!("an arm far noisier than the other is said: {r}"));
+    assert!(said.contains("candidate arm"), "{said}");
+    assert!(said.contains("prova exp revalidate e"), "{said}");
+}

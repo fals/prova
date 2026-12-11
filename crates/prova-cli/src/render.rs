@@ -29,6 +29,7 @@ fn budget_why(t: &prova_core::engine::SlowTest) -> &'static str {
 
 fn headline(s: &Summary) -> String {
     match s.reason {
+        WaitReason::Running if s.waiting.is_some() => "WAITING (on a lock; not stalled)".into(),
         WaitReason::Running => "RUNNING".into(),
         WaitReason::Stall => "STALLED".into(),
         WaitReason::Slow => "SLOW TEST (run still going)".into(),
@@ -218,6 +219,9 @@ fn print_summary(s: &Summary, json: bool, until: Option<prova_core::engine::Unti
             ),
             None => println!("  {tag} {}{}", failure_name(f), context(f)),
         }
+    }
+    if let Some(w) = &s.waiting {
+        println!("{}", waiting_line(w));
     }
     if let Some(ms) = s.stalled_ms {
         println!(
@@ -643,6 +647,19 @@ fn history_line(h: &serde_json::Value) -> String {
         ));
     }
     parts.join("; ")
+}
+
+/// The status of a run blocked on a file lock (ADR 0040 section 2).
+fn waiting_line(w: &prova_core::engine::LockWaiting) -> String {
+    let holder = match (w.holder_pid, &w.holder_command) {
+        (Some(p), Some(c)) => format!("lock held by pid {p} ({})", clean(c)),
+        (Some(p), None) => format!("lock held by pid {p}"),
+        (None, _) => "lock held by a process prova cannot identify".to_owned(),
+    };
+    format!(
+        "waiting: {holder}, for {}; the stall and kill clocks are paused: keep waiting",
+        format_duration(std::time::Duration::from_millis(w.waited_ms))
+    )
 }
 
 fn next(s: &Summary, until: Option<prova_core::engine::Until>) -> String {
@@ -1800,6 +1817,8 @@ mod live_tests {
             framework: None,
             failures: vec![],
             stalled_ms: None,
+            waiting: None,
+            lock_waited_ms: 0,
             slow: vec![],
             exit_code: None,
             detail: None,

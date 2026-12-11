@@ -65,7 +65,19 @@ fn replay(path: &PathBuf) -> usize {
             }
             "trial" => {
                 let fp = int(&picks["fp"]["value"]).to_string();
-                assert!(c.trial(&fp).is_some(), "{ctx}: engine refused trial");
+                assert!(
+                    c.trial_timed(&fp, 1, 0, 3).is_some(),
+                    "{ctx}: engine refused trial"
+                );
+            }
+            "trialWaited" => {
+                let fp = int(&picks["fp"]["value"]).to_string();
+                let raw = int(&picks["raw"]["value"]) as u64;
+                let w = int(&picks["lockWait"]["value"]) as u64;
+                assert!(
+                    c.trial_timed(&fp, raw, w, 3).is_some(), // TRIAL_LIMIT
+                    "{ctx}: engine refused a trial that waited on a lock"
+                );
             }
             "decide" => {
                 let o = verdict(&picks["o"]["value"]).unwrap();
@@ -76,6 +88,27 @@ fn replay(path: &PathBuf) -> usize {
         assert_eq!(c.base, int(&s["baseTrials"]), "{ctx}: baseline trials");
         assert_eq!(c.cand, int(&s["candTrials"]), "{ctx}: candidate trials");
         assert_eq!(c.verdict, verdict(&s["verdict"]), "{ctx}: verdict");
+        let t = &s["timing"];
+        assert_eq!(
+            c.last_raw_ms,
+            int(&t["raw"]) as u64,
+            "{ctx}: trial raw time"
+        );
+        assert_eq!(
+            c.last_waited_ms,
+            int(&t["waited"]) as u64,
+            "{ctx}: trial lock wait"
+        );
+        assert_eq!(
+            c.last_wall_ms,
+            int(&t["wall"]) as u64,
+            "{ctx}: trial wall time"
+        );
+        assert_eq!(
+            c.waited_trials,
+            int(&t["waitedTrials"]),
+            "{ctx}: trials that waited"
+        );
         assert_eq!(c.base_spec, check(&s["baseSpec"]), "{ctx}: baseline spec");
         assert_eq!(c.cand_spec, check(&s["candSpec"]), "{ctx}: candidate spec");
         assert!(
