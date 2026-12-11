@@ -968,7 +968,9 @@ fn a_runs_labels_are_as_of_that_run() {
     run(&d, "make", "pass");
     let list = text(&prova(&d, &["status"]));
     assert!(
-        list.lines().next().is_some_and(|l| l.contains("passed?")),
+        // The first line says whose runs these are (ADR 0040 section 4);
+        // the newest run follows it.
+        list.lines().nth(1).is_some_and(|l| l.contains("passed?")),
         "{list}"
     );
 }

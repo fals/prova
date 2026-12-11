@@ -467,8 +467,10 @@ fn run_id(o: &Output) -> String {
     text(o)
         .lines()
         .find_map(|l| {
+            // The headline: `FAILED  run <id>  suite <name>  ...`.
             let w: Vec<&str> = l.split_whitespace().collect();
-            (w.first() == Some(&"run") && w.get(2) == Some(&"suite")).then(|| w[1].to_owned())
+            let at = w.iter().position(|x| *x == "run")?;
+            (w.get(at + 2) == Some(&"suite")).then(|| w[at + 1].to_owned())
         })
         .unwrap_or_else(|| panic!("no run id in {}", text(o)))
 }

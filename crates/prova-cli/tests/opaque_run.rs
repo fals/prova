@@ -844,7 +844,9 @@ fn the_verdict_comes_after_the_output_excerpt() {
     );
     let out = String::from_utf8_lossy(&o.stdout);
     let excerpt = out.find("output (last").expect(&out);
-    let header = out.find("\nrun ").expect(&out);
+    // The block's headline names the verdict, the run and the suite
+    // (ADR 0040 section 1).
+    let header = out.find("\nFAILED  run ").expect(&out);
     assert!(excerpt < header, "{out}");
     assert!(
         out.trim_end().lines().last().unwrap().starts_with("next: "),
@@ -852,10 +854,11 @@ fn the_verdict_comes_after_the_output_excerpt() {
     );
 }
 
-/// Round 18: `prova status` printed the output excerpt before the line that
-/// says which run it is. Medium: a real run, then `status`.
+/// Round 18 asked that `prova status` name the run; ADR 0040 section 1 puts
+/// the headline, which names it, at the head of the one final block, after
+/// the output excerpt a failed run shows. Medium: a real run, then `status`.
 #[test]
-fn status_names_the_run_before_its_output_excerpt() {
+fn status_names_the_run_in_the_headline_after_its_output_excerpt() {
     let d = workspace("status-header");
     let o = prova(
         &d,
@@ -871,14 +874,14 @@ fn status_names_the_run_before_its_output_excerpt() {
     );
     let id = stdout(&o)
         .lines()
-        .find_map(|l| l.strip_prefix("run "))
+        .find_map(|l| l.strip_prefix("FAILED  run "))
         .and_then(|l| l.split_whitespace().next())
         .unwrap()
         .to_owned();
     let out = stdout(&prova(&d, &["status", &id]));
     let excerpt = out.find("output (last").expect(&out);
-    let header = out.find("run ").expect(&out);
-    assert!(header < excerpt, "{out}");
+    let header = out.find(&format!("FAILED  run {id}  ")).expect(&out);
+    assert!(excerpt < header, "{out}");
 }
 
 /// Round 12 count audit: a name-based subtest rule took JUnit's `x/y`

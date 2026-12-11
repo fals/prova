@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0013_quarantine_file.sql"),
     include_str!("migrations/0014_passed_in_iteration.sql"),
     include_str!("migrations/0015_history_indexes.sql"),
+    include_str!("migrations/0016_batches.sql"),
 ];
 
 pub struct Store {
@@ -53,6 +54,20 @@ pub struct Store {
     dir: PathBuf,
     repo: Option<crate::home::Repo>,
     fallback: bool,
+}
+
+/// A batch of suites run as one intent, as read back (ADR 0040 section 3).
+#[derive(Debug, Clone)]
+pub struct BatchRow {
+    pub id: String,
+    /// `first-failure`, `stall` or `done`: how the batch waits.
+    pub mode: String,
+    pub options: serde_json::Value,
+    /// The worktree the batch started in: its suites run there.
+    pub root: String,
+    /// Each suite, in order, with the run started for it (none yet if the
+    /// batch ended before it).
+    pub suites: Vec<(String, Option<String>)>,
 }
 
 /// A stored run, as read back.
@@ -270,22 +285,26 @@ impl Store {
     }
 
     pub fn create_run(&self, r: &NewRun<'_>) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO runs (id, suite, spec, cwd, code, env, machine, status, created_ms, origin)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'created', ?8, ?9)",
-            params![
-                r.id,
-                r.suite,
-                r.spec.to_string(),
-                r.cwd,
-                r.code,
-                r.env.to_string(),
-                r.machine.to_string(),
-                r.created_ms as i64,
-                r.origin.to_string()
-            ],
+        insert_run(&self.conn, r)
+    }
+
+    /// Creates a run for the suite at `position` of a batch, only if no one
+    /// has started that suite yet: the claim and the run are one transaction,
+    /// so two waiters never start it twice and a crash leaves no claim
+    /// without a run. Returns false when another waiter got there first.
+    pub fn create_batch_run(&self, batch: &str, position: usize, r: &NewRun<'_>) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let claimed = tx.execute(
+            "UPDATE batch_suites SET run_id = ?3
+             WHERE batch_id = ?1 AND position = ?2 AND run_id IS NULL",
+            params![batch, position as i64, r.id],
         )?;
-        Ok(())
+        if claimed != 1 {
+            return Ok(false);
+        }
+        insert_run(&tx, r)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// created -> running. Returns false when the run was cancelled first.
@@ -576,11 +595,19 @@ impl Store {
 
     /// Resolves `last` and unique id prefixes.
     pub fn resolve_run(&self, query: &str) -> Result<String> {
+        self.resolve_run_in(query, None)
+    }
+
+    /// Like `resolve_run`, but `last` is the newest run of one worktree when
+    /// `scope` is given (ADR 0040 section 4).
+    pub fn resolve_run_in(&self, query: &str, scope: Option<&str>) -> Result<String> {
         let id: Option<String> = if query == "last" {
             self.conn
                 .query_row(
-                    "SELECT id FROM runs ORDER BY created_ms DESC, id DESC LIMIT 1",
-                    [],
+                    "SELECT id FROM runs WHERE ?1 IS NULL
+                        OR COALESCE(json_extract(origin, '$.scope'), cwd) = ?1
+                     ORDER BY created_ms DESC, id DESC LIMIT 1",
+                    params![scope],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -608,6 +635,76 @@ impl Store {
             "{RUN_SELECT} ORDER BY created_ms DESC, id DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![limit as i64], row_to_run)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records a batch of suites run as one intent (ADR 0040 section 3).
+    pub fn create_batch(
+        &self,
+        id: &str,
+        mode: &str,
+        options: &serde_json::Value,
+        root: &str,
+        suites: &[String],
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO batches (id, mode, options, root, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                id,
+                mode,
+                options.to_string(),
+                root,
+                crate::ids::now_ms() as i64
+            ],
+        )?;
+        for (i, s) in suites.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO batch_suites (batch_id, position, suite) VALUES (?1, ?2, ?3)",
+                params![id, i as i64, s],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A batch by its id or a unique prefix of it.
+    pub fn batch(&self, query: &str) -> Result<BatchRow> {
+        let found: Vec<(String, String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, mode, options, root FROM batches WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2",
+            )?;
+            stmt.query_map(params![query], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let [(id, mode, options, root)] = found.as_slice() else {
+            return Err(StoreError::RunNotFound(query.into()));
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT suite, run_id FROM batch_suites WHERE batch_id = ?1 ORDER BY position",
+        )?;
+        let suites = stmt
+            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(BatchRow {
+            id: id.clone(),
+            mode: mode.clone(),
+            options: serde_json::from_str(options).unwrap_or_default(),
+            root: root.clone(),
+            suites,
+        })
+    }
+
+    /// The newest runs that ran in one worktree (ADR 0040 section 4). A run
+    /// recorded before scopes existed is placed by its directory.
+    pub fn recent_runs_in(&self, scope: &str, limit: usize) -> Result<Vec<RunRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{RUN_SELECT} WHERE COALESCE(json_extract(origin, '$.scope'), cwd) = ?1
+             ORDER BY created_ms DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![scope, limit as i64], row_to_run)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -765,6 +862,25 @@ fn insert_event(conn: &Connection, run: &str, seq: u64, ts: u64, kind: &EventKin
             ts as i64,
             kind.name(),
             serde_json::to_string(kind)?
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_run(conn: &rusqlite::Connection, r: &NewRun<'_>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO runs (id, suite, spec, cwd, code, env, machine, status, created_ms, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'created', ?8, ?9)",
+        params![
+            r.id,
+            r.suite,
+            r.spec.to_string(),
+            r.cwd,
+            r.code,
+            r.env.to_string(),
+            r.machine.to_string(),
+            r.created_ms as i64,
+            r.origin.to_string()
         ],
     )?;
     Ok(())

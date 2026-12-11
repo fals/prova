@@ -95,6 +95,7 @@ Then, in the fix loop (humans and agents alike):
 ```
 prova run default --until first-failure   # first failure, slow test, stall, or end
 prova run default --until done            # the result; `next:` continues if it takes longer
+prova run small medium lint --until done  # several suites in one command: a line each, the full output only for one that did not pass
 prova run default --select <test>
 prova history <test>            # new failure, flaky, or pre-existing?
 prova output <run>              # the kept excerpt; --test <name> for one failing test's output
@@ -376,8 +377,11 @@ ReadWriteMany volumes): give each job its own home, or one writer per volume.
 One central home per user: `~/.local/share/prova` (or `PROVA_HOME`),
 with one SQLite file per repository plus a small catalog. Clones and
 worktrees of the same repository (same first commit) share one history; the
-workspace itself keeps nothing. `prova status --all` and `prova flaky --all`
-look across every repository you work on. Every run records where it ran
+workspace itself keeps nothing. Each run records the worktree it ran in:
+`prova status` lists the runs of the worktree you are in (`--repo` lists
+every worktree's), and a run is compared with the last pass of its own
+worktree, else of an ancestor commit. `prova status --all` and `prova flaky
+--all` look across every repository you work on. Every run records where it ran
 (host, pod, node, actor: `PROVA_ACTOR`, CI job or user).
 
 Commands and output are stored as given, with owner-only permissions:
