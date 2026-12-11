@@ -440,3 +440,39 @@ fn lockwait_a_batch_treats_a_waiting_suite_as_still_running_and_goes_on_when_rel
     assert!(t.contains("suite ok2  run "), "{t}");
     assert!(t.contains("suite locked  run "), "{t}");
 }
+
+#[test]
+fn lockwait_a_batch_headline_does_not_count_a_running_or_waiting_suite_as_not_passed() {
+    // `ok` runs no test, so its pass is unverified: still a pass, not "did not
+    // pass". `locked` waits on a lock, `slow` just runs.
+    let toml = "[suite.ok]\nrun = \"true\"\n\n[suite.slow]\nrun = \"sleep 5\"\nstall_after = \"1m\"\n\n[suite.locked]\nrun = \"flock -x lock true\"\nstall_after = \"1s\"\n";
+    let d = workspace("headline", toml);
+    let holder = hold(&d.join("lock"));
+    let o = prova(
+        &d,
+        &["run", "ok", "locked", "--until", "done", "--max-wait", "3s"],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(5), "{text}");
+    let head = text.lines().next().unwrap();
+    assert!(
+        head.contains("1 passed unverified, 1 still running (waiting on a lock)"),
+        "{head}"
+    );
+    assert!(!head.contains("did not pass"), "{head}");
+    drop(holder);
+    let o = prova(
+        &d,
+        &["run", "ok", "slow", "--until", "done", "--max-wait", "2s"],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let head = text.lines().next().unwrap();
+    assert!(
+        head.contains("1 passed unverified, 1 still running"),
+        "{head}"
+    );
+    assert!(
+        !head.contains("waiting") && !head.contains("did not pass"),
+        "{head}"
+    );
+}

@@ -89,8 +89,9 @@ cut.
    gains `run_waiting` and `run_resumed`, and `--json` carries a `waiting`
    object (`holder_pid`, `holder_command`, `waited_ms`) while a run waits,
    not a new `status` value: the stored status stays `running`. A run is
-   looked at for a lock wait when its process tree used no CPU since the
-   last sample, and every 0.1 s while it waits; `run_waiting` is emitted
+   looked at for a lock wait at each 0.5 s sample (one read of
+   `/proc/locks`, the tree listed only when some waiter exists), and every
+   0.1 s while it waits; `run_waiting` is emitted
    when the wait starts and when its holder changes, at most every 5 s, and
    `waited_ms` counts from the start of the wait.
 3. **Several suites are one intent.** `prova run A B C [--until …]`:

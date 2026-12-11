@@ -98,8 +98,7 @@ What follows from the rules above, so it is not a surprise:
   another pid namespace (a container, the host), an OFD lock holder, or a
   holder that has exited is an unknown holder: the run waits and no pid is
   named. A holder inside the run's own tree is a deadlock, and stalls. The
-  poll is every 0.5 s, and only when the run's tree used no CPU since the
-  last sample, so a `stall_after` under about a second can fire before the
+  poll is every 0.5 s (and every 0.1 s once the run waits), so a `stall_after` under about a second can fire before the
   first look. An experiment trial leaves the time it spent blocked on a lock
   out of its `wall_ms` and its kill limit, looking every 0.1 s, so each end of
   a wait is off by up to that; the comparison says a trial waited, and the

@@ -221,6 +221,10 @@ pub fn foreign_lock_wait(
 #[cfg(target_os = "linux")]
 pub fn lock_wait(pids: &BTreeSet<u32>) -> Option<LockWait> {
     let text = std::fs::read_to_string("/proc/locks").ok()?;
+    // No blocked waiter anywhere: nothing of ours is one.
+    if !text.contains("->") {
+        return None;
+    }
     foreign_lock_wait(&text, pids, &|p| {
         std::path::Path::new(&format!("/proc/{p}")).exists()
     })

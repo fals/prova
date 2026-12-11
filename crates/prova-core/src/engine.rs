@@ -1282,9 +1282,10 @@ fn observe_child(
             if !s.pids.is_subset(&sample.pids) {
                 last_activity = now;
             }
-            // Whether the tree used no CPU and started nothing since the last
-            // sample: the only time a lock wait can be what it is doing.
-            check_lock_start = s.cpu_ticks == sample.cpu_ticks && s.pids.is_subset(&sample.pids);
+            // Look at every sample: a read of /proc/locks that finds no blocked
+            // waiter anywhere costs one small file read, and the tree is listed
+            // only when some waiter exists.
+            check_lock_start = true;
             sample = s;
             if terminating.is_none() && store.cancel_requested(run)? {
                 process::terminate_group(pgid);
@@ -1294,8 +1295,8 @@ fn observe_child(
             }
         }
         // A run blocked on a lock held by a process that is not its own is
-        // waiting, not stalled (ADR 0040 section 2). Looked for when the tree
-        // is idle, and every tick while it waits (the end is seen within 0.1 s).
+        // waiting, not stalled (ADR 0040 section 2). Looked for at each sample,
+        // and every tick while it waits (the end is seen within 0.1 s).
         if check_lock_start || lock_wait.is_some() {
             check_lock_start = false;
             match process::lock_wait(&sample.pids) {
