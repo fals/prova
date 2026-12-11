@@ -48,7 +48,18 @@ fn headline(s: &Summary) -> String {
                 // passes a run now).
                 "PASSED (quarantined failures set aside)".into()
             }
-            (Status::Finished, Some(Outcome::Passed)) => "PASSED".into(),
+            // Exit 0 with failures reported beside it: the verdict stays
+            // (the exit code), the headline says why the counts disagree
+            // with it, and the note below says the likely cause (#176).
+            (Status::Finished, Some(Outcome::Passed)) => {
+                let reported = (s.counts.failed + s.counts.errored)
+                    .max(s.framework.map_or(0, |(_, failed)| failed));
+                match reported {
+                    0 => "PASSED".into(),
+                    1 => "PASSED (exit 0; 1 failure reported: see note)".into(),
+                    n => format!("PASSED (exit 0; {n} failures reported: see note)"),
+                }
+            }
             (Status::Finished, Some(Outcome::Errored)) => "ERRORED".into(),
             (Status::Finished, _) => "FAILED".into(),
             (st, _) => st.as_str().to_uppercase(),
@@ -610,6 +621,9 @@ fn history_line(h: &serde_json::Value) -> String {
             // worktree's is named as such (ADR 0040 section 4).
             match p["from"].as_str() {
                 Some("this worktree") | None => "",
+                Some("same commit of another worktree") => {
+                    " (of another worktree, at the same commit)"
+                }
                 Some(_) => " (of another worktree, at an ancestor of this commit)",
             }
         )),

@@ -294,26 +294,40 @@ pub fn load(root: &Path) -> Result<Config, ConfigError> {
 /// `pass`, a bad duration, even broken TOML) must not turn the guard off, or
 /// the one file that names the suites would be the way around it. A table
 /// that parses gives each `[suite.NAME]`'s `run`; text that does not is
-/// scanned line by line for the same two things.
-pub fn suite_commands_unchecked(root: &Path) -> Vec<(String, String)> {
+/// scanned line by line for the same two things. The second value is a
+/// one-line warning when the text did not parse (with the error's line),
+/// for the guard to print so the agent sees why (#176).
+pub fn suite_commands_unchecked(root: &Path) -> (Vec<(String, String)>, Option<String>) {
     let Ok(text) = std::fs::read_to_string(root.join("prova.toml")) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    if let Ok(table) = text.parse::<toml::Table>() {
-        return table
-            .get("suite")
-            .and_then(toml::Value::as_table)
-            .map(|suites| {
-                suites
-                    .iter()
-                    .filter_map(|(name, v)| {
-                        let run = v.get("run")?.as_str()?;
-                        Some((name.clone(), run.to_owned()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
+    let err = match text.parse::<toml::Table>() {
+        Ok(table) => {
+            let suites = table
+                .get("suite")
+                .and_then(toml::Value::as_table)
+                .map(|suites| {
+                    suites
+                        .iter()
+                        .filter_map(|(name, v)| {
+                            let run = v.get("run")?.as_str()?;
+                            Some((name.clone(), run.to_owned()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return (suites, None);
+        }
+        Err(e) => e,
+    };
+    let at = err
+        .span()
+        .map(|r| text[..r.start.min(text.len())].matches('\n').count() + 1);
+    let warning = format!(
+        "prova guard: prova.toml does not parse{}: {}; suite commands are read from its lines, which may miss some",
+        at.map(|l| format!(" (line {l})")).unwrap_or_default(),
+        err.message().lines().next().unwrap_or("invalid TOML")
+    );
     let mut out = Vec::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
@@ -336,7 +350,7 @@ pub fn suite_commands_unchecked(root: &Path) -> Vec<(String, String)> {
             }
         }
     }
-    out
+    (out, Some(warning))
 }
 
 /// Implicit suite name for a bare command (ADR 0013): same command in the
@@ -439,6 +453,25 @@ pub fn runner(command: &str) -> Runner {
 /// command's framework (round 10: Maven got prova's name unchanged and ran
 /// nothing). Framework syntax already given passes through unchanged.
 pub fn framework_filter(command: &str, filter: &str) -> String {
+    framework_filter_in(command, filter, None)
+}
+
+/// `framework_filter` where the command runs: a Go word that names a package
+/// directory of `cwd` selects that package (as before; a test of the same
+/// name loses to the directory).
+pub fn framework_filter_in(command: &str, filter: &str, cwd: Option<&Path>) -> String {
+    let translated = translate_filter(command, filter, cwd);
+    // A selection never widens: a name that translates to nothing (a case
+    // `(x)` cut to its empty method, a trailing `::`) would match every
+    // test in the framework's own filter, so it stays as it was given.
+    if translated.trim().is_empty() {
+        filter.to_owned()
+    } else {
+        translated
+    }
+}
+
+fn translate_filter(command: &str, filter: &str, cwd: Option<&Path>) -> String {
     let runner = runner(command);
     if runner == Runner::Go {
         // A pattern the user wrote (`^TestDiv`) passes through.
@@ -447,7 +480,7 @@ pub fn framework_filter(command: &str, filter: &str) -> String {
         }
         // `go test -run` matches test names, not packages: a package runs
         // every test, and the run is checked for that package's.
-        if go_package_selection(filter) {
+        if go_package_selection(filter, cwd) {
             return ".".to_owned();
         }
         return go_run_pattern(go_test_part(filter));
@@ -686,15 +719,52 @@ pub fn go_test_name(name: &str) -> bool {
     })
 }
 
-/// A Go selection of a package (`example.com/m/pkg`, `./pkg`): no test
-/// name, no pattern the user wrote.
-pub fn go_package_selection(sel: &str) -> bool {
-    let first = sel.trim_start_matches("./").split('/').next().unwrap_or("");
+/// A Go selection of a package (`example.com/m/pkg`, `./pkg`, `pkg/sub`):
+/// a path with a directory in it, no test name, no pattern the user wrote.
+/// A plain word (`Foo`, `calc`) is a test name, not a package: it selects
+/// that name and, if nothing has it, nothing (issue #176: it used to widen
+/// to every test). A path whose first segment is capitalized (`Foo/bar`)
+/// is read as a subtest.
+pub fn go_package_selection(sel: &str, cwd: Option<&Path>) -> bool {
+    // A word that names a package directory of the module (`calc` for
+    // `./calc`) is that package, whatever else it could be.
+    if let Some(dir) = cwd
+        && go_package_dir(dir, sel)
+    {
+        return true;
+    }
     // A pattern (`(TestA|TestB)`, `.*Foo`) is the user's, not a path.
     let path = sel
         .chars()
         .all(|c| c.is_alphanumeric() || "_-./~".contains(c));
-    path && !sel.contains("::") && !go_test_name(first)
+    if !path || sel.contains("::") {
+        return false;
+    }
+    let rooted = sel.strip_prefix("./");
+    let body = rooted.unwrap_or(sel);
+    let first = body.split('/').next().unwrap_or("");
+    if first.is_empty() || go_test_name(first) {
+        return false;
+    }
+    rooted.is_some() || (body.contains('/') && !first.starts_with(char::is_uppercase))
+}
+
+/// Whether `sel` names a directory of `cwd` with Go files in it.
+fn go_package_dir(cwd: &Path, sel: &str) -> bool {
+    let rel = sel.trim_start_matches("./");
+    if rel.is_empty()
+        || rel.contains("..")
+        || !rel
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_-./~".contains(c))
+    {
+        return false;
+    }
+    std::fs::read_dir(cwd.join(rel)).is_ok_and(|mut d| {
+        d.any(|e| {
+            e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "go") && e.path().is_file())
+        })
+    })
 }
 
 /// A Go selection's test without its package: after the first `::` when
@@ -897,7 +967,7 @@ impl Config {
         let command = match selection {
             None => s.run.clone(),
             Some(f) => {
-                if f.is_empty() || f.starts_with('-') || f.chars().any(char::is_control) {
+                if f.trim().is_empty() || f.starts_with('-') || f.chars().any(char::is_control) {
                     return Err(ConfigError::BadSelection(f.into()));
                 }
                 // The filter is passed in PROVA_FILTER and expanded by the shell
@@ -965,6 +1035,109 @@ impl Config {
 
 #[cfg(test)]
 mod filter_tests {
+    /// Issue #176: a Go selection that is a plain word (`Foo`, a name prova
+    /// does not know) became `.` and ran everything. Matrix: framework x
+    /// selection shape; the invariant is that no translation is empty or a
+    /// match-all, and that a Go name selects that name, anchored and escaped.
+    #[test]
+    fn a_selection_never_widens_to_run_all_in_any_framework() {
+        use super::framework_filter as f;
+        let commands = [
+            ("go", "go test -json -run \"$PROVA_FILTER\" ./..."),
+            ("pytest", "python3 -m pytest -k \"$PROVA_FILTER\""),
+            ("jest", "npx jest -t \"$PROVA_FILTER\""),
+            ("vitest", "npx vitest run -t \"$PROVA_FILTER\""),
+            ("surefire", "mvn -q test -Dtest=\"$PROVA_FILTER\""),
+            (
+                "vstest",
+                "dotnet test --filter \"FullyQualifiedName~$PROVA_FILTER\"",
+            ),
+            ("other", "make test TESTS=\"$PROVA_FILTER\""),
+        ];
+        let shapes = [
+            "Foo",
+            "zzz_unknown",
+            "calc",
+            "pkg::Foo",
+            "pkg::Foo/bar",
+            "Foo/bar",
+            "a.b(c)+[d]*",
+            "(x)",
+            "[1]",
+            "pkg::",
+            "Foo::",
+            "::Foo",
+            ".",
+            "..",
+            "./",
+            ".*",
+            "a b",
+        ];
+        for (fw, cmd) in commands {
+            for shape in shapes {
+                let got = f(cmd, shape);
+                // `-k .`, `~.` and `-Dtest=.` are substring filters the user
+                // wrote, and their own: prova translates only Go and JS
+                // selections into patterns.
+                let dots = shape.starts_with('.') && !matches!(fw, "go" | "jest" | "vitest");
+                assert!(
+                    !got.trim().is_empty()
+                        && (dots || !matches!(got.as_str(), "." | ".*" | "^" | "$" | "^$")),
+                    "{fw}: {shape:?} widened to {got:?}"
+                );
+            }
+        }
+        let go = commands[0].1;
+        assert_eq!(f(go, "Foo"), "^Foo$");
+        assert_eq!(f(go, "calc"), "^calc$");
+        assert_eq!(f(go, "zzz_unknown"), "^zzz_unknown$");
+        // An unknown name after `::` stays whole: it matches nothing, not all.
+        assert_eq!(f(go, "pkg::Foo/bar"), "^pkg::Foo$/^bar$");
+        assert_eq!(f(go, "Foo/bar"), "^Foo$/^bar$");
+        assert_eq!(f(go, "."), r"^\.$");
+        assert_eq!(f(go, ".*"), r"^\.\*$");
+        assert_eq!(f(go, "a.b(c)+[d]*"), r"^a\.b\(c\)\+\[d\]\*$");
+        // A package path still selects its package, and says so in the check.
+        assert_eq!(f(go, "example.com/m/pkg"), ".");
+        assert_eq!(f(go, "./pkg"), ".");
+        assert!(super::go_package_selection("internal/foo", None));
+        assert!(!super::go_package_selection("Foo", None));
+        assert!(!super::go_package_selection(".", None));
+        assert!(!super::go_package_selection("Foo/bar", None));
+    }
+
+    /// A plain word that names a package directory of the module (`calc` for
+    /// `./calc`) is that package, not a test name that would match nothing.
+    /// Matrix, the word x what the directory holds: a root package with Go
+    /// files (package); a directory with no Go files (a test name); no
+    /// directory (a test name); a directory and a test of one name (the
+    /// directory wins, as it always did).
+    #[test]
+    fn a_go_word_that_names_a_package_directory_selects_the_package() {
+        use super::framework_filter_in as f;
+        let go = "go test -json -run \"$PROVA_FILTER\" ./...";
+        let root = std::env::temp_dir().join(format!("prova-gopkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["calc", "docs", "Echo"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("calc/calc_test.go"), "package calc\n").unwrap();
+        std::fs::write(root.join("Echo/echo.go"), "package echo\n").unwrap();
+        std::fs::write(root.join("docs/readme.md"), "x\n").unwrap();
+        let at = Some(root.as_path());
+        assert_eq!(f(go, "calc", at), ".", "root package");
+        assert_eq!(f(go, "./calc", at), ".");
+        assert_eq!(f(go, "docs", at), "^docs$", "no Go files: a test name");
+        assert_eq!(f(go, "nope", at), "^nope$", "no directory: a test name");
+        assert_eq!(f(go, "calc", None), "^calc$", "no place to look");
+        // A directory and a test named alike: the directory wins.
+        assert_eq!(f(go, "Echo", at), ".");
+        assert_eq!(f(go, "TestEcho", at), "^TestEcho$");
+        // The directory check never leaves the module.
+        assert!(!super::go_package_dir(&root, "../calc"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Owner's e2e suite: `go test -run` takes a regular expression per
     /// subtest level, so a name was a pattern: `(` made an invalid regexp,
     /// `.` matched anything, and `TestEcho` also ran `TestEchoClient`.
@@ -1254,10 +1427,17 @@ mod tests {
             CommandSpec::Shell("make test TEST=\"$PROVA_FILTER\"".into())
         );
         assert_eq!(spec.selection.as_deref(), Some("parser"));
-        assert!(matches!(
-            c.run_spec("small", Some("-x")),
-            Err(ConfigError::BadSelection(_))
-        ));
+        // Shapes that select nothing nameable are refused (exit 2), never
+        // passed on: an empty `-k ""` would match every test.
+        for bad in ["-x", "", " ", "\t", "  \n"] {
+            assert!(
+                matches!(
+                    c.run_spec("small", Some(bad)),
+                    Err(ConfigError::BadSelection(_))
+                ),
+                "{bad:?}"
+            );
+        }
         assert_eq!(spec.stall_after_ms, 20_000);
         // Round 16: a recipe for a tool the select command does not run.
         assert!(super::recipe_applies("gotestsum-json", "make test"));

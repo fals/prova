@@ -20,8 +20,20 @@ needs attention.
 
    A first failure or a slow test ends the wait with the run still going:
    prova exits 5 (not 1), the block shows FAILING and the failure, and
-   `next:` is the wait command. Fix the failure and keep waiting; only a
-   finished run's exit code is the verdict. A stall exits 3.
+   `next:` offers three choices (the real line):
+
+   ```
+   next: fix and rerun, or `prova cancel 3fa9`; `prova wait 3fa9 --after 14` to keep watching
+   ```
+
+   - Fix the failure and rerun (the run goes on meanwhile, or cancel it).
+   - `prova cancel <run>` stops it when you already know enough.
+   - `prova wait <run> --after N` keeps watching: it returns the events
+     after number N (the line gives the N the block ended at), so it
+     reports the next failure, a slow test, a stall or the end, and not the
+     failure you just read again.
+
+   Only a finished run's exit code is the verdict. A stall exits 3.
 
    When the budget ends first, prova exits 5 and prints the one command to
    continue (`next: prova wait <run> --until done`): run exactly that, once
@@ -140,7 +152,10 @@ needs attention.
    - `PASSED` is exit 0 and nothing else: the exit code is the verdict
      (ADR 0041); any other exit is `FAILED`, and exit 126 or 127 (the
      command could not run) is `ERRORED`. What prova reads in the output
-     never changes it. `warning:` lines under a pass (a known flaky test
+     never changes it. When failures were reported while the command exited
+     0, the headline says so: `PASSED (exit 0; 2 failures reported: see
+     note)`: the run still passed, and the `note:` gives the likely cause (a
+     pipe, `|| true`) and the fix. `warning:` lines under a pass (a known flaky test
      passed, tests missing since the last pass, a retry) are about the
      tests' history: read them before reporting "tests pass".
    - `note: no test was observed: this verdict rests on the exit code
