@@ -27,10 +27,15 @@ fn budget_why(t: &prova_core::engine::SlowTest) -> &'static str {
     }
 }
 
+/// The verdict or state in words: how a headline and a batch line begin.
+pub fn verdict(s: &Summary) -> String {
+    headline(s)
+}
+
 fn headline(s: &Summary) -> String {
     match s.reason {
         WaitReason::Running => "RUNNING".into(),
-        WaitReason::Stall => "STALLED".into(),
+        WaitReason::Stall => "STALLED (still running, no verdict)".into(),
         WaitReason::Slow => "SLOW TEST (run still going)".into(),
         WaitReason::Failure => "FAILING (run still going)".into(),
         WaitReason::Done => match (s.status, s.outcome) {
@@ -108,46 +113,24 @@ fn print_summary(s: &Summary, json: bool, until: Option<prova_core::engine::Unti
         println!("{}", serde_json::to_string(s).unwrap_or_default());
         return;
     }
+    print_block(s, until, true);
+}
+
+/// The final block of one run: output excerpt (not a pass only), headline,
+/// details, and `next:` unless a batch prints its own (ADR 0040 sections 1
+/// and 3).
+pub fn print_block(s: &Summary, until: Option<prova_core::engine::Until>, with_next: bool) {
     let dur = format_duration(std::time::Duration::from_millis(s.elapsed_ms));
-    // The command's own output first, prova's verdict last: what is read
-    // last is what prova concluded (passed, failed, history, next).
-    // `status` and `cancel` name the run first (round 18): there is no wait
-    // whose result the excerpt precedes.
-    let header = format!("run {}  suite {}  `{}`", s.run, s.suite, s.command);
-    if until.is_none() {
-        println!("{header}");
-    }
+    // ADR 0040 section 1: one final block, read whole. What the run itself
+    // printed comes first, and only for a run that did not pass (the
+    // excerpt is empty for a pass); then the block: the headline (verdict,
+    // run, suite, counts), failures, warnings and notes, `next:` last.
     if !s.output_tail.is_empty() {
         println!("output (last {} lines):", s.output_tail.len());
         for l in &s.output_tail {
             println!("  | {}", clean(l));
         }
     }
-    if until.is_some() {
-        println!("{header}");
-    }
-    let mut line = format!("{}  {dur}", headline(s));
-    if let Some(c) = s.exit_code {
-        line.push_str(&format!("  exit {c}"));
-    }
-    // While running, the level is what prova has seen so far: result files
-    // and late streams can raise it at the end (round 7).
-    let so_far = if s.status.is_terminal() {
-        ""
-    } else {
-        " so far"
-    };
-    line.push_str(&format!(
-        "  level{so_far} {}{}  code {}",
-        level_name(s.level),
-        if s.with_result_files {
-            " + result files"
-        } else {
-            ""
-        },
-        s.code
-    ));
-    println!("{line}");
     let c = &s.counts;
     let seen = c.results();
     // When the framework counted more than prova saw, say both (ADR 0018).
@@ -175,9 +158,13 @@ fn print_summary(s: &Summary, json: bool, until: Option<prova_core::engine::Unti
     } else {
         format!("{} errored", c.errored)
     };
+    let mut line = format!("{}  run {}  suite {}  {dur}", headline(s), s.run, s.suite);
+    if let Some(code) = s.exit_code {
+        line.push_str(&format!("  exit {code}"));
+    }
     if seen > 0 || !counted.is_empty() {
-        println!(
-            "tests: {} passed, {} failed, {errored}, {} skipped{}{}{counted}",
+        line.push_str(&format!(
+            "  tests: {} passed, {} failed, {errored}, {} skipped{}{}{counted}",
             c.passed,
             c.failed,
             c.skipped,
@@ -203,8 +190,27 @@ fn print_summary(s: &Summary, json: bool, until: Option<prova_core::engine::Unti
             } else {
                 String::new()
             }
-        );
+        ));
     }
+    println!("{line}");
+    // While running, the level is what prova has seen so far: result files
+    // and late streams can raise it at the end (round 7).
+    let so_far = if s.status.is_terminal() {
+        ""
+    } else {
+        " so far"
+    };
+    println!(
+        "command: `{}`  level{so_far} {}{}  code {}",
+        s.command,
+        level_name(s.level),
+        if s.with_result_files {
+            " + result files"
+        } else {
+            ""
+        },
+        s.code
+    );
     for f in &s.failures {
         // An errored test is not a failed assertion; a test cut off by the
         // end of the run is neither (round 5).
@@ -327,7 +333,15 @@ fn print_summary(s: &Summary, json: bool, until: Option<prova_core::engine::Unti
     if let Some(h) = &s.history {
         println!("history: {}", history_line(h));
     }
-    println!("next: {}", next(s, until));
+    if with_next {
+        println!("next: {}", next(s, until));
+    }
+}
+
+/// The `next:` text of one run (a batch ends with its first unfinished
+/// suite's).
+pub fn next_of(s: &Summary, until: Option<prova_core::engine::Until>) -> String {
+    next(s, until)
 }
 
 /// "expires in 13d", or "expired", from the current time.
@@ -667,9 +681,11 @@ fn next(s: &Summary, until: Option<prova_core::engine::Until>) -> String {
             "fix and rerun, or `prova cancel {}`; `prova wait {} --after {}` to keep watching",
             s.run, s.run, s.last_seq
         ),
+        // The run is still going and has no verdict: the wait command comes
+        // first (ADR 0040 section 1), the way out of a real hang second.
         WaitReason::Stall | WaitReason::Slow => format!(
-            "prova cancel {}  (or `prova wait {} --after {}` if it is expected)",
-            s.run, s.run, s.last_seq
+            "prova wait {} --after {}  (still running; `prova cancel {}` if it is hung)",
+            s.run, s.last_seq, s.run
         ),
         WaitReason::Done
             if s.outcome == Some(Outcome::Passed)

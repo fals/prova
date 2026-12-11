@@ -33,6 +33,12 @@ pub fn new_run_id() -> String {
     sha256_hex(seed.as_bytes())[..8].to_owned()
 }
 
+/// A batch id (ADR 0040 section 3): `b-` and hex, so it cannot be mistaken
+/// for a run id.
+pub fn new_batch_id() -> String {
+    format!("b-{}", new_run_id())
+}
+
 /// Parses `500ms`, `30s`, `10m`, `2h`; a bare number means seconds.
 pub fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim();

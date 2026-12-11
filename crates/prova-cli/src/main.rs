@@ -1,5 +1,6 @@
 //! `prova` command line (ADR 0009). Primary conduit for agents and humans.
 
+mod batch;
 mod guard;
 mod mcp;
 mod render;
@@ -134,11 +135,18 @@ Examples:
   prova run unit --until done                the result (waits up to 9m, then prints `next:`)
   prova run unit --select tests::divides     rerun one test (the suite's `select` template)
   prova run unit --repeat 10                 is it flaky? each test's pass/fail tally
-  prova run unit --detach                    start, print the run id, return; then `prova wait`")]
+  prova run unit --detach                    start, print the run id, return; then `prova wait`
+  prova run small medium spec --until done   several suites: a line each, the full output only for one that
+                                             did not pass; exit 4 > 3 > 1 > 5 > 0; `next: prova wait <batch>` if cut short
+
+The output is one block read whole: the headline (verdict, run id, suite, counts) first, then
+failures, warnings and notes, and `next:` last. Do not pipe it through grep, head or tail.")]
     Run {
-        /// Suite name from prova.toml (omit it and give a command after `--`).
+        /// Suite names from prova.toml (omit them and give a command after
+        /// `--`). Several run one after another as one batch: a line each,
+        /// the full output only for a suite that did not pass.
         #[arg(add = ArgValueCompleter::new(complete_suites))]
-        suite: Option<String>,
+        suite: Vec<String>,
         /// Run only tests matching this filter (uses the suite's `select`).
         #[arg(long, value_name = "TEST", add = ArgValueCompleter::new(complete_tests))]
         select: Option<String>,
@@ -184,14 +192,17 @@ Examples:
 Examples:
   prova wait                         the latest run: first failure, slow test, stall or end
   prova wait 3fa9 --until done       its result (up to 9m)
-  prova wait 3fa9 --after 14         only events after #14 (the `next:` line gives it)")]
+  prova wait 3fa9 --after 14         only events after #14 (the `next:` line gives it)
+  prova wait b-3fa9                  finish a batch (`prova run a b c`): waits for the suite running, runs the rest,
+                                     in the batch's own --until mode")]
     Wait {
         /// Run id, a unique prefix of it, or `last`.
         #[arg(default_value = "last", add = ArgValueCompleter::new(complete_runs))]
         run: String,
-        /// What to wait for.
-        #[arg(long, value_enum, default_value = "first-failure")]
-        until: UntilArg,
+        /// What to wait for (default `first-failure`). A batch id keeps the
+        /// `--until` it was started with: giving one is a usage error.
+        #[arg(long, value_enum)]
+        until: Option<UntilArg>,
         /// Default: 9m for `--until done` (under the usual 10-minute limit of
         /// one tool call), 30s otherwise.
         #[arg(long, value_name = "DURATION")]
@@ -229,9 +240,11 @@ Example:
     /// Show one run, or recent runs.
     #[command(after_help = "\
 Examples:
-  prova status              recent runs of this repository
+  prova status              recent runs of this worktree (the one you are in)
+  prova status --repo       recent runs of every worktree of this repository
   prova status last         the latest run: result, warnings, failures
-  prova status --all        recent runs of every repository")]
+  prova status b-3fa9       a batch: a line per suite
+  prova status --all        recent runs of every repository on this machine")]
     Status {
         /// Run id, a unique prefix of it, or `last`; omit for recent runs.
         #[arg(add = ArgValueCompleter::new(complete_runs))]
@@ -239,6 +252,9 @@ Examples:
         /// Recent runs of every repository known to this prova home.
         #[arg(long, conflicts_with = "run")]
         all: bool,
+        /// Recent runs of every worktree of this repository, not only this one.
+        #[arg(long, conflicts_with_all = ["run", "all"])]
+        repo: bool,
         /// JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -2885,6 +2901,34 @@ fn quarantine_cmd(store: &Store, action: QuarantineCmd) -> Result<u8> {
     }
 }
 
+/// A run id, a prefix, or `last`: the newest run of this worktree (ADR 0040
+/// section 4), so another agent's newer run is never taken for yours.
+fn resolve_run(store: &Store, query: &str) -> Result<String> {
+    let scope = std::env::current_dir()
+        .ok()
+        .map(|d| prova_core::scope::scope_of(&d));
+    let id = match store.resolve_run_in(query, scope.as_deref()) {
+        Ok(id) => id,
+        Err(e) if query == "last" && store.resolve_run(query).is_ok() => {
+            return Err(anyhow!(
+                "no run in this worktree ({}) yet; `prova status --repo` lists the runs of the other worktrees of this repository",
+                scope.unwrap_or_default()
+            ))
+            .context(e.to_string());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if query == "last"
+        && let Ok(newest) = store.resolve_run(query)
+        && newest != id
+    {
+        eprintln!(
+            "prova: note: `last` is run {id}, the newest of this worktree; run {newest}, of another worktree, is newer (`prova status --repo`)"
+        );
+    }
+    Ok(id)
+}
+
 fn open_here() -> Result<(Store, PathBuf, PathBuf)> {
     let cwd = std::env::current_dir()?;
     let root = config::find_root(&cwd);
@@ -3130,6 +3174,38 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
         } => {
             let (store, root, cwd) = open_here()?;
             let cfg = config::load(&root)?;
+            let mut suite = suite;
+            // Several suites are one intent (ADR 0040 section 3).
+            if suite.len() > 1 {
+                if !command.is_empty() {
+                    return Err(UsageError(
+                        "give suite names or a command after --, not both".into(),
+                    )
+                    .into());
+                }
+                if detach || select.is_some() || repeat.is_some() {
+                    return Err(UsageError(
+                        "--detach, --select and --repeat take one suite; several suites run as one batch with `prova run a b c --until done`".into(),
+                    )
+                    .into());
+                }
+                let opts = batch::Options {
+                    stall_after_ms: duration_arg(&stall_after, "stall-after")?,
+                    kill_after_ms: duration_arg(&kill_after, "kill-after")?,
+                    inject,
+                    keep_output,
+                };
+                return batch::start(
+                    &store,
+                    &root,
+                    &cfg,
+                    &suite,
+                    until.unwrap_or(UntilArg::Done),
+                    opts,
+                    (max_wait.as_deref(), json),
+                );
+            }
+            let suite: Option<String> = suite.pop();
             // `prova run -- make test --detach` passes --detach to make.
             const OWN_FLAGS: &[&str] = &[
                 "--detach",
@@ -3310,8 +3386,19 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             after,
             json,
         } => {
-            let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let (store, root, _) = open_here()?;
+            // A batch id continues the batch in the mode it started with.
+            if run.starts_with("b-") {
+                if until.is_some() {
+                    return Err(UsageError(
+                        "a batch keeps its own --until (the one `prova run a b c` was started with): leave it out".into(),
+                    )
+                    .into());
+                }
+                return batch::resume(&store, &root, &run, max_wait.as_deref(), json);
+            }
+            let id = resolve_run(&store, &run)?;
+            let until = until.unwrap_or(UntilArg::FirstFailure);
             let max = wait_budget(until, max_wait.as_deref())?;
             let max = first_wait_budget(
                 until,
@@ -3332,14 +3419,14 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
         }
         Cmd::Forget { run, reason } => {
             let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             store.forget(&id, &reason)?;
             println!("run {id} no longer counts in any test's history ({reason})");
             Ok(exit::PASSED)
         }
         Cmd::Cancel { run } => {
             let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             if store.cancel_created(&id, now_ms())? {
                 println!("run {id} cancelled before start");
                 return Ok(exit::PASSED);
@@ -3392,11 +3479,14 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             }
             Ok(exit::PASSED)
         }
-        Cmd::Status { run, json, .. } => {
-            let (store, _, _) = open_here()?;
+        Cmd::Status {
+            run, json, repo, ..
+        } => {
+            let (store, _, cwd) = open_here()?;
             match run {
+                Some(r) if r.starts_with("b-") => batch::show(&store, &r, json),
                 Some(r) => {
-                    let id = store.resolve_run(&r)?;
+                    let id = resolve_run(&store, &r)?;
                     let seq = store.last_seq(&id)?;
                     let row = store.run(&id)?;
                     let reason = if row.status.is_terminal() {
@@ -3414,18 +3504,58 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                     Ok(exit_code(&s))
                 }
                 None => {
-                    let mut runs = store.recent_runs(20)?;
+                    // The runs of this worktree, unless `--repo` widens it
+                    // (ADR 0040 section 4).
+                    let scope = prova_core::scope::scope_of(&cwd);
+                    let load = |store: &Store| -> Result<Vec<prova_core::store::RunRow>> {
+                        Ok(if repo {
+                            store.recent_runs(20)?
+                        } else {
+                            store.recent_runs_in(&scope, 20)?
+                        })
+                    };
+                    let mut runs = load(&store)?;
                     if engine::reap_orphans(&store, &runs)? {
-                        runs = store.recent_runs(20)?;
+                        runs = load(&store)?;
                     }
-                    render::runs(&runs, &engine::unverified_runs(&store, &runs)?, json);
+                    if json {
+                        render::runs(&runs, &engine::unverified_runs(&store, &runs)?, true);
+                    } else if repo {
+                        println!("runs of every worktree of this repository");
+                        let mut groups: Vec<(String, Vec<prova_core::store::RunRow>)> = Vec::new();
+                        for r in runs {
+                            let at = r.origin["scope"]
+                                .as_str()
+                                .unwrap_or(r.cwd.as_str())
+                                .to_owned();
+                            match groups.iter_mut().find(|(g, _)| *g == at) {
+                                Some((_, v)) => v.push(r),
+                                None => groups.push((at, vec![r])),
+                            }
+                        }
+                        for (at, rows) in groups {
+                            println!("== {at}");
+                            render::runs(&rows, &engine::unverified_runs(&store, &rows)?, false);
+                        }
+                    } else {
+                        println!(
+                            "runs in this worktree ({scope}); `prova status --repo` lists every worktree of this repository"
+                        );
+                        if runs.is_empty() {
+                            println!(
+                                "none yet: start one with `prova run <suite>` or `prova run -- <your test command>`"
+                            );
+                        } else {
+                            render::runs(&runs, &engine::unverified_runs(&store, &runs)?, false);
+                        }
+                    }
                     Ok(exit::PASSED)
                 }
             }
         }
         Cmd::Events { run, after, follow } => {
             let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             let mut cursor = after;
             loop {
                 let events = store.events_after(&id, cursor)?;
@@ -3449,7 +3579,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             json,
         } => {
             let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             print_output(&store, &id, tail, test.as_deref(), json)
         }
         Cmd::History {
@@ -3792,8 +3922,8 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             let (store, _, _) = open_here()?;
             let d = analysis::diff(
                 &store,
-                &store.resolve_run(&base)?,
-                &store.resolve_run(&head)?,
+                &resolve_run(&store, &base)?,
+                &resolve_run(&store, &head)?,
             )?;
             if json {
                 println!("{}", serde_json::to_string(&d)?);
