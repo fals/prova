@@ -191,10 +191,12 @@ fn the_lucky_accept_caveat_is_on_the_accept_not_the_reject() {
     assert_eq!(text.matches("lucky ACCEPT").count(), 1, "{text}");
     let first_block_end = text
         .find("\nREJECT")
-        .or_else(|| text.find("\nexperiment b"));
-    if let Some(end) = first_block_end {
-        assert!(text.find("lucky ACCEPT").unwrap() < end, "{text}");
-    }
+        .or_else(|| text.find("\nexperiment b"))
+        .expect("b's block starts after a's");
+    assert!(
+        text.find("lucky ACCEPT").unwrap() < first_block_end,
+        "{text}"
+    );
 }
 
 // ------------------------------------------------------------------ guard
@@ -226,9 +228,10 @@ fn guard(d: &Path, command: &str) -> Output {
 }
 
 /// Item 7: matrix, prova.toml state x command. A prova.toml that is not
-/// TOML names no suite command, so the guard cannot know one: it does not
-/// guess, it allows that command and says why on stderr, with the line of
-/// the parse error. What needs no suite (prova's output piped, a read of the
+/// TOML is scanned line by line for its suites' `run` commands (the one
+/// file that names them must not be the way around the guard): the raw
+/// command is blocked, and one stderr line says the file does not parse,
+/// with the line of the error. What needs no suite (prova's output piped, a read of the
 /// store) is blocked whatever the file says; a valid file that prova refuses
 /// (an old key) still names its suites and blocks.
 #[test]
@@ -244,12 +247,22 @@ fn the_guard_says_when_prova_toml_does_not_parse() {
     .unwrap();
     let o = guard(&d, "make test");
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
-    assert_eq!(o.status.code(), Some(0), "{err}");
-    assert_eq!(err.trim().lines().count(), 1, "one line: {err}");
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "a raw suite command is blocked: {err}"
+    );
+    assert!(err.contains("prova run unit"), "{err}");
     assert!(
         err.contains("prova.toml does not parse") && err.contains("line 3"),
         "{err}"
     );
+    // The warning is one line of its own, printed also when nothing blocks.
+    let o = guard(&d, "ls");
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert_eq!(err.trim().lines().count(), 1, "one line: {err}");
+    assert!(err.contains("line 3"), "{err}");
     // Suite-free rules still hold.
     let o = guard(&d, "prova status | grep passed");
     assert_eq!(
@@ -329,7 +342,7 @@ fn the_test_skill_teaches_the_three_choices_of_a_first_failure() {
             "sh",
             "-c",
             &format!(
-                "{WORK}echo 'test calc::a ... FAILED'; echo 'failures:'; echo '    calc::a'; sleep 30"
+                "{WORK}echo 'test calc::a ... FAILED'; echo 'failures:'; echo '    calc::a'; sleep 5"
             ),
         ],
     );
@@ -342,12 +355,16 @@ fn the_test_skill_teaches_the_three_choices_of_a_first_failure() {
         "{text}"
     );
     // Stop the sleeping run.
-    let run = text
-        .lines()
-        .flat_map(|l| l.split_whitespace())
-        .find(|w| w.len() == 8 && w.chars().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or("last")
-        .to_owned();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let run = words
+        .windows(2)
+        .find(|w| w[0] == "run")
+        .map(|w| w[1].to_owned())
+        .expect("the block names its run");
+    assert!(
+        run.len() == 8 && run.chars().all(|c| c.is_ascii_hexdigit()),
+        "run id: {run}"
+    );
     prova(&d, &["cancel", &run]);
     let skill = std::fs::read_to_string(format!(
         "{}/../../skills/prova-test/SKILL.md",
@@ -408,4 +425,26 @@ fn a_passed_headline_with_failures_reported_carries_a_hint() {
     let (code, h) = head("echo 'test a::b ... FAILED'; exit 1");
     assert_eq!(code, Some(1), "{h}");
     assert!(h.starts_with("FAILED  run "), "{h}");
+}
+
+/// Item 3 of the review: an empty or blank `--select` is a usage error (exit
+/// 2), whatever the framework: `-k ""` would run every test.
+#[test]
+fn an_empty_or_blank_selection_is_a_usage_error() {
+    let d = workspace("blanksel");
+    std::fs::write(
+        d.join("prova.toml"),
+        "[suite.unit]\nrun = \"true\"\nselect = \"python3 -m pytest -k {filter}\"\n",
+    )
+    .unwrap();
+    for sel in ["", " ", "\t"] {
+        let o = prova(&d, &["run", "unit", "--select", sel]);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "{sel:?}: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
 }

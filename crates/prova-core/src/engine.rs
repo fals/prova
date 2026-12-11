@@ -1014,7 +1014,13 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
     let framework_filter = spec
         .selection
         .as_deref()
-        .map(|f| crate::config::framework_filter(&spec.command.raw(), f))
+        .map(|f| {
+            crate::config::framework_filter_in(
+                &spec.command.raw(),
+                f,
+                Some(std::path::Path::new(&row.cwd)),
+            )
+        })
         .unwrap_or_default();
     // The node id pytest takes as its own argument, if a file resolves.
     let node = spec
@@ -1081,7 +1087,11 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
     // A parameterized case's selection that the framework can only take as
     // its whole method: all its cases run (round 15: no word of it).
     if let Some(sel) = spec.selection.as_deref() {
-        let filter = crate::config::framework_filter(&spec.command.raw(), sel);
+        let filter = crate::config::framework_filter_in(
+            &spec.command.raw(),
+            sel,
+            Some(std::path::Path::new(&row.cwd)),
+        );
         if (sel.ends_with(']') || sel.ends_with(')')) && sel.contains('(') && !filter.contains('(')
         {
             sup.emit(EventKind::RunNote {
@@ -1617,7 +1627,8 @@ fn observe_child(
                 || (runner == crate::config::Runner::Other && dotted_name(sel) && !js_file);
             let trx = dotnet && !by_method.is_empty();
             let checked = if trx { &by_method } else { &results };
-            let mut ran = selection_ran(sel, checked, runner);
+            let cwd = store.run(run)?.cwd;
+            let mut ran = selection_ran(sel, checked, runner, Some(std::path::Path::new(&cwd)));
             // A script that runs .NET beside another framework hides the
             // runner: a dotted selection that no test of the TRX file has
             // may be that framework's (a Java class, a pytest module or
@@ -1639,7 +1650,8 @@ fn observe_child(
                     .map(|(k, o)| (key_display(k).replace('$', "."), *o))
                     .collect();
                 if !placed.is_empty()
-                    && selection_ran(sel, &placed, crate::config::Runner::Pytest) == Some(true)
+                    && selection_ran(sel, &placed, crate::config::Runner::Pytest, None)
+                        == Some(true)
                 {
                     ran = Some(true);
                 }
@@ -2891,12 +2903,13 @@ fn selection_ran(
     sel: &str,
     results: &[(String, Outcome)],
     runner: crate::config::Runner,
+    cwd: Option<&std::path::Path>,
 ) -> Option<bool> {
     use crate::config::Runner;
     let ran = |o: &Outcome| *o != Outcome::Skipped;
     // A Go package (`example.com/m/pkg`, `./pkg`, or the end of its path):
     // one of its tests must have run.
-    if runner == Runner::Go && crate::config::go_package_selection(sel) {
+    if runner == Runner::Go && crate::config::go_package_selection(sel, cwd) {
         let pkg = sel.trim_start_matches("./");
         return Some(results.iter().any(|(d, o)| {
             ran(o)
@@ -4769,7 +4782,7 @@ mod selection_tests {
     fn ran_with(runner: Runner, sel: &str, results: &[(&str, Outcome)]) -> Option<bool> {
         let r: Vec<(String, Outcome)> =
             results.iter().map(|(d, o)| ((*d).to_owned(), *o)).collect();
-        selection_ran(sel, &r, runner)
+        selection_ran(sel, &r, runner, None)
     }
 
     /// Round 17: pytest prints a node id (`tests/test_calc.py::test_ok`);
