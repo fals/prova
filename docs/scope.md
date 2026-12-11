@@ -81,6 +81,17 @@ only parses, is not a run).
 
 What follows from the rules above, so it is not a surprise:
 
+- **A result file is attributed to the run by when it changed, not by who
+  wrote it.** After the run, prova reads the JUnit and TRX files under the
+  workspace root that are new or changed since the run started. A suite in
+  a batch finds them as a lone run does. Another checkout of the repository
+  (a linked git worktree, such as an agent's under `.claude/worktrees/`) is
+  not searched: its files change when its owner works. Any other process
+  that writes a result file in the tree during the run, including a
+  background process an earlier suite left behind, is counted as this
+  run's; `results` globs add places, and prova does not tell the writers
+  apart.
+
 - **A declared `pass` or `fail` pattern matches any line any process
   prints**: a debug `echo`, `set -x` output, a `cat` of expected output. A
   line split across stdout and stderr is not joined, and a `\r`-redrawn
