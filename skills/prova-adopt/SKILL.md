@@ -87,7 +87,10 @@ project's test scripts, Makefile or CI config to adopt prova.
    prova keeps. Declare `pass` when exit 0 alone proves too little (a script
    that exits 0 after a failed step); declare `fail` for a known failure
    line. A `fail` match wins over `pass`, a non-zero exit still fails, and a
-   pass line never excuses a failing test. Always anchor (`^...$`) and pick
+   pass line never excuses a failing test. A `pass` must start with `^` (after any `(?i)` flags): an
+   unanchored one is refused at load (exit 2), because a command echo (make
+   prints each recipe line) or a shell trace (`+ MSG='ALL PASSED'`) also
+   contains the text and would verify a run whose script exited 1. Pick
    a line only a success prints: any line from any process counts (a debug
    `echo`, `set -x`, a `cat` of expected output), so `Done` or `ok` that
    also prints after a failed step proves nothing. A pattern that matches
@@ -97,8 +100,14 @@ project's test scripts, Makefile or CI config to adopt prova.
    (`# pass = '...'`); confirm the line appears only on success, then
    remove the `#`. It proposes nothing for a generic word (`done`, `ok`),
    a last line that does not read as success, or output with failure
-   words, and says a pattern can be declared. A bad regex is a usage error (exit 2) that
-   names the suite. Do not declare a pattern for a suite prova already sees
+   words, and says a pattern can be declared. A bad or unanchored regex is a usage error (exit 2) that
+   names the suite and the field:
+
+   ```
+   error: suite boot-qwen: invalid `pass` pattern "boot-qwen: ok": anchor it to the start of the line the success prints (`^...`), because a command echo or a shell trace also contains the text
+   ```
+
+   Do not declare a pattern for a suite prova already sees
    at a higher level: its tests are the evidence.
 
    With `pass` declared, a run that prints the line:

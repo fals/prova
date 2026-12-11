@@ -96,7 +96,7 @@ fn declared_missing_pass_line_fails_an_exit_zero() {
 fn declared_fail_match_fails_an_exit_zero_and_wins_over_a_pass_match() {
     let d = workspace(
         "failwins",
-        &suite("pass = 'boot-qwen: ok'\nfail = 'kernel panic'"),
+        &suite("pass = '^boot-qwen: ok$'\nfail = 'kernel panic'"),
         &format!("{LOG}echo 'kernel panic - not syncing'\necho 'boot-qwen: ok'\n"),
     );
     let (code, s) = run_json(&d);
@@ -121,7 +121,7 @@ fn declared_fail_pattern_alone_leaves_a_clean_exit_zero_to_the_exit_code() {
 fn declared_pass_match_never_excuses_a_non_zero_exit() {
     let d = workspace(
         "exit",
-        &suite("pass = 'boot-qwen: ok'"),
+        &suite("pass = '^boot-qwen: ok$'"),
         "echo 'boot-qwen: ok'; exit 3\n",
     );
     let (code, s) = run_json(&d);
@@ -180,7 +180,7 @@ fn declared_pattern_on_stderr_counts() {
 fn declared_patterns_apply_with_recognised_tests_and_contradictions_still_fail() {
     let tests = "echo 'test a ... ok'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored'\n";
     // Tests recognised, pass pattern declared and not seen: fails.
-    let d = workspace("tests-missing", &suite("pass = 'all good'"), tests);
+    let d = workspace("tests-missing", &suite("pass = '^all good$'"), tests);
     let (code, s) = run_json(&d);
     assert_eq!(verdict(&s, code), (Some("failed"), Some(1)), "{s}");
     assert!(
@@ -193,7 +193,7 @@ fn declared_patterns_apply_with_recognised_tests_and_contradictions_still_fail()
     // Seen: passes, verified.
     let d = workspace(
         "tests-seen",
-        &suite("pass = 'all good'"),
+        &suite("pass = '^all good$'"),
         &format!("{tests}echo 'all good'\n"),
     );
     let (code, s) = run_json(&d);
@@ -202,7 +202,7 @@ fn declared_patterns_apply_with_recognised_tests_and_contradictions_still_fail()
     // The framework's own summary contradicts the pass: the pattern is no way out.
     let d = workspace(
         "tests-contradicted",
-        &suite("pass = 'all good'"),
+        &suite("pass = '^all good$'"),
         "echo 'test a ... ok'; echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored'; echo 'all good'\n",
     );
     let (code, s) = run_json(&d);
@@ -385,7 +385,7 @@ fn declared_pass_is_matched_on_what_a_terminal_shows_and_fail_on_every_segment()
     // The success text was overwritten by the line after it.
     let d = workspace(
         "cr-overwritten",
-        &suite("pass = 'boot-qwen: ok'"),
+        &suite("pass = '^boot-qwen: ok$'"),
         "printf 'boot-qwen: ok\\rboot failed!!!\\n'\n",
     );
     let (code, s) = run_json(&d);
@@ -397,4 +397,74 @@ fn declared_pass_is_matched_on_what_a_terminal_shows_and_fail_on_every_segment()
             .contains("pass pattern not seen"),
         "{s}"
     );
+}
+
+/// RC1 blocker: an unanchored `pass` matched make's echo of the recipe line
+/// and verified a run whose script exited 1. Medium: a real `make` and a
+/// real process decide what is echoed; no smaller test sees that.
+#[test]
+fn an_unanchored_pass_is_a_usage_error_naming_the_suite_and_the_field() {
+    let d = workspace(
+        "unanchored",
+        &suite("pass = 'ALL TESTS PASSED'"),
+        "echo hi\n",
+    );
+    for args in [&["run", "boot"][..], &["run", "boot", "--detach"][..]] {
+        let o = prova(&d, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            err.contains("suite boot")
+                && err.contains("`pass`")
+                && err.contains("anchor it to the start of the line the success prints")
+                && err.contains("command echo or a shell trace"),
+            "{err}"
+        );
+    }
+    // A flag group before the anchor is fine.
+    let d = workspace(
+        "flagged",
+        &suite("pass = '(?i)^all tests passed$'"),
+        "echo 'ALL TESTS PASSED'\n",
+    );
+    let (code, s) = run_json(&d);
+    assert_eq!(verdict(&s, code), (Some("passed"), Some(0)), "{s}");
+}
+
+#[test]
+fn an_anchored_pass_is_not_fooled_by_makes_echo_or_a_shell_trace() {
+    // make echoes the recipe line, which contains the text but starts with `if`.
+    let d = workspace(
+        "make-echo",
+        &suite("pass = '^ALL TESTS PASSED'"),
+        "make -f Makefile test\n",
+    );
+    std::fs::write(
+        d.join("Makefile"),
+        "test:\n\tif ./run.sh; then echo \"ALL TESTS PASSED\"; else echo; fi\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("run.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(
+        d.join("run.sh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let (code, s) = run_json(&d);
+    assert_eq!(verdict(&s, code), (Some("failed"), Some(1)), "{s}");
+    assert!(
+        s["detail"]
+            .as_str()
+            .unwrap()
+            .contains("pass pattern not seen"),
+        "{s}"
+    );
+    // A `set -x` trace of an assignment carries the text but not at line start.
+    let d = workspace(
+        "set-x",
+        &suite("pass = '^ALL TESTS PASSED'"),
+        "set -x\nPASS_MSG='ALL TESTS PASSED'\nexit 0\n",
+    );
+    let (code, s) = run_json(&d);
+    assert_eq!(verdict(&s, code), (Some("failed"), Some(1)), "{s}");
 }

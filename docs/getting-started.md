@@ -145,7 +145,10 @@ declared, exit 0 and no match fails the run (`pass pattern not seen`, exit
 still fail it. A match is evidence: the pass counts as verified, and the
 matched line is quoted with the run. Without patterns, a run that saw no
 test says in its headline that the verdict comes from the exit code only.
-A bad regex is a usage error (exit 2) that names the suite.
+A `pass` must start with `^` (after any `(?i)` flags), because a command
+echo (make prints each recipe line) or a shell trace also contains the
+success text: an unanchored one is refused. A bad or unanchored regex is a
+usage error (exit 2) that names the suite and the field.
 
 Every test live with its duration (native level): Rust via cargo-nextest's
 libtest JSON (`prova adopt` proposes it when nextest 0.9.66+ is installed), Go via
