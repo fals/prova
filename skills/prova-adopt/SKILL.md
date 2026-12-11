@@ -87,11 +87,17 @@ project's test scripts, Makefile or CI config to adopt prova.
    prova keeps. Declare `pass` when exit 0 alone proves too little (a script
    that exits 0 after a failed step); declare `fail` for a known failure
    line. A `fail` match wins over `pass`, a non-zero exit still fails, and a
-   pass line never excuses a failing test. `prova adopt` proposes `pass =
-   "..."` when an earlier run of the command saw no test and ended on a
-   success line (run it once with `prova run -- <command>` first); it
-   proposes nothing for a last line that does not read as success, and says
-   a pattern can be declared. A bad regex is a usage error (exit 2) that
+   pass line never excuses a failing test. Always anchor (`^...$`) and pick
+   a line only a success prints: any line from any process counts (a debug
+   `echo`, `set -x`, a `cat` of expected output), so `Done` or `ok` that
+   also prints after a failed step proves nothing. A pattern that matches
+   an empty line (`""`, `.*`) is refused. `prova adopt` never writes `pass`
+   live: when an earlier run of the command (`prova run -- <command>`)
+   saw no test and ended on a success line, it proposes it commented out
+   (`# pass = '...'`); confirm the line appears only on success, then
+   remove the `#`. It proposes nothing for a generic word (`done`, `ok`),
+   a last line that does not read as success, or output with failure
+   words, and says a pattern can be declared. A bad regex is a usage error (exit 2) that
    names the suite. Do not declare a pattern for a suite prova already sees
    at a higher level: its tests are the evidence.
 

@@ -243,9 +243,11 @@ fn declared_adopt_proposes_the_success_line_of_an_opaque_run() {
     let v: serde_json::Value =
         serde_json::from_str(&text(&prova(&d, &["adopt", "--json"]))).unwrap();
     let toml = v["toml"].as_str().unwrap();
-    assert!(toml.contains("pass = '^boot\\-qwen: ok$'"), "{toml}");
-    // What is proposed loads, and is a valid declaration.
-    std::fs::write(d.join("prova.toml"), toml).unwrap();
+    // Never live: the user confirms the line appears only on success.
+    assert!(toml.contains("\n# pass = '^boot\\-qwen: ok$'"), "{toml}");
+    assert!(!toml.contains("\npass ="), "{toml}");
+    // Uncommented, it is a valid declaration.
+    std::fs::write(d.join("prova.toml"), toml.replace("\n# pass =", "\npass =")).unwrap();
     let again = prova(&d, &["run", "default", "--json"]);
     assert_eq!(again.status.code(), Some(0), "{}", text(&again));
 }
@@ -265,4 +267,93 @@ fn declared_adopt_only_says_a_pattern_can_be_declared_when_the_last_line_is_no_s
     let toml = v["toml"].as_str().unwrap();
     assert!(!toml.contains("\npass ="), "{toml}");
     assert!(toml.contains("pass = \"<regex>\""), "{toml}");
+}
+
+/// Review of #166: a line that prints on every run is no evidence. adopt must
+/// not write it live, nor propose a generic word or a line after failure text.
+#[test]
+fn declared_adopt_never_writes_a_line_that_prints_after_a_failure() {
+    let d = workspace("adopt-fail", "", "");
+    std::fs::remove_file(d.join("prova.toml")).unwrap();
+    std::fs::write(
+        d.join("Makefile"),
+        "test:\n\t-sh -c \"echo boot failed: no kernel; exit 1\"\n\t@echo Done\n",
+    )
+    .unwrap();
+    let ran = prova(&d, &["run", "--", "make", "test"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", text(&ran));
+    let v: serde_json::Value =
+        serde_json::from_str(&text(&prova(&d, &["adopt", "--json"]))).unwrap();
+    let toml = v["toml"].as_str().unwrap();
+    assert!(!toml.contains("pass = '"), "{toml}");
+    let w = prova(&d, &["adopt", "--write"]);
+    assert!(w.status.success(), "{}", text(&w));
+    let written = std::fs::read_to_string(d.join("prova.toml")).unwrap();
+    assert!(!written.contains("\npass ="), "{written}");
+}
+
+#[test]
+fn declared_adopt_does_not_propose_a_generic_word() {
+    let d = workspace("adopt-generic", "", "");
+    std::fs::remove_file(d.join("prova.toml")).unwrap();
+    std::fs::write(d.join("Makefile"), "test:\n\t@echo booting\n\t@echo Done\n").unwrap();
+    prova(&d, &["run", "--", "make", "test"]);
+    let v: serde_json::Value =
+        serde_json::from_str(&text(&prova(&d, &["adopt", "--json"]))).unwrap();
+    assert!(!v["toml"].as_str().unwrap().contains("pass = '"), "{v}");
+}
+
+#[test]
+fn declared_a_pattern_matching_nothing_at_all_is_refused_at_load() {
+    for (field, pat) in [("pass", ""), ("pass", ".*"), ("fail", "x*"), ("fail", "")] {
+        let d = workspace("empty", &suite(&format!("{field} = '{pat}'")), "echo ok\n");
+        let o = prova(&d, &["run", "boot"]);
+        assert_eq!(o.status.code(), Some(2), "{field} {pat:?}: {}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            err.contains("suite boot") && err.contains(field) && err.contains("empty"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn declared_each_carriage_return_segment_of_a_line_is_matched() {
+    let d = workspace(
+        "cr",
+        &suite("pass = '^boot-qwen: ok$'\nfail = '^FATAL'"),
+        "printf 'progress 50%%\\rFATAL: disk gone\\n'; echo 'boot-qwen: ok'\n",
+    );
+    let (code, s) = run_json(&d);
+    assert_eq!(verdict(&s, code), (Some("failed"), Some(1)), "{s}");
+    assert!(
+        s["detail"].as_str().unwrap().contains("FATAL: disk gone"),
+        "{s}"
+    );
+    // And a success line redrawn over progress counts.
+    let d = workspace(
+        "cr-pass",
+        &suite("pass = '^boot-qwen: ok$'"),
+        "printf 'booting 99%%\\rboot-qwen: ok\\n'\n",
+    );
+    let (code, s) = run_json(&d);
+    assert_eq!(verdict(&s, code), (Some("passed"), Some(0)), "{s}");
+}
+
+#[test]
+fn declared_pass_line_does_not_verify_a_selection_that_ran_no_test() {
+    let d = workspace(
+        "select",
+        &suite("select = \"sh boot.sh {filter}\"\npass = '^boot-qwen: ok$'"),
+        "echo 'boot-qwen: ok'\n",
+    );
+    let o = prova(&d, &["run", "boot", "--select", "nosuchtest", "--json"]);
+    let out = text(&o);
+    let last = out.lines().rev().find(|l| l.starts_with('{')).unwrap();
+    let s: serde_json::Value = serde_json::from_str(last).unwrap();
+    assert_eq!(s["verified"], false, "{s}");
+    assert!(s["warnings"].to_string().contains("nosuchtest"), "{s}");
+    // The whole suite is verified by the line.
+    let (_, whole) = run_json(&d);
+    assert_eq!(whole["verified"], true, "{whole}");
 }

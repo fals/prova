@@ -54,10 +54,7 @@ pub fn success_pattern(line: &str) -> Option<String> {
         return None;
     }
     let lower = line.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words = words_of(&lower);
     const GOOD: &[&str] = &[
         "ok",
         "pass",
@@ -68,13 +65,13 @@ pub fn success_pattern(line: &str) -> Option<String> {
         "done",
         "complete",
         "completed",
-    ];
-    const BAD: &[&str] = &[
-        "fail", "failed", "failure", "error", "errors", "panic", "fatal", "warning", "warn", "not",
-        "no", "timeout", "abort", "aborted",
+        "finished",
     ];
     let good = words.iter().any(|w| GOOD.contains(w)) || line.contains('✓') || line.contains('✔');
-    if !good || words.iter().any(|w| BAD.contains(w)) {
+    // A line of nothing but a generic word prints on any run that gets that
+    // far: it says nothing of the result.
+    let generic = words.len() == 1 && GOOD.contains(&words[0]);
+    if !good || generic || has_failure_word(line) {
         return None;
     }
     let mut out = String::from("^");
@@ -86,6 +83,25 @@ pub fn success_pattern(line: &str) -> Option<String> {
     }
     out.push('$');
     Some(out)
+}
+
+fn words_of(lower: &str) -> Vec<&str> {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether a line carries a word of failure (`failed`, `error`, `no`...):
+/// output that has one cannot back a proposed success line (ADR 0040 §5).
+pub fn has_failure_word(line: &str) -> bool {
+    const BAD: &[&str] = &[
+        "fail", "failed", "failure", "error", "errors", "panic", "fatal", "warning", "warn", "not",
+        "no", "timeout", "abort", "aborted", "ignored", "denied", "refused", "cannot", "warnings",
+        "failures", "failing", "errored",
+    ];
+    let lower = prova_core::output::plain(line).to_lowercase();
+    words_of(&lower).iter().any(|w| BAD.contains(w))
 }
 
 /// `.config/nextest.toml` written by `prova adopt --write` when the project
@@ -725,8 +741,10 @@ pub fn to_toml(p: &Proposal) -> String {
             s.push_str(&format!("select = {sel:?}\n"));
         }
         if let Some(pass) = p.pass.get(&suite.name) {
+            // Never live: a line that prints on every run proves nothing, so
+            // the user confirms it appears only on success first.
             s.push_str(&format!(
-                "# an earlier run saw no test and ended on this line: the run passes only when it appears\npass = '{}'\n",
+                "# an earlier run saw no test and ended on this line. Confirm that only a\n# successful run prints it, then remove the leading # to declare it:\n# pass = '{}'\n",
                 pass.replace('\'', "")
             ));
         }
@@ -1386,6 +1404,9 @@ mod pass_pattern_tests {
             "it's ok",
             "no tests found, done",
             "linking",
+            "Done",
+            "ok",
+            "boot failed: no kernel",
         ] {
             assert_eq!(p(l), None, "{l:?}");
         }

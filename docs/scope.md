@@ -78,6 +78,14 @@ prova's output piped into other commands, reads of `prova.db`, and a
 
 What follows from the rules above, so it is not a surprise:
 
+- **A declared `pass` or `fail` pattern matches any line any process
+  prints**: a debug `echo`, `set -x` output, a `cat` of expected output. A
+  line split across stdout and stderr is not joined, and a `\r`-redrawn
+  line is matched by segment. Anchor the pattern and choose a line only a
+  success (or a failure) prints; prova refuses a pattern that matches an
+  empty line. A pass match does not verify a selection (`--select`) in which
+  no test was observed.
+
 - **A known flaky test makes every pass of its suite unverified**, and
   `last green` stays at the last pass without one. A quarantine names the
   test in every run but does not change this. Fix or remove the flaky test,

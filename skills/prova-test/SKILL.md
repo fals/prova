@@ -69,7 +69,8 @@ needs attention.
      `prova output` for it: declare it in the suite, `pass = "<regex>"`
      (and `fail = "<regex>"` for a failure line), in `prova.toml`. The
      next run says `PASSED`, quotes the line (`note: pass pattern matched:
-     "boot-qwen: ok"`), and fails with `detail: pass pattern not seen` when
+     "boot-qwen: ok"`; anchor it `^...$` and pick a line only success
+     prints, since any line from any process counts), and fails with `detail: pass pattern not seen` when
      the line is missing, however long the log. `fail = ` matches fail the
      run even at exit 0 (`detail: fail pattern matched: "..."`). See
      `prova-adopt`.

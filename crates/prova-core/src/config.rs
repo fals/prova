@@ -301,7 +301,7 @@ pub fn compile_pattern(
     field: &'static str,
     pattern: &str,
 ) -> Result<regex::Regex, ConfigError> {
-    regex::Regex::new(pattern).map_err(|e| ConfigError::Pattern {
+    let re = regex::Regex::new(pattern).map_err(|e| ConfigError::Pattern {
         suite: suite.into(),
         field,
         pattern: pattern.into(),
@@ -312,7 +312,18 @@ pub fn compile_pattern(
             .unwrap_or_default()
             .trim()
             .to_owned(),
-    })
+    })?;
+    // A pattern that matches an empty line matches every line: a `pass` of
+    // it would verify any exit 0, a `fail` of it would fail every run.
+    if re.is_match("") {
+        return Err(ConfigError::Pattern {
+            suite: suite.into(),
+            field,
+            pattern: pattern.into(),
+            error: "it matches an empty line, so it matches every line: anchor it to text only the verdict line has".into(),
+        });
+    }
+    Ok(re)
 }
 
 /// Implicit suite name for a bare command (ADR 0013): same command in the
@@ -1558,6 +1569,16 @@ mod declared_verdict_tests {
         );
         let plain = serde_json::to_value(c.run_spec("plain", None).unwrap()).unwrap();
         assert!(plain.get("pass").is_none() && plain.get("fail").is_none());
+    }
+
+    #[test]
+    fn a_pattern_matching_the_empty_line_is_refused() {
+        for p in ["", ".*", "x*", "(a|)"] {
+            let c: Config =
+                toml::from_str(&format!("[suite.s]\nrun = \"x\"\npass = '{p}'\n")).unwrap();
+            let e = c.check_patterns().unwrap_err();
+            assert!(e.is_usage() && e.to_string().contains("empty line"), "{p}");
+        }
     }
 
     #[test]

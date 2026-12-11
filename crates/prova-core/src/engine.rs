@@ -889,25 +889,21 @@ impl Supervisor<'_> {
     /// Matches a declared pattern against a line, colour removed.
     fn match_patterns(&mut self, line: &str) {
         let text = crate::output::plain(line);
-        if self.patterns.pass_line.is_none()
-            && self
-                .patterns
-                .pass
-                .as_ref()
-                .is_some_and(|r| r.is_match(&text))
-        {
-            self.patterns.pass_line = Some(quote_line(&text));
-            let _ = self.lifecycle.pass_matched();
-        }
-        if self.patterns.fail_line.is_none()
-            && self
-                .patterns
-                .fail
-                .as_ref()
-                .is_some_and(|r| r.is_match(&text))
-        {
-            self.patterns.fail_line = Some(quote_line(&text));
-            let _ = self.lifecycle.fail_matched();
+        // A progress line redraws itself with `\r`: each segment is what a
+        // terminal showed at some moment, and a match in any of them counts.
+        for seg in text.split('\r') {
+            if self.patterns.pass_line.is_none()
+                && self.patterns.pass.as_ref().is_some_and(|r| r.is_match(seg))
+            {
+                self.patterns.pass_line = Some(quote_line(seg));
+                let _ = self.lifecycle.pass_matched();
+            }
+            if self.patterns.fail_line.is_none()
+                && self.patterns.fail.as_ref().is_some_and(|r| r.is_match(seg))
+            {
+                self.patterns.fail_line = Some(quote_line(seg));
+                let _ = self.lifecycle.fail_matched();
+            }
         }
     }
 
@@ -1442,6 +1438,18 @@ fn observe_child(
     // exit code is no longer all that backs the pass (ADR 0040 section 5).
     if sup.patterns.pass_line.is_some() {
         warnings.retain(|w| w != NO_TEST_OBSERVED);
+        // A selection that showed no test is not verified by a pass line
+        // (ADR 0017): the line says the command got through, not that the
+        // selected test ran.
+        if let Some(sel) = &spec.selection
+            && sup.lifecycle.outcomes().is_empty()
+            && sup.lifecycle.open().is_empty()
+            && !from_files
+        {
+            warnings.push(format!(
+                "selection {sel:?}: no test was observed, so the pass line does not show the selection ran any test"
+            ));
+        }
     }
     // Through a container client the test process is elsewhere: say what an
     // injected report needs there (round 16: `./dev` neither forwarded

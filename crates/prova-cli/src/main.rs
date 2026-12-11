@@ -1739,8 +1739,18 @@ fn propose_declared_verdicts(store: &Store, p: &mut prova_adapters::adopt::Propo
                     }))
         });
         let Some(run) = earlier else { continue };
-        let last = engine::output_tail(store, &run.id, 1).into_iter().next();
-        match last.as_deref().and_then(prova_adapters::adopt::success_pattern) {
+        // Failure text anywhere in the kept output means the last line may
+        // print whatever happened before it: nothing is proposed.
+        let tail = engine::output_tail(store, &run.id, 40);
+        let failed_before = tail
+            .iter()
+            .any(|l| prova_adapters::adopt::has_failure_word(l));
+        let last = tail.last().cloned();
+        match last
+            .as_deref()
+            .filter(|_| !failed_before)
+            .and_then(prova_adapters::adopt::success_pattern)
+        {
             Some(pattern) => {
                 p.pass.insert(suite.name.clone(), pattern);
             }
