@@ -1207,9 +1207,11 @@ fn observe_child(
         spec.kill_after_ms,
         lock_ceiling.as_millis() as u64,
     );
-    // The lock the run waits on now: its holder and when the wait began.
-    let mut lock_wait: Option<(Option<u32>, Instant)> = None;
+    // The lock the run waits on now: the holder last reported, when the wait
+    // began, and when it was last reported (at most every 5 s).
+    let mut lock_wait: Option<(Option<u32>, Instant, Instant)> = None;
     let mut last_tick = Instant::now();
+    let mut check_lock_start = false;
     let mut last_activity = Instant::now();
     let mut last_sample = Instant::now();
     let mut sample = process::sample_tree(pgid);
@@ -1280,25 +1282,47 @@ fn observe_child(
             if !s.pids.is_subset(&sample.pids) {
                 last_activity = now;
             }
-            // A run blocked on a lock held by a process that is not its own
-            // is waiting, not stalled (ADR 0040 section 2).
-            match process::lock_wait(&s.pids) {
-                Some(w) => {
-                    let first = lock_wait.is_none();
-                    let changed = lock_wait.as_ref().is_some_and(|(h, _)| *h != w.holder);
-                    if first && sup.lifecycle.lock_blocked(true).is_err() {
-                        // Past its kill limit: it is being killed, not waiting.
-                    } else if first || changed {
-                        let since = lock_wait.map_or(now, |(_, t)| t);
-                        lock_wait = Some((w.holder, since));
+            // Whether the tree used no CPU and started nothing since the last
+            // sample: the only time a lock wait can be what it is doing.
+            check_lock_start = s.cpu_ticks == sample.cpu_ticks && s.pids.is_subset(&sample.pids);
+            sample = s;
+            if terminating.is_none() && store.cancel_requested(run)? {
+                process::terminate_group(pgid);
+                sup.terminating = true;
+                sup.stop_container();
+                terminating = Some((now, Status::Cancelled, "cancelled".into()));
+            }
+        }
+        // A run blocked on a lock held by a process that is not its own is
+        // waiting, not stalled (ADR 0040 section 2). Looked for when the tree
+        // is idle, and every tick while it waits (the end is seen within 0.1 s).
+        if check_lock_start || lock_wait.is_some() {
+            check_lock_start = false;
+            match process::lock_wait(&sample.pids) {
+                Some(w) => match lock_wait {
+                    None => {
+                        if sup.lifecycle.lock_blocked(true).is_ok() {
+                            lock_wait = Some((w.holder, now, now));
+                            sup.emit(EventKind::RunWaiting {
+                                holder_pid: w.holder,
+                                holder_command: w.holder.and_then(process::command_of),
+                            });
+                        }
+                    }
+                    Some((held, since, said))
+                        if held != w.holder
+                            && now.duration_since(said) >= Duration::from_secs(5) =>
+                    {
+                        lock_wait = Some((w.holder, since, now));
                         sup.emit(EventKind::RunWaiting {
                             holder_pid: w.holder,
                             holder_command: w.holder.and_then(process::command_of),
                         });
                     }
-                }
+                    Some(_) => {}
+                },
                 None => {
-                    if let Some((_, since)) = lock_wait.take() {
+                    if let Some((_, since, _)) = lock_wait.take() {
                         let _ = sup.lifecycle.lock_released();
                         last_activity = now;
                         sup.emit(EventKind::RunResumed {
@@ -1306,13 +1330,6 @@ fn observe_child(
                         });
                     }
                 }
-            }
-            sample = s;
-            if terminating.is_none() && store.cancel_requested(run)? {
-                process::terminate_group(pgid);
-                sup.terminating = true;
-                sup.stop_container();
-                terminating = Some((now, Status::Cancelled, "cancelled".into()));
             }
         }
         // While the run waits, its stall clock stands still.
@@ -1347,8 +1364,8 @@ fn observe_child(
         }
         sup.check_slow();
         if terminating.is_none()
-            && let Some((holder, _)) = lock_wait
-            && sup.lifecycle.clocks().ceiling_due()
+            && let Some((holder, _, _)) = lock_wait
+            && sup.lifecycle.lock_wait_ceiling().is_ok()
         {
             process::terminate_group(pgid);
             sup.terminating = true;
@@ -1384,7 +1401,7 @@ fn observe_child(
     };
 
     // The run ended while it waited: the wait is over, and counted.
-    if let Some((_, since)) = lock_wait.take() {
+    if let Some((_, since, _)) = lock_wait.take() {
         sup.emit(EventKind::RunResumed {
             waited_ms: since.elapsed().as_millis() as u64,
         });
@@ -3710,6 +3727,8 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
         BTreeMap::new();
     let mut stalled_ms = None;
     let mut waiting: Option<LockWaiting> = None;
+    // When the current wait began: a changed holder does not restart it.
+    let mut wait_began: Option<u64> = None;
     let mut lock_waited_ms = 0u64;
     let mut leaked = Vec::new();
     let mut slow: BTreeMap<String, SlowTest> = BTreeMap::new();
@@ -3782,18 +3801,20 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
             } => {
                 // A wait is not a stall: the run was not hung.
                 stalled_ms = None;
+                let began = *wait_began.get_or_insert(e.ts_ms);
                 waiting = Some(LockWaiting {
                     holder_pid: *holder_pid,
                     holder_command: holder_command.clone(),
                     waited_ms: if row.status.is_terminal() {
                         0
                     } else {
-                        now_ms().saturating_sub(e.ts_ms)
+                        now_ms().saturating_sub(began)
                     },
                 });
             }
             EventKind::RunResumed { waited_ms } => {
                 waiting = None;
+                wait_began = None;
                 lock_waited_ms += waited_ms;
             }
             EventKind::TestStarted { test } => {

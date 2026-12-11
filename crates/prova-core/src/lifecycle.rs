@@ -248,15 +248,21 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// The wait ran out its ceiling: the run is killed and ends aborted, so
-    /// errored (`lockWaitExceeded`).
-    pub fn lock_wait_exceeded(&mut self) -> Result<Vec<String>, LifecycleError> {
+    /// The wait ran out its ceiling: the run is to be killed, and may then
+    /// end only aborted, so errored. The supervisor marks it here and ends the
+    /// run once the processes are gone.
+    pub fn lock_wait_ceiling(&mut self) -> Result<(), LifecycleError> {
         if self.status != Status::Running || !self.clocks.ceiling_due() {
             return Err(LifecycleError::WrongState(self.status));
         }
-        let closed = self.end(Status::Aborted)?;
         self.clocks.lock_killed = true;
-        Ok(closed)
+        Ok(())
+    }
+
+    /// The ceiling and the end in one step (`lockWaitExceeded`).
+    pub fn lock_wait_exceeded(&mut self) -> Result<Vec<String>, LifecycleError> {
+        self.lock_wait_ceiling()?;
+        self.end(Status::Aborted)
     }
 
     /// Rebuild from a stored status, for processes that only need to guard
@@ -432,6 +438,11 @@ impl Lifecycle {
             Status::Created if status == Status::Cancelled => {}
             s if s.is_terminal() => return Err(LifecycleError::RunTerminal),
             s => return Err(LifecycleError::WrongState(s)),
+        }
+        // A run that ran out its lock-wait ceiling ends aborted, never
+        // finished (`ceilingIsAnError`).
+        if self.clocks.lock_killed && status != Status::Aborted {
+            return Err(LifecycleError::WrongState(self.status));
         }
         // Nothing is waited for once the run ended.
         self.clocks.waiting = false;
@@ -614,6 +625,25 @@ mod tests {
         l.exited(Some(0)).unwrap();
         l.end(Status::Finished).unwrap();
         assert_eq!(l.verdict(), Some(Outcome::Passed));
+    }
+
+    /// ADR 0040 section 2 (`ceilingIsAnError`): a run that ran out its lock
+    /// wait may end only aborted, and aborted is errored.
+    #[test]
+    fn a_run_that_ran_out_its_lock_wait_ends_aborted_and_errored() {
+        let mut l = Lifecycle::new();
+        l.set_limits(2, 3, 3);
+        l.start().unwrap();
+        l.lock_blocked(true).unwrap();
+        assert!(l.lock_wait_ceiling().is_err(), "not at the ceiling yet");
+        for _ in 0..3 {
+            l.tick(1).unwrap();
+        }
+        l.lock_wait_ceiling().unwrap();
+        assert!(l.end(Status::Finished).is_err(), "never finished");
+        l.end(Status::Aborted).unwrap();
+        assert_eq!(l.verdict(), Some(Outcome::Errored));
+        assert!(l.clocks().lock_killed() && !l.clocks().waiting());
     }
 
     #[test]

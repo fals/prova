@@ -86,8 +86,13 @@ cut.
    This changes the lifecycle and a public contract. Before the code
    changes, `spec/run.qnt` and `spec/experiment.qnt` model `waiting`, the
    paused clocks and the lock-wait ceiling (ground rule 2). `event.v1`
-   gains `run_waiting` and `run_resumed`, and `waiting` becomes a run
-   status in `--json`.
+   gains `run_waiting` and `run_resumed`, and `--json` carries a `waiting`
+   object (`holder_pid`, `holder_command`, `waited_ms`) while a run waits,
+   not a new `status` value: the stored status stays `running`. A run is
+   looked at for a lock wait when its process tree used no CPU since the
+   last sample, and every 0.1 s while it waits; `run_waiting` is emitted
+   when the wait starts and when its holder changes, at most every 5 s, and
+   `waited_ms` counts from the start of the wait.
 3. **Several suites are one intent.** `prova run A B C [--until …]`:
    - records a batch (one id, its suites, their run ids) and runs the
      suites one after another;

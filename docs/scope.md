@@ -98,11 +98,20 @@ What follows from the rules above, so it is not a surprise:
   another pid namespace (a container, the host), an OFD lock holder, or a
   holder that has exited is an unknown holder: the run waits and no pid is
   named. A holder inside the run's own tree is a deadlock, and stalls. The
-  poll is every 0.5 s, so a `stall_after` under about a second can fire before
-  the first look. An experiment trial leaves the time it spent blocked
-  on a lock out of its `wall_ms` and its kill limit, found by looking every
-  0.5 s, so a waited trial's `wall_ms` may carry up to that much of the wait;
-  the comparison says a trial waited.
+  poll is every 0.5 s, and only when the run's tree used no CPU since the
+  last sample, so a `stall_after` under about a second can fire before the
+  first look. An experiment trial leaves the time it spent blocked on a lock
+  out of its `wall_ms` and its kill limit, looking every 0.1 s, so each end of
+  a wait is off by up to that; the comparison says a trial waited, and the
+  trial's log (`prova exp log <exp> <trial>`) says for how long and on whom.
+  A wait ends a trial by `lock_wait_max` too: four times its `--kill-after`.
+- **`lock_wait_max` is long by default**: four times `kill_after`, which is
+  4 hours with its default of 1 hour. One helper of a run blocked on a lock
+  hides a stall of the rest of the run for that long (the run is waiting as
+  long as any of its processes is blocked on a foreign lock); set `kill_after`
+  or `lock_wait_max` in the suite for a shorter bound. A run deadlocked on
+  itself through a holder that has exited while a child it started still
+  holds the lock reads as an unknown holder and waits until that ceiling.
 - **A noisy baseline is said, not corrected.** A decided comparison carries
   a caveat when its baseline arm's median or spread differs from earlier
   comparisons of the same baseline commit and metric, or, with none, when one

@@ -44,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0014_passed_in_iteration.sql"),
     include_str!("migrations/0015_history_indexes.sql"),
     include_str!("migrations/0016_batches.sql"),
+    include_str!("migrations/0017_trial_lock_waits.sql"),
 ];
 
 pub struct Store {

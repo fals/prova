@@ -216,18 +216,27 @@ fn repo(name: &str, body: &str) -> PathBuf {
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("work.sh"), format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::write(d.join("note"), "1").unwrap();
+    std::fs::write(
+        d.join("other.sh"),
+        "#!/bin/sh\necho '{\"metric\":\"score\",\"value\":5000}'\n",
+    )
+    .unwrap();
     std::fs::write(d.join(".gitignore"), ".prova/\ncount\n").unwrap();
     sh(
         &d,
-        "chmod +x work.sh && git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm base",
+        "chmod +x work.sh other.sh && git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm base",
     );
     d
 }
 
 fn new_exp(d: &Path, name: &str, extra: &[&str]) {
+    new_exp_cmd(d, name, extra, "./work.sh");
+}
+
+fn new_exp_cmd(d: &Path, name: &str, extra: &[&str], command: &str) {
     let mut a = vec!["exp", "new", name, "--hypothesis", "h", "--warmup", "0"];
     a.extend_from_slice(extra);
-    a.extend_from_slice(&["--", "./work.sh"]);
+    a.extend_from_slice(&["--", command]);
     let o = prova(d, &a);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
@@ -287,6 +296,13 @@ fn lockwait_a_trial_that_waits_on_a_foreign_lock_is_not_killed_and_its_wall_time
         .find(|c| c.contains("waited on a file lock"))
         .unwrap_or_else(|| panic!("the comparison says a trial waited: {r}"));
     assert!(said.contains("trial(s)"), "{said}");
+    // The trial's own log says how long and on whom: the hint is true.
+    let log = prova(&d, &["exp", "log", "e", "1"]);
+    let log = String::from_utf8_lossy(&log.stdout).into_owned();
+    assert!(
+        log.contains("prova: waited ") && log.contains(" ms on a lock (held by pid "),
+        "{log}"
+    );
 }
 
 #[test]
@@ -314,6 +330,10 @@ fn lockwait_a_baseline_that_moved_since_an_earlier_comparison_of_it_is_a_caveat(
         "--min-effect",
         "10%",
     ];
+    // An earlier comparison of the same baseline commit, but of another
+    // command: not history for this one (its numbers are another workload's).
+    new_exp_cmd(&d, "other", &flags, "./other.sh");
+    candidate_and_run(&d, "other", "9");
     new_exp(&d, "e1", &flags);
     let first = candidate_and_run(&d, "e1", "2");
     assert!(

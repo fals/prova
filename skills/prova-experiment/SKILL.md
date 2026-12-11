@@ -189,13 +189,14 @@ report the verdict:
 - `1 trial(s) waited on a file lock held by another process (4.262 s in
   all): the wait is left out of their wall_ms and of the time limit`:
   a trial blocked on a lock another process held (a shared machine lock).
-  Its `wall_ms` leaves the wait out (found by looking every 0.5 s, so it
-  carries up to that much of it) and it is not killed for it, bounded by
-  four times `--kill-after`. Nothing to do unless the numbers look off; then
+  Its `wall_ms` leaves the wait out (found by looking every 0.1 s, so each
+  end of the wait is off by up to that) and it is not killed for it, bounded
+  by four times `--kill-after`. `prova exp log <name> <trial>` says how long
+  it waited and on whom. Nothing to do unless the numbers look off; then
   revalidate.
 
 ```
-caveat: 1 trial(s) waited on a file lock held by another process (4.262 s in all): the wait is left out of their wall_ms and of the time limit; it was found by looking every 0.5 s, so a trial carries up to that much of it; `prova exp log e 1` shows the first
+caveat: 1 trial(s) waited on a file lock held by another process (4.262 s in all): the wait is left out of their wall_ms and of the time limit; it was found by looking every 0.1 s, so each end of a wait is off by up to that; `prova exp log e 1` shows the first
 ```
 
 prova guards the verdict against honest mistakes (what it checks:

@@ -231,6 +231,25 @@ pub fn lock_wait(_pids: &BTreeSet<u32>) -> Option<LockWait> {
     None
 }
 
+/// `lock_wait` for a trial's process group: the tree is listed only when the
+/// kernel shows some blocked waiter at all, so looking is one small file read
+/// while nothing waits.
+#[cfg(target_os = "linux")]
+pub fn group_lock_wait(pgid: u32) -> Option<LockWait> {
+    let text = std::fs::read_to_string("/proc/locks").ok()?;
+    if !text.contains("->") {
+        return None;
+    }
+    foreign_lock_wait(&text, &sample_tree(pgid).pids, &|p| {
+        std::path::Path::new(&format!("/proc/{p}")).exists()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn group_lock_wait(_pgid: u32) -> Option<LockWait> {
+    None
+}
+
 /// What a process is running, for a status line: its command line (cut).
 #[cfg(target_os = "linux")]
 pub fn command_of(pid: u32) -> Option<String> {

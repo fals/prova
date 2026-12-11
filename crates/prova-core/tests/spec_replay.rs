@@ -128,8 +128,13 @@ fn replay(path: &PathBuf) -> usize {
             s["lockKilled"].as_bool().unwrap(),
             "{ctx}: lockKilled"
         );
-        // A waiting run is never stalled, and the ceiling bounds the wait.
-        assert!(!(c.waiting() && c.stalled()), "{ctx}: waiting and stalled");
+        // noStallWhileWaiting: a waiting run's stall clock (STALL = 2) is
+        // below its limit.
+        assert!(
+            !c.waiting() || c.idle() < 2,
+            "{ctx}: waiting with idle clock"
+        );
+        assert!(!c.waiting() || c.active() < 3, "{ctx}: waiting past kill");
         let spec_verdict = match tag(&s["verdict"]) {
             "Undecided" => None,
             "Pass" => Some(Outcome::Passed),
