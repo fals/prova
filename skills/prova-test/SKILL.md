@@ -27,7 +27,7 @@ needs attention.
    Read prova's output whole: never pipe it through `grep`, `head`, `tail`,
    `cut` or similar. It is already short (a passing run is three or four
    lines), failures come first, and it ends with warnings, notes and the
-   `next:` command; filtering drops exactly those, so an unverified pass or
+   `next:` command; filtering drops exactly those, so a warning, a note or
    the command to continue goes unseen. Need one thing? Ask prova for it:
    `prova status <run>`, `prova output <run> --tail N`,
    `prova history <test>`. Do not script over `--json` either: read it
@@ -89,9 +89,9 @@ needs attention.
    (`PASSED  run 7e3230d1  suite small  206ms  exit 0  tests: 2 passed, ...`
    then `next: done`).
 
-   When every suite passed but one without a test seen (or with a
-   warning), the batch headline says so: `PASSED (unverified)  batch b-...
-   2 passed unverified`; read the warnings below it.
+   When every suite passed but one with a warning, the batch headline
+   counts them: `PASSED  batch b-...  1 passed, 1 passed with warnings`;
+   read the warnings below it.
 
    Many worktrees share one prova home. `prova status` lists the runs of the
    worktree you are in and says so on its first line; `prova status --repo`
@@ -132,22 +132,28 @@ needs attention.
      not seen and reads as a stall (docs/scope.md).
    - `UNFINISHED`, `[run cancelled or aborted: ...]`: the run did not
      finish; no evidence about the code.
-   - `PASSED (unverified: ...)` with `warning:` lines: the command succeeded
-     but proved little (no test observed, tests skipped, stale results). Do
-     not report "tests pass"; read the warnings and make the suite run its
-     tests.
-   - `PASSED (unverified: verdict from exit code only, no test seen)`: the
-     run showed prova no test, so exit 0 is all that backs it. If the
-     command prints its own success line (`boot-qwen: ok`), do not grep
-     `prova output` for it: declare it in the suite, `pass = "<regex>"`
-     (and `fail = "<regex>"` for a failure line), in `prova.toml`. The
-     next run says `PASSED`, quotes the line (`note: pass pattern matched:
-     "boot-qwen: ok"`; a `pass` must start with `^` or it is refused (exit 2): a make echo or
-     `set -x` trace also contains the text; pick a line only success
-     prints, since any line from any process counts), and fails with `detail: pass pattern not seen` when
-     the line is missing, however long the log. `fail = ` matches fail the
-     run even at exit 0 (`detail: fail pattern matched: "..."`). See
-     `prova-adopt`.
+   - `PASSED` is exit 0 and nothing else: the exit code is the verdict
+     (ADR 0041); any other exit is `FAILED`, and exit 126 or 127 (the
+     command could not run) is `ERRORED`. What prova reads in the output
+     never changes it. `warning:` lines under a pass (a known flaky test
+     passed, tests missing since the last pass, a retry) are about the
+     tests' history: read them before reporting "tests pass".
+   - `note: no test was observed: this verdict rests on the exit code
+     only`: the output named no test. Fine for a script; for a test suite
+     make it show its tests (see the `prova-<language>` skill). A script
+     that prints its own success line: make its exit code say it, for
+     example `run = "scripts/boot.sh | grep -q '^boot: ok$'"` in
+     `prova.toml` (suite commands run with `pipefail`). Do not grep
+     `prova output` for it. The old `pass = ` and `fail = ` keys are gone
+     (exit 2 naming the key).
+   - `note: N failing test(s) were reported in the output, but the command
+     exited 0, so the run passed`: something around the runner swallows its
+     exit (a pipe without pipefail inside a script, `|| true`, make's `-`
+     prefix, `; exit 0`). The run is a pass because the exit was 0; do not
+     trust it. Call the runner directly in a suite of `prova.toml`, or run
+     `prova adopt`, which names the line. Other notes of this kind: the
+     selection matched nothing, a process was left running, every test
+     seen passed while the command failed.
    - `note:` lines say what prova could not see (e.g. quiet output hides
      passing tests). Take them seriously: flaky detection depends on it.
 
@@ -193,13 +199,13 @@ run proceeds and the same command returns its verdict:
 ```
 $ prova wait 270129ba --until done
 run 270129ba  suite ci  `flock -x /var/lock/qemu.lock make test`
-PASSED (unverified: verdict from exit code only, no test seen)  5.7s  exit 0  level opaque (run outcome only)  code nogit
-warning: no test was observed: this verdict rests on the exit code only
-next: done, but this pass is unverified: act on the warnings above
+PASSED  5.7s  exit 0  level opaque (run outcome only)  code nogit
+note: no test was observed: this verdict rests on the exit code only
+next: done
 ```
 
-(The pass is "unverified" here only because this demo suite prints no test;
-a suite that shows its tests ends `PASSED` with their counts.)
+(The note is there only because this demo suite prints no test; a suite
+that shows its tests ends `PASSED` with their counts.)
 
 A holder that never lets go ends the run, bounded by `lock_wait_max`:
 
@@ -238,7 +244,7 @@ raise `lock_wait_max` in the suite and run again.
   as fixed.
 - `prova flaky` known flaky tests (same code, same suite, different results; a pass on edited code and a failure on clean code is a change, not flakiness); `prova quarantine add <test> --reason ...`
   names one in the open (listed in every run, expires). It never makes a
-  run pass or a pass verified: a quarantined failure still fails the run. `prova slowest` the slowest tests (p50, p95).
+  run pass: a quarantined failure still fails the run. `prova slowest` the slowest tests (p50, p95).
   `prova sizes` how many tests of each size,
   and what made each medium or large one so ("started postgres", "1 local
   socket"). `prova history <test>` shows its `size:` and why; `small?`

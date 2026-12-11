@@ -82,7 +82,7 @@ prova history <test>       # before calling a failure new or flaky
 - Never run raw test commands in Stage B, except to debug prova itself, and say so in your report. A Claude Code hook (`.claude/hooks/require-prova.sh`) blocks direct `cargo test` / `cargo nextest`, and prova output piped into filters; other harnesses must follow the rules by hand.
 - Every performance claim (faster, smaller, fewer allocations) requires a prova experiment with a frozen protocol and an `accept` verdict ([0007](docs/adr/0007-experiments.md)). Link the experiment id in the PR. "It looked faster once" is not evidence.
 - One command per intent ([0019](docs/adr/0019-one-command-per-intent.md)): no shell loops, pipes or output parsing around prova. If you are about to write one, that is a prova bug: open a `dogfood` issue with the loop.
-- Read prova's output whole. Never pipe it through `grep`, `head`, `tail` or `cut`: it is already short, and filtering drops the warnings, notes and `next:` line that say whether a pass is verified and what to run next. The hook blocks it here; ask prova for detail instead (`status`, `output --tail N`, `history`).
+- Read prova's output whole. Never pipe it through `grep`, `head`, `tail` or `cut`: it is already short, and filtering drops the warnings, notes and `next:` line that say what a pass did not show and what to run next. The hook blocks it here; ask prova for detail instead (`status`, `output --tail N`, `history`).
 - If prova gets in the way, that is a prova bug: open an issue labelled `dogfood` with the exact command and run id, then work around it.
 
 ## Enumerate before building
@@ -112,7 +112,7 @@ order, and a step is not skipped because the change looks small.
 2. **Triangulate.** Check each behaviour three independent ways, so a gap in
    one does not hide behind the others:
    - an invariant: a Quint property for the lifecycle and experiments, or a
-     stated rule such as "no verified pass without evidence";
+     stated rule such as "the outcome follows the exit code alone";
    - example tests from the matrix, with real tools' output;
    - a generative test. Property-based or table-driven, it produces many
      inputs across the dimensions and checks the invariant on each. This
@@ -136,7 +136,7 @@ order, and a step is not skipped because the change looks small.
    decided by one signal (an exit code, a structured result) to one that
    reads free text. Free text needs its own matrix: who can print it, where,
    and when. A text rule that cannot be made exhaustive is out of scope, or
-   is evidence that only withholds "verified" and never decides a verdict.
+   is out of scope, or is a note that never decides a verdict.
 
 ## Testing rules
 

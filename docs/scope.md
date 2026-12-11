@@ -133,10 +133,29 @@ What follows from the rules above, so it is not a surprise:
   floored at 0.5% of the median, so a metric that does not vary is not
   "noisier" by a rounding digit. It says the numbers; the verdict stands, and
   `prova exp revalidate` measures again.
-- **A known flaky test makes every pass of its suite unverified**, and
-  `last green` stays at the last pass without one. A quarantine names the
-  test in every run but does not change this. Fix or remove the flaky test,
-  or rerun the rest with `--select`.
+- **A known flaky test makes every pass of its suite carry a warning**, and
+  `last green` stays at the last pass without one. The exit is unchanged
+  (ADR 0041). A quarantine names the test in every run but does not change
+  this. Fix or remove the flaky test, or rerun the rest with `--select`.
+- **pipefail covers a suite's own command string only** (ADR 0041). An argv
+  command (`prova run -- sh -c 'a | b'`) is run as given, without a shell
+  of prova's, and a pipe inside a script or a Makefile recipe is the
+  script's own: prova cannot reach it. `prova adopt` names those lines and
+  proposes a suite that avoids them; the run notes failures printed under
+  exit 0. Without bash or an `sh` that takes `pipefail`, the run says so.
+- **Experiment setup and oracle commands run as `sh -c` without pipefail.**
+  Their exit decides whether a trial starts or a candidate is rejected; a
+  pipe in them hides a failure. Write them without a pipe.
+- **The exit code is the verdict, so a swallowed exit is a pass.** A script
+  that ends in `exit 0` after a failed step, `|| true`, make's `-` prefix,
+  `make -k`, or an `if` that goes on passes with a note naming the likely
+  cause. The notes are text: a framework's wording that prova does not
+  recognise gives no note, and the pass stands. Out of scope, by design: a
+  verdict decided by reading text.
+- **`prova adopt` follows the chain three levels deep** (Makefile targets,
+  npm scripts, `.sh` files named by their path); a runner started by an
+  interpreter's own code (`python run_tests.py`, a Gradle task) is not
+  opened.
 - **The same command run ad hoc and as a suite keeps two histories**
   (`cmd:<hash>` and the suite's name). Use the suite once `prova adopt` has
   written it.

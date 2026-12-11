@@ -69,10 +69,6 @@ fn replay(path: &PathBuf) -> usize {
             "testRepeated" => l.test_repeated(&t(), outcome(pick(s, "o"))),
             "superseded" => l.supersede(&t(), pick(s, "b").as_str().expect("b")),
             "exited" => l.exited(Some(int(pick(s, "code")) as i32)),
-            "contradicted" => l.contradict(),
-            "declarePass" => l.declare_pass(),
-            "passMatched" => l.pass_matched(),
-            "failMatched" => l.fail_matched(),
             "tick" => l.tick(1),
             "lockBlocked" => l.lock_blocked(pick(s, "foreign").as_bool().expect("foreign")),
             "lockReleased" => l.lock_released(),
@@ -98,22 +94,6 @@ fn replay(path: &PathBuf) -> usize {
         assert_eq!(l.open(), &spec_open(s), "{ctx}: open tests");
         assert_eq!(l.outcomes(), &spec_outcomes(s), "{ctx}: outcomes");
         assert_eq!(l.dropped(), int(&s["dropped"]), "{ctx}: dropped");
-        let d = l.declared();
-        assert_eq!(
-            d.pass_declared,
-            s["passDeclared"].as_bool().unwrap(),
-            "{ctx}: passDeclared"
-        );
-        assert_eq!(
-            d.pass_seen,
-            s["passSeen"].as_bool().unwrap(),
-            "{ctx}: passSeen"
-        );
-        assert_eq!(
-            d.fail_seen,
-            s["failSeen"].as_bool().unwrap(),
-            "{ctx}: failSeen"
-        );
         let c = l.clocks();
         assert_eq!(
             c.waiting(),

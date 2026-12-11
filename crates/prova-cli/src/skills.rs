@@ -111,6 +111,11 @@ Do not run test commands directly or wrap them in timeouts.
   frozen protocol and a verdict. Skill: `prova-experiment`.
 - Algorithms and protocols: write the specification first, check it, then
   implement and judge with it as the oracle. Skill: `prova-spec`.
+- The exit code is the verdict: a run passes when the command exits 0 and
+  fails on any other exit. Keep the runner's exit intact in scripts (a pipe
+  without `pipefail`, `|| true`, make's `-` and `; exit 0` turn a failure
+  into a pass); `prova adopt` names those lines, and a `note:` under a
+  pass says what the output showed that the exit did not.
 - Suites are in `prova.toml`; no `prova.toml` yet? Start with skill
   `prova-adopt`. History lives in the prova home (`PROVA_HOME`, default
   `~/.local/share/prova`), shared by all clones and worktrees.

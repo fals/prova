@@ -530,7 +530,7 @@ mod tests {
 
     /// Real Catch2 and doctest reports (README-assertion-counters.md): their
     /// `tests=` counts assertions, so a header above the test cases is not
-    /// a cut report and the pass is not made unverified.
+    /// a cut report and the pass keeps its place in history.
     #[test]
     fn real_assertion_counting_reports_are_not_called_incomplete() {
         for (name, cases) in [

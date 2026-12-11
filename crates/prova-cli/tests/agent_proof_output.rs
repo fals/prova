@@ -770,21 +770,39 @@ fn without_a_pass_here_the_history_line_names_an_ancestors_pass_or_says_none() {
     assert!(!text.contains("last green: run"), "{text}");
 }
 
-/// RC1 of 0.4.0: a batch whose suites passed but one without a test seen
-/// opened with a plain PASSED. The headline says unverified, as a lone run's.
+/// RC1 of 0.4.0, amended by ADR 0041: a batch whose suites passed is PASSED
+/// (the exit code is the verdict), with no "unverified" anywhere. A suite
+/// that saw no test passes with a note, which is no warning: the batch stays
+/// clean. A suite that passed with a warning is counted in the headline.
 #[test]
-fn a_batch_that_passed_unverified_says_so_in_its_headline() {
+fn a_batch_headline_counts_passes_with_warnings_and_never_says_unverified() {
     let d = workspace("batchunver");
     std::fs::write(
         d.join("prova.toml"),
-        "[suite.q1]\nrun = \"true\"\n\n[suite.q2]\nrun = \"true\"\n",
+        "[suite.q1]\nrun = \"true\"\n\n[suite.q2]\nrun = \"true\"\n\n[suite.w]\nrun = \"b=0; while [ $b -lt 60000 ]; do b=$((b+1)); done; echo 'test calc::a ... ok'; [ -f gone ] || echo 'test calc::b ... ok'\"\n",
     )
     .unwrap();
     let o = prova(&d, &["run", "q1", "q2", "--until", "done"]);
     assert_eq!(o.status.code(), Some(0), "{}", out(&o));
     let l = lines(&o);
+    assert_eq!(
+        l[0],
+        format!(
+            "PASSED  batch {}  2 suites passed",
+            l[0].split_whitespace().nth(2).unwrap()
+        ),
+        "{l:?}"
+    );
+    assert!(!out(&o).contains("nverified"), "{}", out(&o));
+    prova(&d, &["run", "w"]);
+    std::fs::write(d.join("gone"), "").unwrap();
+    let o = prova(&d, &["run", "q1", "w", "--until", "done"]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let l = lines(&o);
     assert!(
-        l[0].starts_with("PASSED (unverified)  batch b-") && l[0].contains("2 passed unverified"),
+        l[0].starts_with("PASSED  batch b-")
+            && l[0].contains("1 passed, 1 passed with warnings")
+            && !l[0].contains("nverified"),
         "{l:?}"
     );
 }

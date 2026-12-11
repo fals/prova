@@ -37,71 +37,6 @@ pub struct Proposal {
     /// test's start only with its result (issue #88).
     #[serde(default)]
     pub nextest_slow_timeout: bool,
-    /// Suite name to the `pass` pattern proposed for it (ADR 0040 section
-    /// 5): an earlier run saw no test and ended on a success line.
-    #[serde(default)]
-    pub pass: std::collections::BTreeMap<String, String>,
-}
-
-/// A pattern for `line` if it reads like a command's own success line
-/// (`boot-qwen: ok`, `All checks passed`), else `None`. Proposed only for
-/// a suite whose run saw no test, and only when the last line says so.
-pub fn success_pattern(line: &str) -> Option<String> {
-    let line = prova_core::output::plain(line);
-    let line = line.trim();
-    // A single quote would break the TOML literal the pattern is written in.
-    if line.is_empty() || line.chars().count() > 120 || line.contains('\'') {
-        return None;
-    }
-    let lower = line.to_lowercase();
-    let words = words_of(&lower);
-    const GOOD: &[&str] = &[
-        "ok",
-        "pass",
-        "passed",
-        "success",
-        "successful",
-        "succeeded",
-        "done",
-        "complete",
-        "completed",
-        "finished",
-    ];
-    let good = words.iter().any(|w| GOOD.contains(w)) || line.contains('✓') || line.contains('✔');
-    // A line of nothing but a generic word prints on any run that gets that
-    // far: it says nothing of the result.
-    let generic = words.len() == 1 && GOOD.contains(&words[0]);
-    if !good || generic || has_failure_word(line) {
-        return None;
-    }
-    let mut out = String::from("^");
-    for c in line.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('$');
-    Some(out)
-}
-
-fn words_of(lower: &str) -> Vec<&str> {
-    lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-/// Whether a line carries a word of failure (`failed`, `error`, `no`...):
-/// output that has one cannot back a proposed success line (ADR 0040 §5).
-pub fn has_failure_word(line: &str) -> bool {
-    const BAD: &[&str] = &[
-        "fail", "failed", "failure", "error", "errors", "panic", "fatal", "warning", "warn", "not",
-        "no", "timeout", "abort", "aborted", "ignored", "denied", "refused", "cannot", "warnings",
-        "failures", "failing", "errored",
-    ];
-    let lower = prova_core::output::plain(line).to_lowercase();
-    words_of(&lower).iter().any(|w| BAD.contains(w))
 }
 
 /// `.config/nextest.toml` written by `prova adopt --write` when the project
@@ -581,6 +516,231 @@ fn pytest_reportlog_installed(root: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Where a command in the chain from `prova.toml` to the runner throws the
+/// runner's exit code away (ADR 0041: prova takes the exit code as the
+/// verdict, so a swallowed failure is a pass).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Swallow {
+    /// The file and the entry the line is in.
+    pub place: String,
+    pub line: String,
+    pub shape: &'static str,
+}
+
+const IF_SHAPE: &str = "an `if` around the runner (the exit is the branch's, not the runner's)";
+
+/// Remove quoted text, so `grep "a|b"` has no pipe.
+fn unquoted(line: &str) -> String {
+    let (mut out, mut quote) = (String::new(), None::<char>);
+    for c in line.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, c) => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The shapes that hide a failing exit in one line of a recipe or script.
+/// `file_has_pipefail`: the file sets `pipefail` itself.
+fn swallow_shapes(line: &str, in_make: bool, file_has_pipefail: bool) -> Vec<&'static str> {
+    let raw = line.trim().trim_start_matches('@');
+    let bare = unquoted(raw);
+    let mut out = Vec::new();
+    if in_make && raw.starts_with('-') {
+        out.push("a make recipe line starting with `-` (make ignores its exit)");
+    }
+    if ["|| true", "|| :", "|| exit 0", "||true"]
+        .iter()
+        .any(|x| bare.contains(x))
+    {
+        out.push("`|| true` (the failure is replaced by success)");
+    }
+    if bare.contains("; exit 0") || bare.contains(";exit 0") {
+        out.push("`; exit 0` (the command always ends in success)");
+    }
+    let has_pipe = bare.replace("||", "  ").replace("|&", " ").contains('|');
+    if has_pipe && !file_has_pipefail && !bare.contains("pipefail") {
+        out.push("a pipe without `pipefail` (the exit is the last command's, not the runner's)");
+    }
+    let spaced = format!(" {bare} ");
+    let first = bare.split_whitespace().next().unwrap_or("");
+    if matches!(first, "make" | "$(MAKE)" | "${MAKE}")
+        && (spaced.contains(" -k ")
+            || spaced.contains(" --keep-going ")
+            || spaced.contains(" -ik "))
+    {
+        out.push("`make -k` (make keeps going and its exit hides which step failed)");
+    }
+    if bare.trim_start().starts_with("if ") && (bare.contains("; then") || bare.contains(";then")) {
+        out.push(IF_SHAPE);
+    }
+    out
+}
+
+/// Recipe lines of a Makefile target.
+fn make_recipe(root: &Path, target: &str) -> Vec<String> {
+    for mk in ["Makefile", "makefile", "GNUmakefile"] {
+        let text = read(root, mk);
+        let mut lines = text.lines();
+        let head = format!("{target}:");
+        let head_sp = format!("{target} :");
+        if lines
+            .by_ref()
+            .any(|l| l.starts_with(&head) || l.starts_with(&head_sp))
+        {
+            return lines
+                .take_while(|l| l.starts_with('\t'))
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Walk the chain from the project's test command to the runner: the
+/// Makefile recipe, the npm scripts, and the scripts and targets they call
+/// (three levels at most), and list every line that throws the exit away.
+pub fn swallowed_exits(root: &Path, existing: &str) -> Vec<Swallow> {
+    // (place, lines, in a Makefile, depth)
+    let mut work: Vec<(String, Vec<String>, bool, usize)> = Vec::new();
+    let words: Vec<&str> = existing.split_whitespace().collect();
+    match words.as_slice() {
+        ["make", target, ..] if !target.starts_with('-') => {
+            work.push((
+                format!("Makefile `{target}`"),
+                make_recipe(root, target),
+                true,
+                0,
+            ));
+        }
+        ["npm" | "yarn" | "pnpm", rest @ ..] => {
+            let name = match rest {
+                ["run", n, ..] => (*n).to_owned(),
+                [n, ..] => (*n).to_owned(),
+                [] => "test".to_owned(),
+            };
+            let pkg: serde_json::Value =
+                serde_json::from_str(&read(root, "package.json")).unwrap_or_default();
+            for entry in [format!("pre{name}"), name.clone(), format!("post{name}")] {
+                if let Some(t) = pkg["scripts"][&entry].as_str() {
+                    work.push((
+                        format!("package.json scripts.{entry}"),
+                        vec![t.to_owned()],
+                        false,
+                        0,
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut found: Vec<Swallow> = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some((place, lines, in_make, depth)) = work.pop() {
+        if !visited.insert(place.clone()) {
+            continue;
+        }
+        let pipefail = lines.iter().any(|l| l.contains("pipefail"));
+        for line in &lines {
+            for shape in swallow_shapes(line, in_make, pipefail) {
+                let item = Swallow {
+                    place: place.clone(),
+                    line: line.trim().to_owned(),
+                    shape,
+                };
+                if !found.contains(&item) {
+                    found.push(item);
+                }
+            }
+            if depth >= 3 {
+                continue;
+            }
+            // Follow a script or a make target the line calls.
+            let bare = unquoted(line.trim().trim_start_matches(['@', '-']));
+            let w: Vec<&str> = bare.split_whitespace().collect();
+            for (i, tok) in w.iter().enumerate() {
+                let runs_script =
+                    tok.ends_with(".sh") && (i == 0 || matches!(w[i - 1], "sh" | "bash" | "zsh"));
+                let rel = tok.trim_start_matches("./");
+                if runs_script && !rel.contains("..") && !rel.starts_with('/') {
+                    let body: Vec<String> = read(root, rel)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(str::to_owned)
+                        .collect();
+                    if !body.is_empty() {
+                        work.push((rel.to_owned(), body, false, depth + 1));
+                    }
+                }
+            }
+            if w.first() == Some(&"make") && w.len() > 1 && !w[1].starts_with('-') {
+                let t = w[1];
+                let r = make_recipe(root, t);
+                if !r.is_empty() {
+                    work.push((format!("Makefile `{t}`"), r, true, depth + 1));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The command with what swallows its exit taken off: no `-` prefix, no
+/// pipe tail, no `|| true`, no `; exit 0`, no `make -k`.
+fn keeping_the_exit(line: &str) -> String {
+    let mut c = line.trim().trim_start_matches(['@', '-']).trim().to_owned();
+    for tail in [
+        "|| true",
+        "|| :",
+        "|| exit 0",
+        "||true",
+        "; exit 0",
+        ";exit 0",
+    ] {
+        if let Some(i) = c.find(tail) {
+            c.truncate(i);
+        }
+    }
+    // A pipe: the runner is the part before it (quoted text masked).
+    let (mut masked, mut quote) = (String::new(), None::<char>);
+    for ch in c.chars() {
+        match (quote, ch) {
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                masked.push('x');
+            }
+            (Some(q), ch) if ch == q => {
+                quote = None;
+                masked.push('x');
+            }
+            (Some(_), _) => masked.push('x'),
+            (None, ch) => masked.push(ch),
+        }
+    }
+    let b = masked.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'|' {
+            if b.get(i + 1) == Some(&b'|') {
+                i += 2;
+                continue;
+            }
+            c.truncate(i);
+            break;
+        }
+        i += 1;
+    }
+    c.split_whitespace()
+        .filter(|w| !matches!(*w, "-k" | "--keep-going" | "-ik"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn propose_with(root: &Path, nextest: Probe) -> Proposal {
     let frameworks = detect(root, nextest);
     let existing = existing_command(root);
@@ -722,6 +882,42 @@ fn propose_with(root: &Path, nextest: Probe) -> Proposal {
             }
         }
     }
+    if let Some(cmd) = &existing {
+        let swallowed = swallowed_exits(root, cmd);
+        for sw in &swallowed {
+            p.notes.push(format!(
+                "`{cmd}` swallows the exit code of the tests: {} in {}: `{}`. prova takes the exit code as the verdict, so a failure there passes",
+                sw.shape, sw.place, sw.line
+            ));
+        }
+        // Suggest a suite that keeps the exit; the project's scripts are
+        // not touched. The first swallowing line that holds a runner is it.
+        let direct = swallowed
+            .iter()
+            .filter(|sw| sw.shape != IF_SHAPE)
+            .map(|sw| keeping_the_exit(&sw.line))
+            .find(|c| c.split_whitespace().next().is_some_and(is_runner));
+        // A suite that already calls the runner itself keeps the exit.
+        let covered = p
+            .suites
+            .iter()
+            .any(|s| s.name == "default" && Some(&s.run) != existing.as_ref());
+        if covered && !swallowed.is_empty() {
+            p.notes.push("suite `default` calls the runner directly and keeps its exit code; suite `make` (or the project's own command) swallows it, so a failure there passes".into());
+        } else if let Some(run) = direct {
+            p.notes.push(format!(
+                "suite `direct` calls the runner without the part that swallows the exit (`{run}`): run it, or fix the line in your scripts, so a failure fails the run"
+            ));
+            p.suites.push(SuiteProposal {
+                name: "direct".into(),
+                run,
+                select: None,
+                why: "the runner called directly, so its exit code is the run's (the project's own command swallows it)".into(),
+            });
+        } else if !swallowed.is_empty() {
+            p.notes.push("call the runner directly in a suite of prova.toml, or let the script end with the runner's own exit code (`prova adopt` does not edit your scripts)".into());
+        }
+    }
     p
 }
 
@@ -739,14 +935,6 @@ pub fn to_toml(p: &Proposal) -> String {
         ));
         if let Some(sel) = &suite.select {
             s.push_str(&format!("select = {sel:?}\n"));
-        }
-        if let Some(pass) = p.pass.get(&suite.name) {
-            // Never live: a line that prints on every run proves nothing, so
-            // the user confirms it appears only on success first.
-            s.push_str(&format!(
-                "# an earlier run saw no test and ended on this line. Confirm that only a\n# successful run prints it, then remove the leading # to declare it:\n# pass = '{}'\n",
-                pass.replace('\'', "")
-            ));
         }
         let python = suite.run.contains("pytest")
             || (p.languages.iter().any(|l| l == "python")
@@ -1381,34 +1569,165 @@ mod tests {
     }
 }
 
+/// ADR 0041: prova takes the exit code as the verdict, so adopt names every
+/// place in the chain from `make test` or `npm test` to the runner that
+/// swallows it. Table-driven: each row is one shape, with the clean rows
+/// that must stay quiet.
 #[cfg(test)]
-mod pass_pattern_tests {
-    use super::success_pattern as p;
+mod swallow_tests {
+    use super::*;
 
-    #[test]
-    fn a_success_line_becomes_an_anchored_escaped_pattern() {
-        assert_eq!(p("boot-qwen: ok").as_deref(), Some(r"^boot\-qwen: ok$"));
-        assert_eq!(
-            p("\u{1b}[32mAll checks passed.\u{1b}[0m").as_deref(),
-            Some(r"^All checks passed\.$")
-        );
+    fn dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("prova-swallow-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for (f, c) in files {
+            if let Some(parent) = d.join(f).parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(d.join(f), c).unwrap();
+        }
+        d
     }
 
     #[test]
-    fn a_line_that_does_not_read_as_success_is_not_proposed() {
-        for l in [
-            "",
-            "finished with 2 warnings",
-            "error: not ok",
-            "boot failed",
-            "it's ok",
-            "no tests found, done",
-            "linking",
-            "Done",
-            "ok",
-            "boot failed: no kernel",
-        ] {
-            assert_eq!(p(l), None, "{l:?}");
+    fn every_shape_that_swallows_the_exit_is_named_and_clean_lines_are_quiet() {
+        // (name, Makefile recipe line, shape the note must name, run of `direct`)
+        let rows: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+            (
+                "pipe",
+                "go test ./... | tee out.txt",
+                Some("a pipe without `pipefail`"),
+                Some("go test ./..."),
+            ),
+            (
+                "or_true",
+                "cargo test || true",
+                Some("`|| true`"),
+                Some("cargo test"),
+            ),
+            (
+                "or_colon",
+                "pytest -q || :",
+                Some("`|| true`"),
+                Some("pytest -q"),
+            ),
+            (
+                "dash",
+                "-go test ./...",
+                Some("starting with `-`"),
+                Some("go test ./..."),
+            ),
+            (
+                "exit0",
+                "pytest; exit 0",
+                Some("`; exit 0`"),
+                Some("pytest"),
+            ),
+            (
+                "keep_going",
+                "make -k check",
+                Some("`make -k`"),
+                Some("make check"),
+            ),
+            (
+                "if",
+                "if pytest; then echo ok; fi",
+                Some("an `if` around the runner"),
+                None,
+            ),
+            ("clean_plain", "cargo test", None, None),
+            ("clean_redirect", "go test ./... 2>&1", None, None),
+            (
+                "clean_quoted_pipe",
+                "grep \"a|b\" log; cargo test",
+                None,
+                None,
+            ),
+            (
+                "clean_pipefail",
+                "set -o pipefail; go test ./... | tee out.txt",
+                None,
+                None,
+            ),
+            ("clean_or_other", "cargo test || exit 1", None, None),
+        ];
+        for (name, line, shape, direct) in rows {
+            let d = dir(name, &[("Makefile", &format!("test:\n\t{line}\n"))]);
+            let found = swallowed_exits(&d, "make test");
+            match shape {
+                Some(shape) => {
+                    assert!(
+                        found.iter().any(|s| s.shape.contains(shape)),
+                        "{name}: {found:?}"
+                    );
+                }
+                None => assert!(found.is_empty(), "{name}: {found:?}"),
+            }
+            let p = propose(&d);
+            let proposed = p.suites.iter().find(|s| s.name == "direct");
+            match direct {
+                Some(run) => assert_eq!(
+                    proposed.map(|s| s.run.as_str()),
+                    Some(*run),
+                    "{name}: {p:?}"
+                ),
+                None => assert!(proposed.is_none(), "{name}: {p:?}"),
+            }
+            if shape.is_some() {
+                assert!(
+                    p.notes
+                        .iter()
+                        .any(|n| n.contains("takes the exit code as the verdict")),
+                    "{name}: {:?}",
+                    p.notes
+                );
+            }
         }
+    }
+
+    #[test]
+    fn the_chain_is_followed_into_scripts_make_targets_and_npm_scripts() {
+        let d = dir(
+            "chain",
+            &[
+                ("Makefile", "test:\n\t./scripts/test.sh\n"),
+                (
+                    "scripts/test.sh",
+                    "#!/bin/sh\n# runs everything\npytest tests | tee report.txt\n",
+                ),
+            ],
+        );
+        let found = swallowed_exits(&d, "make test");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].place, "scripts/test.sh");
+
+        let d = dir(
+            "chain-make",
+            &[("Makefile", "test:\n\tmake unit\n\nunit:\n\t-pytest\n")],
+        );
+        let found = swallowed_exits(&d, "make test");
+        assert!(
+            found
+                .iter()
+                .any(|s| s.place == "Makefile `unit`" && s.shape.contains("`-`")),
+            "{found:?}"
+        );
+
+        let d = dir(
+            "chain-npm",
+            &[(
+                "package.json",
+                "{\"scripts\":{\"test\":\"jest | tee out.txt\",\"posttest\":\"node report.js || true\"}}",
+            )],
+        );
+        let found = swallowed_exits(&d, "npm test");
+        assert_eq!(found.len(), 2, "{found:?}");
+    }
+
+    #[test]
+    fn a_project_without_a_test_command_has_nothing_to_swallow() {
+        let d = dir("none", &[]);
+        assert!(propose(&d).notes.iter().all(|n| !n.contains("swallows")));
     }
 }
