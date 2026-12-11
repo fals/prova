@@ -11,7 +11,7 @@ its process tree. Where it cannot know, it says so and does not guess.
 `prova.toml`:
 
 - the run's outcome and exit code (0 passed, 1 test failure, 2 usage,
-  3 stall/slow/killed, 4 infrastructure, 5 still running), never green when
+  3 stall/killed, 4 infrastructure, 5 still running), never green when
   the command or a test failed;
 - the first failure while the suite still runs, slow and stalled tests, all
   within a bounded wait that ends with the one command to run next;
@@ -161,13 +161,18 @@ What follows from the rules above, so it is not a surprise:
   pipe in them hides a failure. Write them without a pipe.
 - **The exit code is the verdict, so a swallowed exit is a pass.** A script
   that ends in `exit 0` after a failed step, `|| true`, make's `-` prefix,
-  `make -k`, or an `if` that goes on passes with a note naming the likely
-  cause. The notes are text: a framework's wording that prova does not
+  `make -k` passes with a note naming the likely cause. The notes are text: a framework's wording that prova does not
   recognise gives no note, and the pass stands. Out of scope, by design: a
   verdict decided by reading text.
+- **Shell control flow is not read.** `if pytest; then ...; fi` may or may
+  not swallow the exit (`else exit 1` keeps it), and `case`, functions and
+  `trap` are as open. A rule that reads them cannot be made exhaustive, so
+  adopt flags only one-line shapes that are unambiguous. A swallowed exit
+  behind control flow still passes, with the note about failures printed
+  under exit 0.
 - **`prova adopt` follows the chain three levels deep** (Makefile targets
   including `$(MAKE) t` and `make -C dir t`, npm scripts, scripts named by
-  path or with a shebang; multi-line `if` blocks; `make -i`, `.IGNORE`, a
+  path or with a shebang; `make -i`, `.IGNORE` (also `.IGNORE: target`), a
   trailing `; true`, `|| echo`). A Makefile whose `SHELL` or `.SHELLFLAGS`
   sets pipefail is not flagged; a runner started by an
   interpreter's own code (`python run_tests.py`, a Gradle task) is not

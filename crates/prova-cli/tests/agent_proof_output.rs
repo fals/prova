@@ -19,12 +19,23 @@ fn workspace(name: &str) -> PathBuf {
     d
 }
 
+/// Marker the tests own for a linked worktree: `<workspace>--wt-<n>`. A
+/// checkout whose own path holds `-wt` (a worktree named `wt175`, `x-wt1`)
+/// must not move every test to one home.
+const WT: &str = "--wt-";
+
 fn home_of(dir: &Path) -> String {
-    // Worktrees of one repository share the home of the first checkout.
-    let name = dir.display().to_string();
-    let name = name.split("-wt").next().unwrap_or(&name);
-    let name = name.split("/deep").next().unwrap_or(name).to_owned();
-    format!("{name}.home")
+    // Worktrees of one repository share the home of the first checkout. Only
+    // the workspace's own name (the first part under the temp dir) is read.
+    let tmp = std::env::temp_dir();
+    let rel = dir.strip_prefix(&tmp).unwrap_or(dir);
+    let first = rel
+        .components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = first.split(WT).next().unwrap_or(&first);
+    format!("{}.home", tmp.join(name).display())
 }
 
 fn prova(dir: &Path, args: &[&str]) -> Output {
@@ -348,7 +359,7 @@ fn commit(d: &Path, note: &str) {
 }
 
 fn worktree(main: &Path, n: &str, at: &str) -> PathBuf {
-    let w = PathBuf::from(format!("{}-wt{n}", main.display()));
+    let w = PathBuf::from(format!("{}{WT}{n}", main.display()));
     let _ = std::fs::remove_dir_all(&w);
     git(
         main,

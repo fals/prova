@@ -433,7 +433,6 @@ module runLifecycle {
       .then(exited(1)).then(end(Finished))
       .then(all { assert(verdict == Fail), assert(safety), late("a", Passed) })
 
-  // A cancel keeps its error whatever the exit code was.
   // ADR 0041: a signal prova did not send leaves no exit code; the run fails.
   run signalWithoutAnExitCodeFailsTest =
     init.then(start).then(testStarted("a")).then(testFinished("a", Passed))
@@ -455,6 +454,7 @@ module runLifecycle {
     init.then(start).then(exited(126)).then(end(Finished))
       .then(all { assert(verdict == Error), late("a", Passed) })
 
+  // A cancel keeps its error whatever the exit code was.
   run cancelIsAnErrorTest =
     init.then(start).then(exited(0)).then(end(Cancelled))
       .then(all { assert(verdict == Error), assert(safety), late("a", Passed) })

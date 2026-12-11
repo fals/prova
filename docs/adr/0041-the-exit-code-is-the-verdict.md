@@ -1,6 +1,6 @@
 # 0041: The exit code is the verdict
 
-Status: Accepted (2026-12-11). Supersedes [0017](0017-no-false-passes.md) (output that changes or qualifies a verdict) and [0040](0040-output-an-agent-reads-whole.md) §5 (declared `pass`/`fail` patterns, never released). Amends [0038](0038-same-content-same-code-and-stricter-outcomes.md) (a pass while the command's processes still run) and [0013](0013-black-box-adoption.md) (what a fidelity level may conclude). Issue #171.
+Status: Accepted (2026-12-11). Amended 2026-12-11 before release, with the owner's approval: §1 a wait that ends early (first failure, slow test) exits 5, only a stall exits 3; §3 pipefail applies to a command string run through a shell, not to argv commands; §4 `if` is not detected. Supersedes [0017](0017-no-false-passes.md) (output that changes or qualifies a verdict) and [0040](0040-output-an-agent-reads-whole.md) §5 (declared `pass`/`fail` patterns, never released). Amends [0038](0038-same-content-same-code-and-stricter-outcomes.md) (a pass while the command's processes still run) and [0013](0013-black-box-adoption.md) (what a fidelity level may conclude). Issue #171.
 
 ## Context
 
@@ -27,7 +27,6 @@ failure is hidden from the exit code only by the command around the
 framework:
 - a pipe without pipefail;
 - make's `-` prefix, or `|| true`;
-- an `if` around the command;
 - `; exit 0`.
 
 Those are defects of the command, and they are fixed in the command, not
@@ -80,8 +79,9 @@ guessed around in the output.
 4. **The adopt skill fixes the command, not the output.** `prova adopt`
    and the prova-adopt skill check the chain from `prova.toml` down to the
    test runner for anything that swallows its exit code: a pipe without
-   pipefail, `|| true`, make's `-` prefix, an `if` or `; exit 0` around
-   the runner, or a `make -k` target. For each one found, the skill
+   pipefail, `|| true`, make's `-` prefix, `; exit 0`, `make -k`, `make -i`
+   or `.IGNORE`. Shell control flow (`if`, `case`) is not read: it cannot
+   be checked exhaustively. For each one found, the skill
    proposes a `prova.toml` suite command that keeps the exit code, usually
    by calling the runner directly. The user's own scripts are left alone
    (0013), and a change to them is proposed only as a suggestion that the

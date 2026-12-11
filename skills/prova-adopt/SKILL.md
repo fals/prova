@@ -81,13 +81,15 @@ project's test scripts, Makefile or CI config to adopt prova.
    - a pipe without `pipefail` (`go test ./... | tee out.txt`: the exit is
      `tee`'s);
    - `|| true`, `|| :`, `|| exit 0`, `; exit 0`;
-   - a make recipe line that starts with `-`, and `make -k`;
-   - an `if` around the runner.
+   - a make recipe line that starts with `-`, `make -k`, `make -i`, and
+     `.IGNORE`;
+   - not read: shell control flow (`if`, `case`, functions), which cannot be
+     checked exhaustively; read the script yourself.
 
    Real output, for a Makefile `test:` recipe of `go test ./... | tee test.out`:
 
    ```
-   # note: `make test` swallows the exit code of the tests: a pipe without `pipefail` (the exit is the last command's, not the runner's) in Makefile `test`: `go test ./... | tee test.out`. prova takes the exit code as the verdict, so a failure there passes
+   # note: `make test` swallows the exit code of the tests: a pipe without `pipefail` (the exit is the last command's, not the runner's) in Makefile `test`: `go test ./... | tee test.out`. prova takes the exit code as the verdict, so this can hide a failing exit
    # note: suite `default` calls the runner directly and keeps its exit code; suite `make` (or the project's own command) swallows it, so a failure there passes
    ```
 

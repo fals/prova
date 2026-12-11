@@ -164,3 +164,25 @@ fn engine_conforms_to_run_spec() {
     let steps: usize = files.iter().map(replay).sum();
     assert!(steps > files.len(), "traces have no steps");
 }
+
+/// The committed traces must reach every (Finished, exit) pair of the spec's
+/// `EXITS`, or a wrong `decide` in the engine could pass replay unseen.
+/// Fresh CI traces are random and are not held to this.
+#[test]
+fn committed_traces_cover_every_finished_exit_pair() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/traces");
+    let mut seen = BTreeSet::new();
+    for f in trace_files(dir) {
+        let t: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let last = t["states"].as_array().unwrap().last().unwrap();
+        if tag(&last["status"]) == "Finished" {
+            seen.insert(sint(&last["exitCode"]));
+        }
+    }
+    let want: BTreeSet<i64> = [0, 1, 126, 127, 141, -1].into_iter().collect();
+    let missing: Vec<_> = want.difference(&seen).collect();
+    assert!(
+        missing.is_empty(),
+        "no committed trace ends Finished with exit {missing:?}; regenerate (scripts/spec-traces.sh) and keep a covering set"
+    );
+}

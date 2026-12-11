@@ -145,8 +145,7 @@ exits 1 when no line matches and a failing script keeps its own exit. With
 neither, the run notes that pipes can hide a failing exit. A pipe inside a
 script or a Makefile recipe is the script's own: `prova adopt` finds every
 place in that chain that swallows the runner's exit (a pipe without
-pipefail, `|| true`, make's `-`, `; exit 0`, `make -k`, an `if` around the
-runner) and proposes a suite that calls the runner directly. The old
+pipefail, `|| true`, make's `-`, `; exit 0`, `make -k`, `make -i`, `.IGNORE`) and proposes a suite that calls the runner directly. The old
 `pass` and `fail` keys are gone: a `prova.toml` that still has them is a
 usage error (exit 2) that names the key.
 
@@ -158,8 +157,8 @@ in the suite command (the reporter runs in Vitest's main process, so starts and
 early failures arrive at Vitest's own reporting cadence, at times a few seconds
 late).
 
-Exit codes: 0 passed, 1 test failure, 2 usage, 3 stall/slow/killed,
-4 prova or infrastructure error, 5 still running.
+Exit codes: 0 passed, 1 test failure, 2 usage, 3 stall/killed,
+4 prova or infrastructure error, 5 still running (also while a first failure or slow test is shown).
 
 ## Test sizes: why they matter
 

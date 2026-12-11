@@ -165,9 +165,9 @@ needs attention.
    Every other label and warning is explained in
    [references/results.md](references/results.md).
 
-   Exit codes: 0 passed, 1 test failure, 2 usage error, 3 stall/slow/killed,
+   Exit codes: 0 passed, 1 test failure, 2 usage error, 3 stall/killed,
    4 prova or infrastructure error (also: the test command could not start),
-   5 still running (run the printed `next:` command).
+   5 still running (also while a first failure or slow test is shown; run the printed `next:` command).
 
 3. React immediately: fix the first failure while the run continues, or
    `prova cancel <run>`. On `SLOW` or `STALLED`, decide: cancel, or keep
