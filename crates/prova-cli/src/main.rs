@@ -199,9 +199,10 @@ Examples:
         /// Run id, a unique prefix of it, or `last`.
         #[arg(default_value = "last", add = ArgValueCompleter::new(complete_runs))]
         run: String,
-        /// What to wait for.
-        #[arg(long, value_enum, default_value = "first-failure")]
-        until: UntilArg,
+        /// What to wait for (default `first-failure`). A batch id keeps the
+        /// `--until` it was started with: giving one is a usage error.
+        #[arg(long, value_enum)]
+        until: Option<UntilArg>,
         /// Default: 9m for `--until done` (under the usual 10-minute limit of
         /// one tool call), 30s otherwise.
         #[arg(long, value_name = "DURATION")]
@@ -3339,9 +3340,16 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             let (store, root, _) = open_here()?;
             // A batch id continues the batch in the mode it started with.
             if run.starts_with("b-") {
+                if until.is_some() {
+                    return Err(UsageError(
+                        "a batch keeps its own --until (the one `prova run a b c` was started with): leave it out".into(),
+                    )
+                    .into());
+                }
                 return batch::resume(&store, &root, &run, max_wait.as_deref(), json);
             }
             let id = resolve_run(&store, &run)?;
+            let until = until.unwrap_or(UntilArg::FirstFailure);
             let max = wait_budget(until, max_wait.as_deref())?;
             let max = first_wait_budget(
                 until,

@@ -120,18 +120,7 @@ pub struct NewRunRequest {
 
 pub fn create_run(store: &Store, req: &NewRunRequest) -> Result<String> {
     let id = new_run_id();
-    let spec = serde_json::to_value(&req.spec)?;
-    store.create_run(&NewRun {
-        id: &id,
-        suite: &req.suite,
-        spec: &spec,
-        cwd: &req.cwd.to_string_lossy(),
-        code: &code_identity(&req.cwd),
-        env: &recorded_env(&req.extra_env),
-        machine: &machine_fingerprint(),
-        origin: &run_origin_in(&req.cwd),
-        created_ms: now_ms(),
-    })?;
+    with_new_run(&id, req, |r| store.create_run(r))?;
     Ok(id)
 }
 
@@ -148,6 +137,38 @@ fn run_origin_in(cwd: &Path) -> serde_json::Value {
         }
     }
     origin
+}
+
+/// Like `create_run`, for the suite at `position` of a batch: `None` when
+/// another waiter started it first (ADR 0040 section 3).
+pub fn create_batch_run(
+    store: &Store,
+    req: &NewRunRequest,
+    batch: &str,
+    position: usize,
+) -> Result<Option<String>> {
+    let id = new_run_id();
+    let won = with_new_run(&id, req, |r| store.create_batch_run(batch, position, r))?;
+    Ok(won.then_some(id))
+}
+
+fn with_new_run<T>(
+    id: &str,
+    req: &NewRunRequest,
+    f: impl FnOnce(&NewRun<'_>) -> Result<T>,
+) -> Result<T> {
+    let spec = serde_json::to_value(&req.spec)?;
+    f(&NewRun {
+        id,
+        suite: &req.suite,
+        spec: &spec,
+        cwd: &req.cwd.to_string_lossy(),
+        code: &code_identity(&req.cwd),
+        env: &recorded_env(&req.extra_env),
+        machine: &machine_fingerprint(),
+        origin: &run_origin_in(&req.cwd),
+        created_ms: now_ms(),
+    })
 }
 
 /// Starts `prova __supervise` for the run as a detached process.
@@ -2187,27 +2208,43 @@ fn parents_before_subtests(failing: &mut Vec<&(TestKey, Outcome, Option<String>,
 /// The suite's last passing full run before `run` and the test count its
 /// framework summary gave.
 fn last_pass_total(store: &Store, run: &str, suite: &str) -> Result<Option<(String, u64)>> {
-    let mut stmt = store.conn().prepare(
-        "SELECT r.id, CAST(json_extract(e.payload, '$.tests') AS INTEGER)
-           FROM runs r JOIN events e ON e.run_id = r.id AND e.kind = 'run_totals'
-          WHERE r.suite = ?1 AND r.id <> ?2 AND r.status = 'finished' AND r.outcome = 'passed'
-            AND json_extract(r.spec, '$.selection') IS NULL
-            AND NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r.id AND w.kind = 'run_warning'
-                             AND w.payload LIKE '%; no evidence about the tests%')
-            AND r.created_ms < (SELECT created_ms FROM runs WHERE id = ?2)
-          ORDER BY r.created_ms DESC, e.seq DESC LIMIT 100",
-    )?;
-    let found: Vec<(String, u64)> = stmt
-        .query_map(rusqlite::params![suite, run], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
     // The pass of this worktree, else one of an ancestor commit (ADR 0040
-    // section 4).
-    let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
-    Ok(crate::scope::choose(store, run, &ids)?
-        .id()
-        .and_then(|id| found.into_iter().find(|(i, _)| i == id)))
+    // section 4); the scope is filtered in SQL, so an old pass of this
+    // worktree is found whatever other worktrees ran since.
+    let find = |scope: &str, in_scope: bool| -> Result<Vec<crate::scope::Cand>> {
+        let mut stmt = store.conn().prepare(
+            "SELECT r.id, json_extract(r.origin, '$.head'),
+                    CAST(json_extract(e.payload, '$.tests') AS INTEGER)
+               FROM runs r JOIN events e ON e.run_id = r.id AND e.kind = 'run_totals'
+              WHERE r.suite = ?1 AND r.id <> ?2 AND r.status = 'finished' AND r.outcome = 'passed'
+                AND json_extract(r.spec, '$.selection') IS NULL
+                AND NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r.id AND w.kind = 'run_warning'
+                                 AND w.payload LIKE '%; no evidence about the tests%')
+                AND r.created_ms < (SELECT created_ms FROM runs WHERE id = ?2)
+                AND (COALESCE(json_extract(r.origin, '$.scope'), r.cwd) = ?3) = ?4
+                AND (?4 = 1 OR json_extract(r.origin, '$.head') IS NOT NULL)
+              ORDER BY r.created_ms DESC, e.seq DESC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![
+                suite,
+                run,
+                scope,
+                in_scope as i64,
+                if in_scope { 1 } else { 100 }
+            ],
+            |r| {
+                Ok(crate::scope::Cand {
+                    id: r.get(0)?,
+                    head: r.get(1)?,
+                    extra: r.get::<_, i64>(2)?.max(0) as u64,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let (_, found) = crate::scope::choose(store, run, find)?;
+    Ok(found.map(|c| (c.id, c.extra)))
 }
 
 /// Like `missing_since_last_pass`, from the last finished full run whatever
@@ -2226,27 +2263,43 @@ fn missing_since_last_run(
 /// the ancestor's pass it used, or that there was none to compare with.
 fn reference_note(store: &Store, row: &RunRow) -> Result<Option<String>> {
     use crate::scope::Pick;
-    let all = reference_ids(store, &row.id, &row.suite, true)?;
-    if all.is_empty() {
-        return Ok(None);
-    }
-    Ok(match crate::scope::choose(store, &row.id, &all)? {
+    let find = |scope: &str, in_scope: bool| {
+        reference_cands(store, &row.id, &row.suite, true, scope, in_scope)
+    };
+    Ok(match crate::scope::choose(store, &row.id, find)?.0 {
         Pick::Scope(_) => None,
         Pick::Ancestor(id) => Some(format!(
             "compared with run {id}, the last pass of another worktree whose commit is an ancestor of this one's: this worktree has no pass of its own yet"
         )),
-        Pick::None => Some(
-            "no passing run in this worktree, and none of another worktree is an ancestor of this commit: the tests that ran were not compared with an earlier pass".to_owned(),
-        ),
+        // Said only when the suite has passes somewhere else: with none at
+        // all, there is nothing to compare with in any worktree.
+        Pick::None => {
+            let (scope, _, _) = crate::scope::of_run(store, &row.id)?;
+            if reference_cands(store, &row.id, &row.suite, true, &scope, false)?.is_empty() {
+                None
+            } else {
+                Some("no passing run in this worktree, and none of another worktree is an ancestor of this commit: the tests that ran were not compared with an earlier pass".to_owned())
+            }
+        }
     })
 }
 
-/// The finished full runs of `suite` a run may be compared with, newest
-/// first: the passing ones that saw passing tests, or any when `passed_only`
-/// is false.
-fn reference_ids(store: &Store, run: &str, suite: &str, passed_only: bool) -> Result<Vec<String>> {
+/// The finished full runs of `suite` before `run` that it may be compared
+/// with, newest first, in `scope` (one is enough) or outside it (the newest
+/// hundred with a commit): the passing ones that saw passing tests, or any
+/// when `passed_only` is false.
+fn reference_cands(
+    store: &Store,
+    run: &str,
+    suite: &str,
+    passed_only: bool,
+    scope: &str,
+    in_scope: bool,
+) -> Result<Vec<crate::scope::Cand>> {
     let mut stmt = store.conn().prepare(
-        "SELECT id FROM runs WHERE suite = ?1 AND id <> ?2 AND status = 'finished'
+        "SELECT id, json_extract(origin, '$.head') FROM runs
+         WHERE suite = ?1 AND id <> ?2 AND status = 'finished'
+           AND created_ms < (SELECT created_ms FROM runs WHERE id = ?2)
            AND (?3 = 0 OR outcome = 'passed')
            AND json_extract(spec, '$.selection') IS NULL
            -- a pass whose results are discredited is no baseline (round 9:
@@ -2259,13 +2312,28 @@ fn reference_ids(store: &Store, run: &str, suite: &str, passed_only: bool) -> Re
            -- a reference that saw passing tests: quiet output shows only
            -- failures, and named the wrong suspect (round 9)
            AND EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = runs.id AND a.outcome = 'passed')
-         ORDER BY created_ms DESC LIMIT 100",
+           AND (COALESCE(json_extract(origin, '$.scope'), cwd) = ?4) = ?5
+           AND (?5 = 1 OR json_extract(origin, '$.head') IS NOT NULL)
+         ORDER BY created_ms DESC LIMIT ?6",
     )?;
-    Ok(stmt
-        .query_map(rusqlite::params![suite, run, passed_only as i64], |r| {
-            r.get(0)
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+    let rows = stmt.query_map(
+        rusqlite::params![
+            suite,
+            run,
+            passed_only as i64,
+            scope,
+            in_scope as i64,
+            if in_scope { 1 } else { 100 }
+        ],
+        |r| {
+            Ok(crate::scope::Cand {
+                id: r.get(0)?,
+                head: r.get(1)?,
+                extra: 0,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn missing_since(
@@ -2275,16 +2343,20 @@ fn missing_since(
     current: &[String],
     passed_only: bool,
 ) -> Result<Option<(String, Vec<String>, usize)>> {
-    let all = reference_ids(store, run, suite, passed_only)?;
+    let find = |scope: &str, in_scope: bool| {
+        reference_cands(store, run, suite, passed_only, scope, in_scope)
+    };
     let prev: Option<String> = if passed_only {
         // The pass of this worktree, else one of an ancestor commit (ADR
         // 0040 section 4).
-        crate::scope::choose(store, run, &all)?
-            .id()
-            .map(str::to_owned)
+        crate::scope::choose(store, run, find)?.1.map(|c| c.id)
     } else {
         // A hang's suspects come from the newest full run, wherever it ran.
-        all.into_iter().next()
+        let (scope, _, _) = crate::scope::of_run(store, run)?;
+        match find(&scope, true)?.into_iter().next() {
+            Some(c) => Some(c.id),
+            None => find(&scope, false)?.into_iter().next().map(|c| c.id),
+        }
     };
     let Some(prev) = prev else { return Ok(None) };
     let mut stmt = store.conn().prepare(
@@ -3926,7 +3998,6 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
     // its own worktree (ADR 0040 section 4): said, never silent.
     if row.status == Status::Finished
         && selection.is_none()
-        && ran > 0
         && let Some(n) = reference_note(store, &row)?
     {
         notes.push(n);

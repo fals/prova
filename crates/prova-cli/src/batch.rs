@@ -108,13 +108,20 @@ pub fn start(
         request(cfg, root, s, &opts)?;
     }
     let id = new_batch_id();
-    store.create_batch(&id, mode_name(mode), &opts.to_json(), suites)?;
+    store.create_batch(
+        &id,
+        mode_name(mode),
+        &opts.to_json(),
+        &root.to_string_lossy(),
+        suites,
+    )?;
     let batch = store.batch(&id)?;
     drive(store, root, cfg, &batch, max_wait, json)
 }
 
 /// `prova wait <batch>`: waits for the suite running, then runs the rest,
-/// in the mode the batch was started with.
+/// in the mode the batch was started with and in the worktree it started in,
+/// whichever worktree this is called from.
 pub fn resume(
     store: &Store,
     root: &Path,
@@ -123,8 +130,27 @@ pub fn resume(
     json: bool,
 ) -> Result<u8> {
     let batch = store.batch(id)?;
-    let cfg = config::load(root)?;
-    drive(store, root, &cfg, &batch, max_wait, json)
+    let home = Path::new(&batch.root);
+    if home == root {
+        let cfg = config::load(root)?;
+        return drive(store, home, &cfg, &batch, max_wait, json);
+    }
+    if !json {
+        eprintln!(
+            "prova: note: batch {} belongs to {}; its suites run there, not here",
+            batch.id, batch.root
+        );
+    }
+    if !home.is_dir() {
+        anyhow::bail!(
+            "batch {} was started in {}, which no longer exists: start it again with `prova run` there",
+            batch.id,
+            batch.root
+        );
+    }
+    let theirs = Store::open(home)?;
+    let cfg = config::load(home)?;
+    drive(&theirs, home, &cfg, &batch, max_wait, json)
 }
 
 /// `prova status <batch>`: every suite as it is now, without waiting.
@@ -142,7 +168,7 @@ pub fn show(store: &Store, id: &str, json: bool) -> Result<u8> {
     if json {
         print_json(&batch, &rows, code);
     } else {
-        print_batch(&batch.id, &rows, None, code);
+        print_batch(&batch.id, mode_of(&batch.mode), &rows, None, code);
     }
     Ok(code)
 }
@@ -237,35 +263,51 @@ fn drive(
             continue;
         }
         let left = budget.saturating_sub(started.elapsed());
-        let (id, mut child) = match run {
-            Some(id) => {
-                let s = peek(store, id)?;
-                if s.status.is_terminal() {
-                    // Ended before this invocation: counted, never a reason
-                    // to stop again.
-                    results.push((suite.clone(), Some(id.clone()), Some(s)));
-                    continue;
-                }
-                (id.clone(), None)
+        let mut run = run.clone();
+        let mut child = None;
+        if run.is_none() {
+            if left.is_zero() {
+                // Out of budget between two suites: this one is not run.
+                stopper = Some(results.len());
+                results.push((suite.clone(), None, None));
+                continue;
             }
-            None => {
-                if left.is_zero() {
-                    // Out of budget between two suites: this one is not run.
+            // Whoever claims the suite starts it; a second waiter finds the
+            // first one's run and waits for that.
+            let req = request(cfg, root, suite, &opts)?;
+            match engine::create_batch_run(store, &req, &batch.id, i)? {
+                Some(id) => {
+                    child = Some(engine::spawn_supervisor(store, &exe, &id)?);
+                    if !json {
+                        eprintln!("suite {suite}: run {id} started");
+                    }
+                    run = Some(id);
+                }
+                None => run = store.batch(&batch.id)?.suites[i].1.clone(),
+            }
+        }
+        let id = run.ok_or_else(|| anyhow!("batch {} lost the suite {suite}", batch.id))?;
+        if child.is_none() {
+            let s = peek(store, &id)?;
+            if s.status.is_terminal() {
+                // Ended before this invocation. A failure still ends a
+                // `first-failure` batch; under `done`, a suite that stalled
+                // or errored earlier is not a reason to stop again, or a
+                // cancelled suite could never be got past.
+                if matches!(mode, UntilArg::FirstFailure) && exit_code(&s) != exit::PASSED {
                     stopper = Some(results.len());
-                    results.push((suite.clone(), None, None));
-                    continue;
                 }
-                let req = request(cfg, root, suite, &opts)?;
-                let id = engine::create_run(store, &req)?;
-                store.batch_set_run(&batch.id, i, &id)?;
-                let child = engine::spawn_supervisor(store, &exe, &id)?;
-                if !json {
-                    eprintln!("suite {suite}: run {id} started");
-                }
-                (id, Some(child))
+                results.push((suite.clone(), Some(id), Some(s)));
+                continue;
             }
+        }
+        // A suite already running was reported before: wait for what is new.
+        let after = if child.is_none() {
+            store.last_seq(&id)?
+        } else {
+            0
         };
-        let s = wait_until(store, &id, mode, 0, left, false)?;
+        let s = wait_until(store, &id, mode, after, left, false)?;
         if s.reason == WaitReason::Done
             && let Some(c) = child.as_mut()
         {
@@ -298,7 +340,7 @@ fn drive(
         print_json(batch, &results, code);
         return Ok(code);
     }
-    print_batch(&batch.id, &results, stopper, code);
+    print_batch(&batch.id, mode, &results, stopper, code);
     Ok(code)
 }
 
@@ -335,10 +377,15 @@ pub fn suite_line(suite: &str, s: &Summary) -> String {
     l
 }
 
-fn print_batch(id: &str, rows: &[Row], stopper: Option<usize>, code: u8) {
+fn print_batch(id: &str, mode: UntilArg, rows: &[Row], stopper: Option<usize>, code: u8) {
     let n = rows.len();
     let ran: Vec<&Summary> = rows.iter().filter_map(|(_, _, s)| s.as_ref()).collect();
-    let bad = ran.iter().filter(|s| !clean_pass(s)).count();
+    // Failed, not still running: a suite that has not ended did not fail.
+    let bad = ran
+        .iter()
+        .filter(|s| s.status.is_terminal() && !clean_pass(s))
+        .count();
+    let running = ran.iter().filter(|s| !s.status.is_terminal()).count();
     let not_run: Vec<&str> = rows
         .iter()
         .filter(|(_, _, s)| s.is_none())
@@ -354,17 +401,20 @@ fn print_batch(id: &str, rows: &[Row], stopper: Option<usize>, code: u8) {
             .map(|s| render::verdict(s))
             .unwrap_or_else(|| "RUNNING".to_owned()),
     };
-    if bad == 0 && not_run.is_empty() {
+    let mut parts = Vec::new();
+    if bad > 0 {
+        parts.push(format!("{bad} of {n} suites did not pass"));
+    }
+    if running > 0 {
+        parts.push(format!("{running} still running"));
+    }
+    if !not_run.is_empty() {
+        parts.push(format!("{} not run", not_run.len()));
+    }
+    if parts.is_empty() {
         println!("{verdict}  batch {id}  {n} suites passed");
     } else {
-        println!(
-            "{verdict}  batch {id}  {bad} of {n} suites did not pass{}",
-            if not_run.is_empty() {
-                String::new()
-            } else {
-                format!(", {} not run", not_run.len())
-            }
-        );
+        println!("{verdict}  batch {id}  {}", parts.join(", "));
     }
     for (suite, _, s) in rows {
         if let Some(s) = s {
@@ -382,11 +432,20 @@ fn print_batch(id: &str, rows: &[Row], stopper: Option<usize>, code: u8) {
     let stopped_on = stopper
         .and_then(|i| rows.get(i))
         .and_then(|(_, _, s)| s.as_ref());
+    // One command goes on while suites are left (ADR 0040 section 3); a
+    // `first-failure` batch that ended on a failed suite has nothing to go
+    // on with until it is fixed.
+    let left = !not_run.is_empty() || running > 0;
     let next = match stopped_on {
-        // Still going when the budget ended: one command goes on.
-        Some(s) if s.reason == WaitReason::Running => format!("prova wait {id}"),
-        Some(s) if !clean_pass(s) => render::next_of(s, None),
-        _ if !not_run.is_empty() => format!("prova wait {id}"),
+        Some(s)
+            if left
+                && s.status.is_terminal()
+                && matches!(mode, UntilArg::FirstFailure)
+                && !clean_pass(s) =>
+        {
+            render::next_of(s, None)
+        }
+        _ if left => format!("prova wait {id}"),
         _ => first_bad.map_or_else(|| "done".to_owned(), |s| render::next_of(s, None)),
     };
     println!("next: {next}");

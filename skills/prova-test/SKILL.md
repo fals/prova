@@ -56,8 +56,9 @@ needs attention.
    done` goes on past a failed suite, but a stall or an infrastructure error
    ends the wait. The budget is shared by the whole batch. When it ends
    early, the last line is `next: prova wait b-<id>`: that one command waits
-   for the suite still running and then runs the rest. `prova status b-<id>`
-   shows the batch again.
+   for the suite still running and then runs the rest, in the worktree the
+   batch started in, with the `--until` it started with (giving another is a
+   usage error). `prova status b-<id>` shows the batch again.
 
    The output is one block, in a fixed order: the headline first (the
    verdict or state, the run id, the suite, the counts), then failures,
@@ -86,7 +87,8 @@ needs attention.
 
    Many worktrees share one prova home. `prova status` lists the runs of the
    worktree you are in and says so on its first line; `prova status --repo`
-   lists every worktree's. A run is compared with the last passing run of its
+   lists every worktree's; `last` (`prova status last`, `wait last`, `output last`)
+   is the newest run of your worktree. A run is compared with the last passing run of its
    own worktree; with none, with the newest pass of another worktree whose
    commit is an ancestor of yours, and a `note:` says which. With neither,
    nothing is compared, and the note says that too. A test's history is shared

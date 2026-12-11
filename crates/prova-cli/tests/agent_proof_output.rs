@@ -22,7 +22,8 @@ fn workspace(name: &str) -> PathBuf {
 fn home_of(dir: &Path) -> String {
     // Worktrees of one repository share the home of the first checkout.
     let name = dir.display().to_string();
-    let name = name.split("-wt").next().unwrap_or(&name).to_owned();
+    let name = name.split("-wt").next().unwrap_or(&name);
+    let name = name.split("/deep").next().unwrap_or(name).to_owned();
     format!("{name}.home")
 }
 
@@ -255,8 +256,18 @@ fn done_moves_past_a_failure_but_a_stall_ends_the_wait() {
         .unwrap_or_else(|| panic!("{l:?}"));
     assert!(hung.contains("still running"), "{hung}");
     assert!(l.iter().any(|x| x == "not run: ok2"), "{l:?}");
+    let batch = batch_of(&l[0]);
+    // One command goes on, whatever stopped the batch (ADR 0040 section 3).
+    assert_eq!(
+        l.last().unwrap(),
+        &format!("next: prova wait {batch}"),
+        "{l:?}"
+    );
     let id = run_id(hung);
     prova(&d, &["cancel", &id]);
+    let w = prova(&d, &["wait", &batch, "--max-wait", "60s"]);
+    let t = out(&w);
+    assert!(t.contains("PASSED  suite ok2  run "), "{t}");
 }
 
 #[test]
@@ -279,6 +290,11 @@ fn a_batch_out_of_budget_is_finished_by_waiting_for_its_id() {
     let l = lines(&o);
     let batch = l[0].split_whitespace().nth(2).unwrap().to_owned();
     assert!(batch.starts_with("b-"), "{l:?}");
+    // A suite still running did not fail: the headline says so.
+    assert!(
+        l[0].contains("1 still running") && !l[0].contains("did not pass"),
+        "{l:?}"
+    );
     assert!(
         l.iter()
             .any(|x| x.starts_with("RUNNING  suite slow") && x.contains("still running")),
@@ -309,10 +325,16 @@ fn repo(name: &str) -> PathBuf {
     let d = workspace(name);
     std::fs::write(
         d.join("prova.toml"),
-        "[suite.t]\nrun = \"sh t.sh\"\n\n[suite.ok]\nrun = \"true\"\nexpect_tests = false\n",
+        concat!(
+            "[suite.t]\nrun = \"sh t.sh\"\n\n[suite.ok]\nrun = \"true\"\nexpect_tests = false\n\n",
+            "[suite.slow]\nrun = \"sleep 4\"\nexpect_tests = false\n\n",
+            "[suite.slowbad]\nrun = \"sleep 3; exit 1\"\nexpect_tests = false\n\n",
+            "[suite.where]\nrun = \"pwd > where.txt\"\nexpect_tests = false\n\n",
+            "[suite.hung]\nrun = \"echo up; exec sleep 120\"\nexpect_tests = false\nstall_after = \"1s\"\n",
+        ),
     )
     .unwrap();
-    std::fs::write(d.join(".gitignore"), "t.sh\n").unwrap();
+    std::fs::write(d.join(".gitignore"), "t.sh\nwhere.txt\n").unwrap();
     git(&d, &["init", "-q", "-b", "main"]);
     git(&d, &["add", "-A"]);
     git(&d, &["commit", "-qm", "c1"]);
@@ -483,4 +505,200 @@ fn json_run(d: &Path) -> String {
     let o = prova(d, &["run", "ok", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     v["run"].as_str().unwrap().to_owned()
+}
+
+fn batch_json(d: &Path, batch: &str) -> serde_json::Value {
+    let o = prova(d, &["status", batch, "--json"]);
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", out(&o)))
+}
+
+fn suite_runs(d: &Path, suite: &str) -> usize {
+    let o = prova(d, &["status", "--repo", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    v.as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["suite"] == suite)
+        .count()
+}
+
+fn batch_of(headline: &str) -> String {
+    let w: Vec<&str> = headline.split_whitespace().collect();
+    let at = w.iter().position(|x| *x == "batch").unwrap();
+    w[at + 1].to_owned()
+}
+
+fn batch_id(o: &Output) -> String {
+    batch_of(&lines(o)[0])
+}
+
+#[test]
+fn two_waiters_start_a_suite_once() {
+    let d = repo("batchtwo");
+    let o = prova(
+        &d,
+        &[
+            "run",
+            "ok",
+            "slow",
+            "where",
+            "--until",
+            "done",
+            "--max-wait",
+            "1s",
+        ],
+    );
+    let b = batch_id(&o);
+    let spawn = || {
+        Command::new(PROVA)
+            .args(["wait", &b, "--max-wait", "60s"])
+            .current_dir(&d)
+            .env("PROVA_HOME", home_of(&d))
+            .output()
+    };
+    let (a, c) = std::thread::scope(|s| {
+        let x = s.spawn(spawn);
+        let y = s.spawn(spawn);
+        (x.join().unwrap().unwrap(), y.join().unwrap().unwrap())
+    });
+    assert_eq!(a.status.code(), Some(0), "{}", out(&a));
+    assert_eq!(c.status.code(), Some(0), "{}", out(&c));
+    assert_eq!(suite_runs(&d, "where"), 1);
+}
+
+#[test]
+fn a_batch_continues_in_the_worktree_it_started_in() {
+    let main = repo("batchroot");
+    let w = worktree(&main, "7", "HEAD");
+    let o = prova(
+        &main,
+        &[
+            "run",
+            "ok",
+            "slow",
+            "where",
+            "--until",
+            "done",
+            "--max-wait",
+            "1s",
+        ],
+    );
+    let b = batch_id(&o);
+    let r = prova(&w, &["wait", &b, "--max-wait", "60s"]);
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "{}{}",
+        out(&r),
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(
+        main.join("where.txt").exists(),
+        "ran in the batch's worktree"
+    );
+    assert!(!w.join("where.txt").exists(), "not in the waiter's");
+    let err = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(err.contains(&format!("batch {b} belongs to")), "{err}");
+}
+
+#[test]
+fn first_failure_is_honoured_when_a_batch_continues() {
+    let d = repo("batchffresume");
+    let o = prova(
+        &d,
+        &[
+            "run",
+            "slowbad",
+            "ok",
+            "--until",
+            "first-failure",
+            "--max-wait",
+            "1s",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(5), "{}", out(&o));
+    let b = batch_id(&o);
+    let run = batch_json(&d, &b)["suites"][0]["run"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The failing suite ends before the batch is continued.
+    let w = prova(&d, &["wait", &run, "--until", "done", "--max-wait", "30s"]);
+    assert_eq!(w.status.code(), Some(1), "{}", out(&w));
+    let r = prova(&d, &["wait", &b, "--max-wait", "30s"]);
+    assert_eq!(r.status.code(), Some(1), "{}", out(&r));
+    assert!(out(&r).contains("not run: ok"), "{}", out(&r));
+    assert_eq!(suite_runs(&d, "ok"), 0);
+}
+
+#[test]
+fn waiting_for_a_batch_with_another_until_is_a_usage_error() {
+    let d = repo("batchuntil");
+    let o = prova(&d, &["run", "ok", "ok", "--until", "done"]);
+    let b = batch_id(&o);
+    let r = prova(&d, &["wait", &b, "--until", "first-failure"]);
+    assert_eq!(r.status.code(), Some(2), "{}", out(&r));
+    let err = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(err.contains("keeps its own --until"), "{err}");
+}
+
+#[test]
+fn no_reference_is_said_even_when_no_test_ran() {
+    let main = repo("scopezero");
+    let old = git(&main, &["rev-parse", "HEAD"]);
+    commit(&main, "c2");
+    run_tests(&main, &["a", "b", "c"]);
+    let w = worktree(&main, "8", &old);
+    let r = run_tests(&w, &[]);
+    assert!(
+        texts(&r, "notes").contains("no passing run in this worktree"),
+        "{}",
+        texts(&r, "notes")
+    );
+}
+
+#[test]
+fn a_later_pass_is_never_the_reference_of_an_earlier_run() {
+    let main = repo("scopelater");
+    let first = run_tests(&main, &["a", "b", "c"]);
+    let w = worktree(&main, "9", "HEAD");
+    let mine = run_tests(&w, &["a"]);
+    // Another pass lands afterwards, in the worktree's ancestor.
+    let later = run_tests(&main, &["a", "b", "c", "d"]);
+    let id = mine["run"].as_str().unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&prova(&w, &["status", id, "--json"]).stdout).unwrap();
+    let n = v["notes"].to_string();
+    assert!(n.contains(first["run"].as_str().unwrap()), "{n}");
+    assert!(!n.contains(later["run"].as_str().unwrap()), "{n}");
+}
+
+#[test]
+fn a_pass_of_this_worktree_older_than_a_hundred_other_runs_is_still_found() {
+    let main = repo("scopeold");
+    let mine = run_tests(&main, &["a", "b", "c"]);
+    let w = worktree(&main, "10", "HEAD");
+    for _ in 0..101 {
+        run_tests(&w, &["a", "b", "c", "d"]);
+    }
+    let r = run_tests(&main, &["a"]);
+    let wn = texts(&r, "warnings");
+    assert!(wn.contains(mine["run"].as_str().unwrap()), "{wn}");
+    assert!(!wn.contains("missing or skipped): d"), "{wn}");
+}
+
+#[test]
+fn status_from_a_subdirectory_sees_the_runs_of_the_worktree() {
+    let main = repo("scopesub");
+    prova(&main, &["run", "ok", "--until", "done"]);
+    let sub = main.join("deep/er");
+    std::fs::create_dir_all(&sub).unwrap();
+    let o = prova(&sub, &["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 1, "{}", out(&o));
+    let o = prova(&sub, &["run", "ok", "--until", "done"]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let o = prova(&main, &["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2, "{}", out(&o));
 }

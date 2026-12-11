@@ -80,8 +80,18 @@ impl Pick {
     }
 }
 
-/// The scope and commit a stored run recorded. A run recorded before scopes
-/// existed has its directory for scope and no commit.
+/// An earlier run a later one may be compared with.
+#[derive(Debug, Clone)]
+pub struct Cand {
+    pub id: String,
+    /// The commit it ran at, when recorded.
+    pub head: Option<String>,
+    /// What the caller's query also read (a test count).
+    pub extra: u64,
+}
+
+/// The scope, commit and directory a stored run recorded. A run recorded
+/// before scopes existed has its directory for scope and no commit.
 pub fn of_run(store: &Store, run: &str) -> Result<(String, Option<String>, String)> {
     let row = store.run(run)?;
     let scope = row.origin["scope"]
@@ -95,30 +105,32 @@ pub fn of_run(store: &Store, run: &str) -> Result<(String, Option<String>, Strin
     ))
 }
 
-/// Chooses among `candidates` (earlier runs, newest first) the one `run` is
-/// compared with: the newest in its scope; else the newest whose commit is
-/// an ancestor of its `HEAD`; else none.
-pub fn choose(store: &Store, run: &str, candidates: &[String]) -> Result<Pick> {
-    if candidates.is_empty() {
-        return Ok(Pick::None);
-    }
+/// Chooses the earlier run `run` is compared with: the newest in its scope;
+/// else the newest whose commit is an ancestor of its `HEAD`; else none.
+/// `find(scope, true)` gives the newest candidates in that scope (one is
+/// enough), `find(scope, false)` the newest outside it; both newest first,
+/// so an old pass of this scope is found whatever other worktrees ran since.
+/// Each distinct commit is asked about once.
+pub fn choose(
+    store: &Store,
+    run: &str,
+    find: impl Fn(&str, bool) -> Result<Vec<Cand>>,
+) -> Result<(Pick, Option<Cand>)> {
     let (scope, head, cwd) = of_run(store, run)?;
-    let mut others = Vec::new();
-    for id in candidates {
-        let (their_scope, their_head, _) = of_run(store, id)?;
-        if their_scope == scope {
-            return Ok(Pick::Scope(id.clone()));
-        }
-        others.push((id, their_head));
+    if let Some(c) = find(&scope, true)?.into_iter().next() {
+        return Ok((Pick::Scope(c.id.clone()), Some(c)));
     }
     if let Some(head) = head {
-        for (id, their_head) in others {
-            if let Some(h) = their_head
-                && is_ancestor(Path::new(&cwd), &h, &head)
-            {
-                return Ok(Pick::Ancestor(id.clone()));
+        let mut known: std::collections::HashMap<String, bool> = Default::default();
+        for c in find(&scope, false)? {
+            let Some(h) = c.head.clone() else { continue };
+            let ancestor = *known
+                .entry(h.clone())
+                .or_insert_with(|| is_ancestor(Path::new(&cwd), &h, &head));
+            if ancestor {
+                return Ok((Pick::Ancestor(c.id.clone()), Some(c)));
             }
         }
     }
-    Ok(Pick::None)
+    Ok((Pick::None, None))
 }

@@ -63,6 +63,8 @@ pub struct BatchRow {
     /// `first-failure`, `stall` or `done`: how the batch waits.
     pub mode: String,
     pub options: serde_json::Value,
+    /// The worktree the batch started in: its suites run there.
+    pub root: String,
     /// Each suite, in order, with the run started for it (none yet if the
     /// batch ended before it).
     pub suites: Vec<(String, Option<String>)>,
@@ -283,22 +285,26 @@ impl Store {
     }
 
     pub fn create_run(&self, r: &NewRun<'_>) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO runs (id, suite, spec, cwd, code, env, machine, status, created_ms, origin)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'created', ?8, ?9)",
-            params![
-                r.id,
-                r.suite,
-                r.spec.to_string(),
-                r.cwd,
-                r.code,
-                r.env.to_string(),
-                r.machine.to_string(),
-                r.created_ms as i64,
-                r.origin.to_string()
-            ],
+        insert_run(&self.conn, r)
+    }
+
+    /// Creates a run for the suite at `position` of a batch, only if no one
+    /// has started that suite yet: the claim and the run are one transaction,
+    /// so two waiters never start it twice and a crash leaves no claim
+    /// without a run. Returns false when another waiter got there first.
+    pub fn create_batch_run(&self, batch: &str, position: usize, r: &NewRun<'_>) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let claimed = tx.execute(
+            "UPDATE batch_suites SET run_id = ?3
+             WHERE batch_id = ?1 AND position = ?2 AND run_id IS NULL",
+            params![batch, position as i64, r.id],
         )?;
-        Ok(())
+        if claimed != 1 {
+            return Ok(false);
+        }
+        insert_run(&tx, r)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// created -> running. Returns false when the run was cancelled first.
@@ -638,12 +644,19 @@ impl Store {
         id: &str,
         mode: &str,
         options: &serde_json::Value,
+        root: &str,
         suites: &[String],
     ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO batches (id, mode, options, created_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![id, mode, options.to_string(), crate::ids::now_ms() as i64],
+            "INSERT INTO batches (id, mode, options, root, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                id,
+                mode,
+                options.to_string(),
+                root,
+                crate::ids::now_ms() as i64
+            ],
         )?;
         for (i, s) in suites.iter().enumerate() {
             tx.execute(
@@ -655,25 +668,18 @@ impl Store {
         Ok(())
     }
 
-    /// Notes the run a batch started for the suite at `position`.
-    pub fn batch_set_run(&self, batch: &str, position: usize, run: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE batch_suites SET run_id = ?3 WHERE batch_id = ?1 AND position = ?2",
-            params![batch, position as i64, run],
-        )?;
-        Ok(())
-    }
-
     /// A batch by its id or a unique prefix of it.
     pub fn batch(&self, query: &str) -> Result<BatchRow> {
-        let found: Vec<(String, String, String)> = {
+        let found: Vec<(String, String, String, String)> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, mode, options FROM batches WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2",
+                "SELECT id, mode, options, root FROM batches WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2",
             )?;
-            stmt.query_map(params![query], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map(params![query], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
-        let [(id, mode, options)] = found.as_slice() else {
+        let [(id, mode, options, root)] = found.as_slice() else {
             return Err(StoreError::RunNotFound(query.into()));
         };
         let mut stmt = self.conn.prepare(
@@ -686,6 +692,7 @@ impl Store {
             id: id.clone(),
             mode: mode.clone(),
             options: serde_json::from_str(options).unwrap_or_default(),
+            root: root.clone(),
             suites,
         })
     }
@@ -855,6 +862,25 @@ fn insert_event(conn: &Connection, run: &str, seq: u64, ts: u64, kind: &EventKin
             ts as i64,
             kind.name(),
             serde_json::to_string(kind)?
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_run(conn: &rusqlite::Connection, r: &NewRun<'_>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO runs (id, suite, spec, cwd, code, env, machine, status, created_ms, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'created', ?8, ?9)",
+        params![
+            r.id,
+            r.suite,
+            r.spec.to_string(),
+            r.cwd,
+            r.code,
+            r.env.to_string(),
+            r.machine.to_string(),
+            r.created_ms as i64,
+            r.origin.to_string()
         ],
     )?;
     Ok(())
