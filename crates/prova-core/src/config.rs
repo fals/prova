@@ -439,6 +439,18 @@ pub fn runner(command: &str) -> Runner {
 /// command's framework (round 10: Maven got prova's name unchanged and ran
 /// nothing). Framework syntax already given passes through unchanged.
 pub fn framework_filter(command: &str, filter: &str) -> String {
+    let translated = translate_filter(command, filter);
+    // A selection never widens: a name that translates to nothing (a case
+    // `(x)` cut to its empty method, a trailing `::`) would match every
+    // test in the framework's own filter, so it stays as it was given.
+    if translated.trim().is_empty() {
+        filter.to_owned()
+    } else {
+        translated
+    }
+}
+
+fn translate_filter(command: &str, filter: &str) -> String {
     let runner = runner(command);
     if runner == Runner::Go {
         // A pattern the user wrote (`^TestDiv`) passes through.
@@ -686,15 +698,27 @@ pub fn go_test_name(name: &str) -> bool {
     })
 }
 
-/// A Go selection of a package (`example.com/m/pkg`, `./pkg`): no test
-/// name, no pattern the user wrote.
+/// A Go selection of a package (`example.com/m/pkg`, `./pkg`, `pkg/sub`):
+/// a path with a directory in it, no test name, no pattern the user wrote.
+/// A plain word (`Foo`, `calc`) is a test name, not a package: it selects
+/// that name and, if nothing has it, nothing (issue #176: it used to widen
+/// to every test). A path whose first segment is capitalized (`Foo/bar`)
+/// is read as a subtest.
 pub fn go_package_selection(sel: &str) -> bool {
-    let first = sel.trim_start_matches("./").split('/').next().unwrap_or("");
     // A pattern (`(TestA|TestB)`, `.*Foo`) is the user's, not a path.
     let path = sel
         .chars()
         .all(|c| c.is_alphanumeric() || "_-./~".contains(c));
-    path && !sel.contains("::") && !go_test_name(first)
+    if !path || sel.contains("::") {
+        return false;
+    }
+    let rooted = sel.strip_prefix("./");
+    let body = rooted.unwrap_or(sel);
+    let first = body.split('/').next().unwrap_or("");
+    if first.is_empty() || go_test_name(first) {
+        return false;
+    }
+    rooted.is_some() || (body.contains('/') && !first.starts_with(char::is_uppercase))
 }
 
 /// A Go selection's test without its package: after the first `::` when
@@ -965,6 +989,77 @@ impl Config {
 
 #[cfg(test)]
 mod filter_tests {
+    /// Issue #176: a Go selection that is a plain word (`Foo`, a name prova
+    /// does not know) became `.` and ran everything. Matrix: framework x
+    /// selection shape; the invariant is that no translation is empty or a
+    /// match-all, and that a Go name selects that name, anchored and escaped.
+    #[test]
+    fn a_selection_never_widens_to_run_all_in_any_framework() {
+        use super::framework_filter as f;
+        let commands = [
+            ("go", "go test -json -run \"$PROVA_FILTER\" ./..."),
+            ("pytest", "python3 -m pytest -k \"$PROVA_FILTER\""),
+            ("jest", "npx jest -t \"$PROVA_FILTER\""),
+            ("vitest", "npx vitest run -t \"$PROVA_FILTER\""),
+            ("surefire", "mvn -q test -Dtest=\"$PROVA_FILTER\""),
+            (
+                "vstest",
+                "dotnet test --filter \"FullyQualifiedName~$PROVA_FILTER\"",
+            ),
+            ("other", "make test TESTS=\"$PROVA_FILTER\""),
+        ];
+        let shapes = [
+            "Foo",
+            "zzz_unknown",
+            "calc",
+            "pkg::Foo",
+            "pkg::Foo/bar",
+            "Foo/bar",
+            "a.b(c)+[d]*",
+            "(x)",
+            "[1]",
+            "pkg::",
+            "Foo::",
+            "::Foo",
+            ".",
+            "..",
+            "./",
+            ".*",
+            "a b",
+        ];
+        for (fw, cmd) in commands {
+            for shape in shapes {
+                let got = f(cmd, shape);
+                // `-k .`, `~.` and `-Dtest=.` are substring filters the user
+                // wrote, and their own: prova translates only Go and JS
+                // selections into patterns.
+                let dots = shape.starts_with('.') && !matches!(fw, "go" | "jest" | "vitest");
+                assert!(
+                    !got.trim().is_empty()
+                        && (dots || !matches!(got.as_str(), "." | ".*" | "^" | "$" | "^$")),
+                    "{fw}: {shape:?} widened to {got:?}"
+                );
+            }
+        }
+        let go = commands[0].1;
+        assert_eq!(f(go, "Foo"), "^Foo$");
+        assert_eq!(f(go, "calc"), "^calc$");
+        assert_eq!(f(go, "zzz_unknown"), "^zzz_unknown$");
+        // An unknown name after `::` stays whole: it matches nothing, not all.
+        assert_eq!(f(go, "pkg::Foo/bar"), "^pkg::Foo$/^bar$");
+        assert_eq!(f(go, "Foo/bar"), "^Foo$/^bar$");
+        assert_eq!(f(go, "."), r"^\.$");
+        assert_eq!(f(go, ".*"), r"^\.\*$");
+        assert_eq!(f(go, "a.b(c)+[d]*"), r"^a\.b\(c\)\+\[d\]\*$");
+        // A package path still selects its package, and says so in the check.
+        assert_eq!(f(go, "example.com/m/pkg"), ".");
+        assert_eq!(f(go, "./pkg"), ".");
+        assert!(super::go_package_selection("internal/foo"));
+        assert!(!super::go_package_selection("Foo"));
+        assert!(!super::go_package_selection("."));
+        assert!(!super::go_package_selection("Foo/bar"));
+    }
+
     /// Owner's e2e suite: `go test -run` takes a regular expression per
     /// subtest level, so a name was a pattern: `(` made an invalid regexp,
     /// `.` matched anything, and `TestEcho` also ran `TestEchoClient`.
