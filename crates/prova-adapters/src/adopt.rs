@@ -516,428 +516,9 @@ fn pytest_reportlog_installed(root: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Where a command in the chain from `prova.toml` to the runner throws the
-/// runner's exit code away (ADR 0041: prova takes the exit code as the
-/// verdict, so a swallowed failure is a pass).
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct Swallow {
-    /// The file and the entry the line is in.
-    pub place: String,
-    pub line: String,
-    pub shape: &'static str,
-}
-
-/// Remove quoted text, so `grep "a|b"` has no pipe.
-fn unquoted(line: &str) -> String {
-    let (mut out, mut quote) = (String::new(), None::<char>);
-    for c in line.chars() {
-        match (quote, c) {
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, c) => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// The shapes that hide a failing exit in one line of a recipe or script.
-/// `file_has_pipefail`: the file (or the Makefile's `SHELL`/`.SHELLFLAGS`)
-/// sets `pipefail` itself.
-fn swallow_shapes(line: &str, in_make: bool, file_has_pipefail: bool) -> Vec<&'static str> {
-    let raw = line.trim().trim_start_matches('@');
-    let bare = unquoted(raw);
-    let mut out = Vec::new();
-    if in_make && raw.starts_with('-') {
-        out.push("a make recipe line starting with `-` (make ignores its exit)");
-    }
-    if [
-        "|| true",
-        "|| :",
-        "|| exit 0",
-        "||true",
-        "|| echo",
-        "|| printf",
-    ]
-    .iter()
-    .any(|x| bare.contains(x))
-    {
-        out.push("`|| true` (the failure is replaced by success)");
-    }
-    if bare.contains("; exit 0") || bare.contains(";exit 0") {
-        out.push("`; exit 0` (the command always ends in success)");
-    }
-    let trimmed = bare.trim_end();
-    if trimmed.ends_with("; true") || trimmed.ends_with(";true") || trimmed.ends_with("; :") {
-        out.push("a trailing `; true` (the command always ends in success)");
-    }
-    let has_pipe = bare.replace("||", "  ").replace("|&", " ").contains('|');
-    if has_pipe && !file_has_pipefail && !bare.contains("pipefail") {
-        out.push("a pipe without `pipefail` (the exit is the last command's, not the runner's)");
-    }
-    let spaced = format!(" {bare} ");
-    let first = bare.split_whitespace().next().unwrap_or("");
-    if matches!(first, "make" | "$(MAKE)" | "${MAKE}")
-        && [
-            " -k ",
-            " --keep-going ",
-            " -ik ",
-            " -i ",
-            " --ignore-errors ",
-        ]
-        .iter()
-        .any(|f| spaced.contains(f))
-    {
-        out.push("`make -k` or `make -i` (make keeps going and its exit hides which step failed)");
-    }
-    out
-}
-
-/// The Makefile in `dir` (relative to `root`).
-fn makefile_text(root: &Path, dir: &str) -> String {
-    for mk in ["Makefile", "makefile", "GNUmakefile"] {
-        let rel = if dir.is_empty() {
-            mk.to_owned()
-        } else {
-            format!("{dir}/{mk}")
-        };
-        let text = read(root, &rel);
-        if !text.is_empty() {
-            return text;
-        }
-    }
-    String::new()
-}
-
-/// Recipe lines of a Makefile target in `dir`.
-fn make_recipe(root: &Path, dir: &str, target: &str) -> Vec<String> {
-    let text = makefile_text(root, dir);
-    let mut lines = text.lines();
-    let head = format!("{target}:");
-    let head_sp = format!("{target} :");
-    if lines
-        .by_ref()
-        .any(|l| l.starts_with(&head) || l.starts_with(&head_sp))
-    {
-        return lines
-            .take_while(|l| l.starts_with('\t'))
-            .map(|l| l.trim().to_owned())
-            .filter(|l| !l.is_empty())
-            .collect();
-    }
-    Vec::new()
-}
-
-/// The Makefile makes every recipe line run with pipefail (`SHELL = bash -o
-/// pipefail`, `.SHELLFLAGS = -o pipefail -c`).
-fn make_sets_pipefail(root: &Path, dir: &str) -> bool {
-    makefile_text(root, dir).lines().any(|l| {
-        let l = l.trim_start();
-        (l.starts_with("SHELL") || l.starts_with(".SHELLFLAGS")) && l.contains("pipefail")
-    })
-}
-
-/// `.IGNORE:` (alone, or listing the target) makes make ignore every
-/// failing recipe line of it.
-fn make_ignores_errors(root: &Path, dir: &str, target: &str) -> bool {
-    makefile_text(root, dir).lines().any(|l| {
-        let l = l.trim();
-        match l.strip_prefix(".IGNORE") {
-            Some(rest) => match rest.trim_start().strip_prefix(':') {
-                Some(targets) => {
-                    let mut t = targets.split_whitespace().peekable();
-                    t.peek().is_none() || t.any(|x| x == target)
-                }
-                None => rest.trim().is_empty(),
-            },
-            None => false,
-        }
-    })
-}
-
-/// A relative path inside the project, never an absolute one or `..`.
-fn inside(rel: &str) -> bool {
-    !rel.is_empty() && !rel.starts_with('/') && !rel.split('/').any(|p| p == "..")
-}
-
-/// A file the segment runs, only where a command is: the head of the
-/// segment, after `env`, `X=1` assignments, `time` or `exec`, or the script
-/// given to `sh`, `bash`, `zsh`, `dash`, `.` or `source`. An argument
-/// (`shellcheck lint.sh`, `python3 run.py`) never runs as a script of ours.
-fn script_called(root: &Path, dir: &str, w: &[&str], i: usize) -> Option<String> {
-    let mut c = 0;
-    while c < w.len()
-        && (matches!(w[c], "env" | "time" | "exec")
-            || (w[c].contains('=') && !w[c].contains('/'))
-            || (c > 0 && w[c - 1] == "env" && w[c].starts_with('-')))
-    {
-        c += 1;
-    }
-    let by_shell = w
-        .get(c)
-        .is_some_and(|x| matches!(*x, "sh" | "bash" | "zsh" | "dash" | "source" | "."));
-    let target = if by_shell {
-        (c + 1..w.len()).find(|&k| !w[k].starts_with('-'))
-    } else {
-        Some(c)
-    };
-    if target != Some(i) {
-        return None;
-    }
-    let tok = w[i].trim_start_matches("./");
-    let rel = if dir.is_empty() {
-        tok.to_owned()
-    } else {
-        format!("{dir}/{tok}")
-    };
-    if !inside(tok) || !inside(&rel) || !root.join(&rel).is_file() {
-        return None;
-    }
-    let text = read(root, &rel);
-    let ok = match text.lines().next().filter(|l| l.starts_with("#!")) {
-        // A shebang must name a shell: a python or node script is opaque.
-        Some(l) => ["sh", "bash", "zsh", "dash"].iter().any(|sh| {
-            l.split(|c: char| c == '/' || c.is_whitespace())
-                .any(|t| t == *sh)
-        }),
-        None => by_shell || tok.ends_with(".sh"),
-    };
-    ok.then_some(rel)
-}
-
-/// Walk the chain from the project's test command to the runner: the
-/// Makefile recipe, the npm scripts, and the scripts and targets they call
-/// (three levels at most), and list every line that throws the exit away.
-pub fn swallowed_exits(root: &Path, existing: &str) -> Vec<Swallow> {
-    struct Item {
-        place: String,
-        /// Directory of the Makefile or script, relative to `root`.
-        dir: String,
-        lines: Vec<String>,
-        in_make: bool,
-        /// The make target, for `.IGNORE`.
-        target: String,
-        pipefail: bool,
-        depth: usize,
-    }
-    let mut work: Vec<Item> = Vec::new();
-    let words: Vec<&str> = existing.split_whitespace().collect();
-    match words.as_slice() {
-        ["make", target, ..] if !target.starts_with('-') => {
-            work.push(Item {
-                place: format!("Makefile `{target}`"),
-                dir: String::new(),
-                lines: make_recipe(root, "", target),
-                in_make: true,
-                target: (*target).to_owned(),
-                pipefail: make_sets_pipefail(root, ""),
-                depth: 0,
-            });
-        }
-        ["npm" | "yarn" | "pnpm", rest @ ..] => {
-            let name = match rest {
-                ["run", n, ..] => (*n).to_owned(),
-                [n, ..] => (*n).to_owned(),
-                [] => "test".to_owned(),
-            };
-            let pkg: serde_json::Value =
-                serde_json::from_str(&read(root, "package.json")).unwrap_or_default();
-            for entry in [format!("pre{name}"), name.clone(), format!("post{name}")] {
-                if let Some(t) = pkg["scripts"][&entry].as_str() {
-                    work.push(Item {
-                        place: format!("package.json scripts.{entry}"),
-                        dir: String::new(),
-                        lines: vec![t.to_owned()],
-                        in_make: false,
-                        target: String::new(),
-                        pipefail: false,
-                        depth: 0,
-                    });
-                }
-            }
-        }
-        _ => {}
-    }
-    let mut found: Vec<Swallow> = Vec::new();
-    let mut visited = std::collections::BTreeSet::new();
-    while let Some(item) = work.pop() {
-        if !visited.insert(item.place.clone()) {
-            continue;
-        }
-        let pipefail = item.pipefail || item.lines.iter().any(|l| l.contains("pipefail"));
-        // `.IGNORE:` makes make drop every recipe line's exit.
-        if item.in_make
-            && make_ignores_errors(root, &item.dir, &item.target)
-            && !item.lines.is_empty()
-        {
-            found.push(Swallow {
-                place: item.place.clone(),
-                line: ".IGNORE:".to_owned(),
-                shape: "`.IGNORE` (make ignores the exit of every recipe line)",
-            });
-        }
-        for line in &item.lines {
-            for shape in swallow_shapes(line, item.in_make, pipefail) {
-                let s = Swallow {
-                    place: item.place.clone(),
-                    line: line.trim().to_owned(),
-                    shape,
-                };
-                if !found.contains(&s) {
-                    found.push(s);
-                }
-            }
-            if item.depth >= 3 {
-                continue;
-            }
-            // Follow what the line calls: a script, a make target.
-            let bare = unquoted(line.trim().trim_start_matches(['@', '-']));
-            let w: Vec<&str> = bare.split_whitespace().collect();
-            // Each `&&` / `;` segment, tracking a `cd dir` between them.
-            let mut cwd = item.dir.clone();
-            for seg in bare.replace("&&", ";").split(';') {
-                let sw: Vec<&str> = seg.split_whitespace().collect();
-                if let [cd, d, ..] = sw.as_slice()
-                    && *cd == "cd"
-                    && inside(d)
-                {
-                    cwd = if cwd.is_empty() {
-                        (*d).to_owned()
-                    } else {
-                        format!("{cwd}/{d}")
-                    };
-                    continue;
-                }
-                for i in 0..sw.len() {
-                    let Some(rel) = script_called(root, &cwd, &sw, i) else {
-                        continue;
-                    };
-                    let body: Vec<String> = read(root, &rel)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                        .map(str::to_owned)
-                        .collect();
-                    let dir = Path::new(&rel)
-                        .parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if !body.is_empty() {
-                        work.push(Item {
-                            place: rel,
-                            dir,
-                            lines: body,
-                            in_make: false,
-                            target: String::new(),
-                            pipefail: false,
-                            depth: item.depth + 1,
-                        });
-                    }
-                }
-            }
-            if matches!(w.first(), Some(&"make" | &"$(MAKE)" | &"${MAKE}")) {
-                // `make [-C dir] target`
-                let (mut dir, mut target) = (item.dir.clone(), None);
-                let mut k = 1;
-                while k < w.len() {
-                    match w[k] {
-                        "-C" | "--directory" if k + 1 < w.len() => {
-                            let d = w[k + 1];
-                            if inside(d) {
-                                dir = if item.dir.is_empty() {
-                                    d.to_owned()
-                                } else {
-                                    format!("{}/{d}", item.dir)
-                                };
-                            }
-                            k += 2;
-                        }
-                        a if a.starts_with('-') || a.contains('=') => k += 1,
-                        t => {
-                            target = Some(t);
-                            break;
-                        }
-                    }
-                }
-                if let Some(t) = target {
-                    let lines = make_recipe(root, &dir, t);
-                    if !lines.is_empty() {
-                        let place = if dir.is_empty() {
-                            format!("Makefile `{t}`")
-                        } else {
-                            format!("{dir}/Makefile `{t}`")
-                        };
-                        work.push(Item {
-                            place,
-                            pipefail: make_sets_pipefail(root, &dir),
-                            dir,
-                            lines,
-                            in_make: true,
-                            target: t.to_owned(),
-                            depth: item.depth + 1,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    found
-}
-
-/// The command with what swallows its exit taken off: no `-` prefix, no
-/// pipe tail, no `|| true`, no `; exit 0`, no `make -k`.
-fn keeping_the_exit(line: &str) -> String {
-    let mut c = line.trim().trim_start_matches(['@', '-']).trim().to_owned();
-    for tail in [
-        "|| true",
-        "|| :",
-        "|| exit 0",
-        "||true",
-        "|| echo",
-        "|| printf",
-        "; exit 0",
-        ";exit 0",
-        "; true",
-        ";true",
-    ] {
-        if let Some(i) = c.find(tail) {
-            c.truncate(i);
-        }
-    }
-    // A pipe: the runner is the part before it (quoted text masked).
-    let (mut masked, mut quote) = (String::new(), None::<char>);
-    for ch in c.chars() {
-        match (quote, ch) {
-            (None, '\'' | '"') => {
-                quote = Some(ch);
-                masked.push('x');
-            }
-            (Some(q), ch) if ch == q => {
-                quote = None;
-                masked.push('x');
-            }
-            (Some(_), _) => masked.push('x'),
-            (None, ch) => masked.push(ch),
-        }
-    }
-    let b = masked.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'|' {
-            if b.get(i + 1) == Some(&b'|') {
-                i += 2;
-                continue;
-            }
-            c.truncate(i);
-            break;
-        }
-        i += 1;
-    }
-    c.split_whitespace()
-        .filter(|w| !matches!(*w, "-k" | "--keep-going" | "-ik" | "-i" | "--ignore-errors"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+/// Why a suite calls the runner directly (ADR 0041 section 4). It claims
+/// nothing about the wrapper: prova does not read scripts.
+const DIRECT_WHY: &str = "a wrapper can hide the runner's exit code (a pipe, `|| true`, make `-`); this suite calls the runner directly";
 
 fn propose_with(root: &Path, nextest: Probe) -> Proposal {
     let frameworks = detect(root, nextest);
@@ -994,7 +575,7 @@ fn propose_with(root: &Path, nextest: Probe) -> Proposal {
                     run: f.run.into(),
                     select: Some(f.select.into()),
                     why: format!(
-                        "same tests as `make test` ({}), with per-test detail; {}",
+                        "same tests as `make test` ({}), with per-test detail; {}; {DIRECT_WHY}",
                         recipe[0], f.why
                     ),
                 });
@@ -1059,6 +640,17 @@ fn propose_with(root: &Path, nextest: Probe) -> Proposal {
                         None => f.why.clone(),
                     },
                 });
+                // The project's command reaches the runner through make,
+                // npm or a wrapper: the runner called directly is proposed
+                // too (ADR 0041 section 4). prova does not read the scripts.
+                if existing.is_some() {
+                    p.suites.push(SuiteProposal {
+                        name: "direct".into(),
+                        run: f.run.into(),
+                        select: Some(f.select.into()),
+                        why: DIRECT_WHY.into(),
+                    });
+                }
             }
         }
         (many, _) => {
@@ -1078,41 +670,6 @@ fn propose_with(root: &Path, nextest: Probe) -> Proposal {
                     why: f.why.clone(),
                 });
             }
-        }
-    }
-    if let Some(cmd) = &existing {
-        let swallowed = swallowed_exits(root, cmd);
-        for sw in &swallowed {
-            p.notes.push(format!(
-                "`{cmd}` swallows the exit code of the tests: {} in {}: `{}`. prova takes the exit code as the verdict, so this can hide a failing exit",
-                sw.shape, sw.place, sw.line
-            ));
-        }
-        // Suggest a suite that keeps the exit; the project's scripts are
-        // not touched. The first swallowing line that holds a runner is it.
-        let direct = swallowed
-            .iter()
-            .map(|sw| keeping_the_exit(&sw.line))
-            .find(|c| c.split_whitespace().next().is_some_and(is_runner));
-        // A suite that already calls the runner itself keeps the exit.
-        let covered = p
-            .suites
-            .iter()
-            .any(|s| s.name == "default" && Some(&s.run) != existing.as_ref());
-        if covered && !swallowed.is_empty() {
-            p.notes.push("suite `default` calls the runner directly and keeps its exit code; suite `make` (or the project's own command) swallows it, so a failure there can pass unseen".into());
-        } else if let Some(run) = direct {
-            p.notes.push(format!(
-                "suite `direct` calls the runner without the part that swallows the exit (`{run}`): run it, or fix the line in your scripts, so a failure fails the run"
-            ));
-            p.suites.push(SuiteProposal {
-                name: "direct".into(),
-                run,
-                select: None,
-                why: "the runner called directly, so its exit code is the run's (the project's own command swallows it)".into(),
-            });
-        } else if !swallowed.is_empty() {
-            p.notes.push("call the runner directly in a suite of prova.toml, or let the script end with the runner's own exit code (`prova adopt` does not edit your scripts)".into());
         }
     }
     p
@@ -1766,355 +1323,132 @@ mod tests {
     }
 }
 
-/// ADR 0041: prova takes the exit code as the verdict, so adopt names every
-/// place in the chain from `make test` or `npm test` to the runner that
-/// swallows it. Table-driven: each row is one shape, with the clean rows
-/// that must stay quiet.
+/// ADR 0041 section 4: adopt does not read scripts for swallowing. Behind
+/// any wrapper (make, npm, a script) it proposes the detected runner called
+/// directly, with one fixed line of why. The matrix: how the project reaches
+/// the runner (make recipe of any text, thin make, npm script, none) against
+/// the suites proposed. The recipe text varies over every shape the earlier
+/// reader looked at; the outcome must not depend on it.
 #[cfg(test)]
-mod swallow_tests {
+mod direct_tests {
     use super::*;
 
+    const FIXED: &str = "a wrapper can hide the runner's exit code (a pipe, `|| true`, make `-`); this suite calls the runner directly";
+
     fn dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("prova-swallow-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("prova-direct-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         for (f, c) in files {
-            if let Some(parent) = d.join(f).parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
             std::fs::write(d.join(f), c).unwrap();
         }
         d
     }
 
+    fn suite<'a>(p: &'a Proposal, name: &str) -> Option<&'a SuiteProposal> {
+        p.suites.iter().find(|s| s.name == name)
+    }
+
     #[test]
-    fn every_shape_that_swallows_the_exit_is_named_and_clean_lines_are_quiet() {
-        // (name, Makefile recipe line, shape the note must name, run of `direct`)
-        let rows: &[(&str, &str, Option<&str>, Option<&str>)] = &[
-            (
-                "pipe",
-                "go test ./... | tee out.txt",
-                Some("a pipe without `pipefail`"),
-                Some("go test ./..."),
-            ),
-            (
-                "or_true",
-                "cargo test || true",
-                Some("`|| true`"),
-                Some("cargo test"),
-            ),
-            (
-                "or_colon",
-                "pytest -q || :",
-                Some("`|| true`"),
-                Some("pytest -q"),
-            ),
-            (
-                "dash",
-                "-go test ./...",
-                Some("starting with `-`"),
-                Some("go test ./..."),
-            ),
-            (
-                "exit0",
-                "pytest; exit 0",
-                Some("`; exit 0`"),
-                Some("pytest"),
-            ),
-            (
-                "keep_going",
-                "make -k check",
-                Some("`make -k`"),
-                Some("make check"),
-            ),
-            // Shell control flow is not read (docs/scope.md): clean.
-            (
-                "if_is_out_of_scope",
-                "if pytest; then echo ok; fi",
-                None,
-                None,
-            ),
-            (
-                "if_else_exit_is_clean",
-                "if pytest; then echo ok; else exit 1; fi",
-                None,
-                None,
-            ),
-            (
-                "if_not_exit_is_clean",
-                "if ! pytest; then exit 1; fi",
-                None,
-                None,
-            ),
-            (
-                "or_echo",
-                "pytest || echo failed",
-                Some("`|| true`"),
-                Some("pytest"),
-            ),
-            (
-                "semicolon_true",
-                "pytest; true",
-                Some("trailing `; true`"),
-                Some("pytest"),
-            ),
-            (
-                "make_i",
-                "make -i check",
-                Some("`make -i`"),
-                Some("make check"),
-            ),
-            ("clean_plain", "cargo test", None, None),
-            ("clean_redirect", "go test ./... 2>&1", None, None),
-            (
-                "clean_quoted_pipe",
-                "grep \"a|b\" log; cargo test",
-                None,
-                None,
-            ),
-            (
-                "clean_pipefail",
-                "set -o pipefail; go test ./... | tee out.txt",
-                None,
-                None,
-            ),
-            ("clean_or_other", "cargo test || exit 1", None, None),
+    fn behind_make_the_detected_runner_is_proposed_directly_whatever_the_recipe_says() {
+        let recipes = [
+            "go vet ./...\n\tgo test ./... | tee out.txt",
+            "go test ./... || true",
+            "go test ./... || :",
+            "-go test ./...",
+            "go test ./... ; exit 0",
+            "go test ./... ; true",
+            "go test -i ./...",
+            "$(MAKE) -k sub",
+            "if go test ./...; then echo ok; fi",
+            "set -o pipefail; go test ./... | tee out.txt",
+            "go test ./... | tee out.txt; exit $${PIPESTATUS[0]}",
+            "rm -f log || true\n\tgo test ./...",
+            "go test ./...",
         ];
-        for (name, line, shape, direct) in rows {
-            let d = dir(name, &[("Makefile", &format!("test:\n\t{line}\n"))]);
-            let found = swallowed_exits(&d, "make test");
-            match shape {
-                Some(shape) => {
-                    assert!(
-                        found.iter().any(|s| s.shape.contains(shape)),
-                        "{name}: {found:?}"
-                    );
-                }
-                None => assert!(found.is_empty(), "{name}: {found:?}"),
-            }
-            let p = propose(&d);
-            let proposed = p.suites.iter().find(|s| s.name == "direct");
-            match direct {
-                Some(run) => assert_eq!(
-                    proposed.map(|s| s.run.as_str()),
-                    Some(*run),
-                    "{name}: {p:?}"
-                ),
-                None => assert!(proposed.is_none(), "{name}: {p:?}"),
-            }
-            if shape.is_some() {
-                assert!(
-                    p.notes
-                        .iter()
-                        .any(|n| n.contains("takes the exit code as the verdict")),
-                    "{name}: {:?}",
-                    p.notes
-                );
-            }
+        for (i, recipe) in recipes.iter().enumerate() {
+            let mk = format!("test:\n\t{recipe}\n");
+            let p = propose(&dir(
+                &format!("make{i}"),
+                &[("go.mod", "module x"), ("Makefile", &mk)],
+            ));
+            // A one-line recipe is thin: `default` is already the runner direct.
+            let direct = suite(&p, "direct")
+                .or_else(|| suite(&p, "default").filter(|d| d.run.starts_with("go test")))
+                .unwrap_or_else(|| panic!("{recipe}: {:?}", p.suites));
+            assert!(
+                direct.run.starts_with("go test"),
+                "{recipe}: {}",
+                direct.run
+            );
+            assert!(!direct.run.contains("vet"), "{recipe}: {}", direct.run);
+            assert!(direct.why.contains(FIXED), "{recipe}: {}", direct.why);
+            assert!(direct.select.is_some(), "{recipe}");
+            // No claim about the wrapper.
+            assert!(
+                p.notes
+                    .iter()
+                    .chain(p.suites.iter().map(|s| &s.why))
+                    .all(|n| !n.contains("swallows")),
+                "{recipe}: {:?}",
+                p.notes
+            );
         }
     }
 
     #[test]
-    fn the_chain_is_followed_into_scripts_make_targets_and_npm_scripts() {
-        let d = dir(
-            "chain",
-            &[
-                ("Makefile", "test:\n\t./scripts/test.sh\n"),
-                (
-                    "scripts/test.sh",
-                    "#!/bin/sh\n# runs everything\npytest tests | tee report.txt\n",
-                ),
-            ],
-        );
-        let found = swallowed_exits(&d, "make test");
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].place, "scripts/test.sh");
-
-        let d = dir(
-            "chain-make",
-            &[("Makefile", "test:\n\tmake unit\n\nunit:\n\t-pytest\n")],
-        );
-        let found = swallowed_exits(&d, "make test");
-        assert!(
-            found
-                .iter()
-                .any(|s| s.place == "Makefile `unit`" && s.shape.contains("`-`")),
-            "{found:?}"
-        );
-
-        let d = dir(
-            "chain-npm",
+    fn behind_npm_the_runner_is_proposed_directly() {
+        let p = propose(&dir(
+            "npm",
             &[(
                 "package.json",
-                "{\"scripts\":{\"test\":\"jest | tee out.txt\",\"posttest\":\"node report.js || true\"}}",
+                r#"{"scripts":{"test":"vitest run | tee out.log"},"devDependencies":{"vitest":"3"}}"#,
             )],
+        ));
+        let direct = suite(&p, "direct").unwrap();
+        assert!(direct.run.contains("vitest"), "{}", direct.run);
+        assert!(!direct.run.contains("tee"), "{}", direct.run);
+        assert_eq!(direct.why, FIXED);
+    }
+
+    #[test]
+    fn a_thin_make_target_already_has_the_runner_direct_and_says_why() {
+        let p = propose(&dir(
+            "thin",
+            &[
+                ("go.mod", "module x"),
+                ("Makefile", "test:\n\tgo test ./...\n"),
+            ],
+        ));
+        assert!(suite(&p, "direct").is_none(), "{:?}", p.suites);
+        assert!(suite(&p, "default").unwrap().why.contains(FIXED));
+    }
+
+    #[test]
+    fn no_wrapper_no_direct_suite() {
+        let p = propose(&dir("none", &[("go.mod", "module x")]));
+        assert!(suite(&p, "direct").is_none(), "{:?}", p.suites);
+        let p = propose(&dir("empty", &[]));
+        assert!(p.suites.is_empty() && p.notes.iter().all(|n| !n.contains("swallow")));
+    }
+
+    #[test]
+    fn the_direct_suite_is_in_the_written_toml_and_parses() {
+        let p = propose(&dir(
+            "toml",
+            &[
+                ("go.mod", "module x"),
+                (
+                    "Makefile",
+                    "test:\n\tgo vet ./...\n\tgo test ./... | tee o\n",
+                ),
+            ],
+        ));
+        let parsed: toml::Value = toml::from_str(&to_toml(&p)).unwrap();
+        assert!(
+            parsed["suite"]["direct"]["run"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("go test"))
         );
-        let found = swallowed_exits(&d, "npm test");
-        assert_eq!(found.len(), 2, "{found:?}");
-    }
-
-    /// The chain is followed through `$(MAKE)`, `make -C dir`, scripts with no
-    /// extension (by shebang) and multi-line `if` blocks; a Makefile that sets
-    /// pipefail is not flagged. (name, files, command, (place, shape) found.)
-    #[test]
-    fn the_chain_table_follows_what_a_line_calls_and_spares_pipefail_makefiles() {
-        type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)]);
-        let rows: &[Row] = &[
-            (
-                "dollar_make",
-                &[(
-                    "Makefile",
-                    "test:\n\t$(MAKE) unit\n\nunit:\n\tpytest | tee o\n",
-                )],
-                &[("Makefile `unit`", "a pipe without")],
-            ),
-            (
-                "make_dash_c",
-                &[
-                    ("Makefile", "test:\n\tmake -C sub check\n"),
-                    ("sub/Makefile", "check:\n\t-go test ./...\n"),
-                ],
-                &[("sub/Makefile `check`", "starting with `-`")],
-            ),
-            (
-                "ignore_special_target",
-                &[("Makefile", ".IGNORE:\n\ntest:\n\tpytest\n")],
-                &[("Makefile `test`", "`.IGNORE`")],
-            ),
-            (
-                "shell_flags_pipefail_is_clean",
-                &[(
-                    "Makefile",
-                    ".SHELLFLAGS = -o pipefail -c\nSHELL = bash\n\ntest:\n\tpytest | tee o\n",
-                )],
-                &[],
-            ),
-            (
-                "shell_var_pipefail_is_clean",
-                &[(
-                    "Makefile",
-                    "SHELL = bash -o pipefail\n\ntest:\n\tgo test ./... | tee o\n",
-                )],
-                &[],
-            ),
-            (
-                "extensionless_script_by_shebang",
-                &[
-                    ("Makefile", "test:\n\t./bin/check\n"),
-                    ("bin/check", "#!/bin/sh\npytest | tee o\n"),
-                ],
-                &[("bin/check", "a pipe without")],
-            ),
-            (
-                "not_a_script_without_a_shebang",
-                &[
-                    ("Makefile", "test:\n\t./data\n"),
-                    ("data", "pytest | tee o\n"),
-                ],
-                &[],
-            ),
-            (
-                "multi_line_if_is_out_of_scope",
-                &[
-                    ("Makefile", "test:\n\tsh run.sh\n"),
-                    (
-                        "run.sh",
-                        "set -e\nif pytest\nthen\n  echo ok\nelse\n  echo bad\nfi\n",
-                    ),
-                ],
-                &[],
-            ),
-            (
-                "ignore_with_this_target",
-                &[("Makefile", ".IGNORE: test\n\ntest:\n\tpytest\n")],
-                &[("Makefile `test`", "`.IGNORE`")],
-            ),
-            (
-                "ignore_for_another_target_is_clean",
-                &[("Makefile", ".IGNORE: clean\n\ntest:\n\tpytest\n")],
-                &[],
-            ),
-            (
-                "script_after_cd_and",
-                &[
-                    ("Makefile", "test:\n\tcd t && ./run.sh\n"),
-                    ("t/run.sh", "#!/bin/sh\npytest | tee o\n"),
-                ],
-                &[("t/run.sh", "a pipe without")],
-            ),
-            (
-                "script_after_env",
-                &[
-                    ("Makefile", "test:\n\tenv X=1 ./run.sh\n"),
-                    ("run.sh", "#!/bin/sh\npytest | tee o\n"),
-                ],
-                &[("run.sh", "a pipe without")],
-            ),
-            (
-                "script_after_time",
-                &[
-                    ("Makefile", "test:\n\ttime ./run.sh\n"),
-                    ("run.sh", "#!/bin/sh\npytest | tee o\n"),
-                ],
-                &[("run.sh", "a pipe without")],
-            ),
-            (
-                "interpreter_script_is_opaque",
-                &[
-                    ("Makefile", "test:\n\tpython3 scripts/run_tests.py\n"),
-                    (
-                        "scripts/run_tests.py",
-                        "#!/usr/bin/env python3\ndef f(x: int | None):\n    pass\n",
-                    ),
-                ],
-                &[],
-            ),
-            (
-                "python_shebang_script_is_opaque",
-                &[
-                    ("Makefile", "test:\n\t./scripts/run_tests.py\n"),
-                    (
-                        "scripts/run_tests.py",
-                        "#!/usr/bin/env python3\ndef f(x: int | None):\n    pass\n",
-                    ),
-                ],
-                &[],
-            ),
-            (
-                "argument_is_not_run",
-                &[
-                    ("Makefile", "test:\n\tshellcheck lint.sh && pytest\n"),
-                    ("lint.sh", "#!/bin/sh\nfoo | bar\n"),
-                ],
-                &[],
-            ),
-            (
-                "script_with_its_own_pipefail_is_clean",
-                &[
-                    ("Makefile", "test:\n\tsh run.sh\n"),
-                    ("run.sh", "set -o pipefail\npytest | tee o\n"),
-                ],
-                &[],
-            ),
-        ];
-        for (name, files, want) in rows {
-            let d = dir(name, files);
-            let found = swallowed_exits(&d, "make test");
-            for (place, shape) in *want {
-                assert!(
-                    found
-                        .iter()
-                        .any(|s| s.place == *place && s.shape.contains(shape)),
-                    "{name}: wanted {place} / {shape}, found {found:?}"
-                );
-            }
-            assert_eq!(found.len(), want.len(), "{name}: {found:?}");
-        }
-    }
-
-    #[test]
-    fn a_project_without_a_test_command_has_nothing_to_swallow() {
-        let d = dir("none", &[]);
-        assert!(propose(&d).notes.iter().all(|n| !n.contains("swallows")));
     }
 }

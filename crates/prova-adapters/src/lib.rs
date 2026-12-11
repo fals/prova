@@ -494,12 +494,12 @@ impl Observer for Ladder {
         let failed_reported = self.live.failed_reported();
         if failed_reported > failed_seen {
             report.disagreements.push(format!(
-                "the framework reported {failed_reported} failed test(s) but prova recorded {failed_seen}: its summary is believed over its exit code"
+                "the framework reported {failed_reported} failed test(s) but prova recorded {failed_seen} individually: the exit code is the verdict"
             ));
         }
         // Jest's own totals against what was recognized: console output or
-        // an odd layout can add or lose tests (round 15). A note, since the
-        // exit code and the totals still decide.
+        // an odd layout can add or lose tests (round 15). A note: the exit
+        // code is the verdict.
         if self.live.jest_files > 0
             && self.live.summary_seen
             && (seen > self.live.total() && self.live.total() > 0 || failed_seen > failed_reported)
@@ -565,7 +565,7 @@ impl Observer for Ladder {
                 // printed `ok` (round 10: a `cmd/` dir failed a green run).
                 Some(line) if line.contains("[no test files]") && self.live.go_package_lines > 0 => {
                     report.warnings.push(format!(
-                        "go reported {} package(s) as ok but showed no test (no -v or -json): only the exit code backs this pass",
+                        "go reported {} package(s) as ok but showed no test (no -v or -json): the exit code is the verdict",
                         self.live.go_package_lines
                     ))
                 }
@@ -576,7 +576,7 @@ impl Observer for Ladder {
                     .disagreements
                     .push("the framework's summary counts 0 tests: nothing ran".into()),
                 None if self.live.total() > 0 => report.warnings.push(format!(
-                    "the framework counted {} test(s), but none was visible individually (quiet output): only its counts and the exit code back this pass",
+                    "the framework counted {} test(s), but none was visible individually (quiet output): the exit code is the verdict",
                     self.live.total()
                 )),
                 None => report

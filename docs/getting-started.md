@@ -143,9 +143,11 @@ A suite command runs with `pipefail` (`bash -o pipefail -c`, or `sh` with
 `set -o pipefail` when bash is missing and `sh` takes it), so `grep -q`
 exits 1 when no line matches and a failing script keeps its own exit. With
 neither, the run notes that pipes can hide a failing exit. A pipe inside a
-script or a Makefile recipe is the script's own: `prova adopt` finds every
-place in that chain that swallows the runner's exit (a pipe without
-pipefail, `|| true`, make's `-`, `; exit 0`, `make -k`, `make -i`, `.IGNORE`) and proposes a suite that calls the runner directly. The old
+script or a Makefile recipe is the script's own: behind `make`, a script or
+`npm`, `prova adopt` always also proposes a suite that calls the detected
+runner directly (a wrapper can hide the runner's exit code: a pipe,
+`|| true`, make's `-`), and the prova-adopt skill teaches an agent to read
+that chain and fix it. prova does not read your scripts. The old
 `pass` and `fail` keys are gone: a `prova.toml` that still has them is a
 usage error (exit 2) that names the key.
 

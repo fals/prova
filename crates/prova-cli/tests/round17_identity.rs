@@ -385,7 +385,7 @@ fn verify_counts_one_failing_test_once_whatever_the_filter_form() {
         );
         let j: serde_json::Value =
             serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&o)));
-        assert_eq!(j["verified"], true, "{filter}: {j}");
+        assert_eq!(j["select_checked"], true, "{filter}: {j}");
         assert_eq!(j["tests"].as_array().unwrap().len(), 1, "{filter}: {j}");
     }
 }

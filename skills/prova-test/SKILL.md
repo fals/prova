@@ -152,11 +152,12 @@ needs attention.
      `prova output` for it. The old `pass = ` and `fail = ` keys are gone
      (exit 2 naming the key).
    - `note: N failing test(s) were reported in the output, but the command
-     exited 0, so the run passed`: something around the runner swallows its
-     exit (a pipe without pipefail inside a script, `|| true`, make's `-`
-     prefix, `; exit 0`). The run is a pass because the exit was 0; do not
-     trust it. Call the runner directly in a suite of `prova.toml`, or run
-     `prova adopt`, which names the line. Other notes of this kind: the
+     exited 0, so the run passed` (the place is `in the output` or `in a
+     result file (<path>)`): likely a pipe without pipefail inside a script,
+     `|| true`, make's `-` prefix or `; exit 0` around the runner. The
+     verdict is the exit code, which was 0; read the failure as real. Call
+     the runner directly in a suite of `prova.toml`; `prova adopt` proposes
+     one named `direct` behind make, a script or npm. Other notes of this kind: the
      selection matched nothing, a process was left running, every test
      seen passed while the command failed.
    - `note:` lines say what prova could not see (e.g. quiet output hides

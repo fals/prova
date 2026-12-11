@@ -216,7 +216,7 @@ pub struct Recognizers {
     /// where it originated name the entry (round 16: one fixed name for
     /// every unhandled error gave a new one an unrelated history).
     unhandled_lines: Option<Vec<String>>,
-    /// Jest files read: its totals are believed against what was recognized.
+    /// Jest files read: its totals are compared with what was recognized.
     pub jest_files: u64,
     jest: JestState,
     /// Maven's summary section being read (`Failures:`, `Errors:`,
@@ -1144,7 +1144,7 @@ impl Recognizers {
         }
         // Plain libtest: "running N tests", N results, "test result:". A
         // binary that stops in between died (round 11: `exit(0)` in a test
-        // under `--test-threads=1` gave a verified pass). nextest's own
+        // under `--test-threads=1` gave a pass the run did not earn). nextest's own
         // per-test output is handled apart.
         if self.nextest_pass_output.is_none() && self.nextest_pending.is_none() {
             let t = line.trim();

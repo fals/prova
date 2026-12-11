@@ -512,8 +512,8 @@ known flaky test passed, tests missing since the last pass, a retry).
 Results that are no evidence about the tests (replayed output, no CPU used,
 result files another run may have written) keep the run out of history. A
 suite command runs with `pipefail` (`bash -o pipefail -c`, else `sh` with
-`set -o pipefail`, else plain `sh` with a note), and `prova adopt` names
-what swallows the exit in the scripts around the runner. A suite that runs
+`set -o pipefail`, else plain `sh` with a note), and behind make, a script
+or npm `prova adopt` also proposes the runner called directly. A suite that runs
 no tests on purpose declares `expect_tests = false`, which silences the
 `no test was observed` note.
 
@@ -524,7 +524,7 @@ monotonic `seq` and `ts_ms`.
 
 **Configuration** is optional: `prova.toml` names suites (`run`, `select` with
 `{filter}`, `size`, `stall_after`, `kill_after`, `lock_wait_max`, `results`, `adapter`,
-`inject`, `expect_tests`, `pass`, `fail`), and a top-level `env = [...]` lists extra
+`inject`, `expect_tests`), and a top-level `env = [...]` lists extra
 environment variables whose values are recorded with each run.
 Environment read by prova: `PROVA_HOME`, `PROVA_ACTOR`. Given to the
 command: `PROVA_RUN_ID`, `PROVA_FILTER` (the selection), and

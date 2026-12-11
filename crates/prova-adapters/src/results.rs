@@ -253,6 +253,12 @@ impl ResultFiles {
             if cases.is_empty() {
                 continue;
             }
+            if cases
+                .iter()
+                .any(|c| c.attempts.last().is_some_and(|a| a.outcome.is_failure()))
+            {
+                report.failing_result_files.push(path.clone());
+            }
             for case in cases {
                 if let (Some(code), Some(last)) = (&case.code_name, case.attempts.last()) {
                     report.by_method.push((code.clone(), last.outcome));

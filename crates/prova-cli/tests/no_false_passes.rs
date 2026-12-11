@@ -97,11 +97,11 @@ const CASES: &[(&str, &str, &str, i32, &str)] = &[
         "did not finish",
     ),
     (
-        "summary_beats_exit",
+        "summary_disagrees_with_exit",
         "echo 'test a ... ok'; echo 'test result: FAILED. 1 passed; 3 failed'",
         "passed",
         0,
-        "reported 3 failed",
+        "3 failing test(s) were reported",
     ),
     (
         "not_found",
@@ -318,7 +318,7 @@ fn a_package_without_tests_next_to_an_ok_one_is_not_a_failure() {
     assert!(
         s["notes"]
             .to_string()
-            .contains("only the exit code backs this pass"),
+            .contains("the exit code is the verdict"),
         "{s}"
     );
 }

@@ -2106,12 +2106,12 @@ fn adopt(write: bool, verify: Option<String>, filter: Option<String>, json: bool
         if json {
             println!(
                 "{}",
-                serde_json::json!({ "run": s.run, "verified": ok, "reason": why, "tests": tests })
+                serde_json::json!({ "run": s.run, "select_checked": ok, "reason": why, "tests": tests })
             );
         } else {
             println!(
                 "{} run {}: {why}",
-                if ok { "VERIFIED" } else { "NOT VERIFIED" },
+                if ok { "SELECT OK" } else { "SELECT NOT OK" },
                 s.run
             );
         }

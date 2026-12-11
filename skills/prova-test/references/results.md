@@ -107,10 +107,11 @@ carry two kinds of lines under it.
 change the verdict:
 
 - no test was observed (the verdict rests on the exit code only);
-- failing tests were reported while the command exited 0: something around
-  the runner swallows its exit (a pipe without pipefail inside a script,
-  `|| true`, make's `-` prefix, `; exit 0`); call the runner directly in
-  `prova.toml` or run `prova adopt`;
+- failing tests were reported (in the output, or in a result file, named)
+  while the command exited 0: likely a pipe without pipefail inside a
+  script, `|| true`, make's `-` prefix or `; exit 0` around the runner;
+  call the runner directly in `prova.toml` (`prova adopt` proposes a
+  `direct` suite behind a wrapper);
 - the selection matched nothing (`that test did not run`);
 - a process the command started was still running when it exited;
 - every test seen passed while the command failed (the failure is outside

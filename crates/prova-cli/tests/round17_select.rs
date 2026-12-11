@@ -118,7 +118,7 @@ fn verify_says_the_selected_test_failed() {
     );
     let o = prova(&d, &["adopt", "--verify", "t", "--filter", "divides"]);
     let out = text(&o);
-    assert!(out.starts_with("VERIFIED"), "{out}");
+    assert!(out.starts_with("SELECT OK"), "{out}");
     assert!(
         out.contains("failed") && out.contains("calc::divides"),
         "{out}"
