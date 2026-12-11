@@ -74,6 +74,7 @@ fn repo(name: &str, delay: &str) -> PathBuf {
              [ \"$(cat mem)\" = 3 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100,\"unit\":\"MB\"}}'\n\
              [ \"$(cat mem)\" = 6 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100,\"unit\":\"ops/s\"}}'\n\
              [ \"$(cat mem)\" = 5 ] && echo '{{\"metric\":\"mem_kb\",\"value\":100,\"unit\":\"MB\"}}' && echo '{{\"metric\":\"mem_kb\",\"value\":0.1,\"unit\":\"GB\"}}'\n\
+             [ \"$(cat mem)\" = 7 ] && echo '{{\"metric\":\"mem_kb\",\"value\":300}}'\n\
              [ \"$(cat mem)\" = 4 ] && echo \"{{\\\"metric\\\":\\\"mem_kb\\\",\\\"value\\\":$((100 + 100 * ($(wc -l < '{gate}.count') % 2)))}}\"\n\
              echo \"{{\\\"metric\\\":\\\"transfer_bytes\\\",\\\"value\\\":$(cat bytes),\\\"unit\\\":\\\"bytes\\\"}}\"\n\
              echo \"{{\\\"metric\\\":\\\"allocs\\\",\\\"value\\\":$(cat allocs)}}\"\n"
@@ -629,6 +630,52 @@ fn an_accept_with_an_unsettled_guardrail_says_so() {
     assert!(out.contains("ACCEPT"), "{out}");
     assert!(
         out.contains("caveat: guardrail mem_kb did not show it held"),
+        "{out}"
+    );
+}
+
+/// RC1 of 0.4.0: `exp status A B C` dropped every `caveat:` line and the
+/// guardrail result, so an ACCEPT that did not show a guardrail held read as
+/// a plain ACCEPT. Each short block keeps its caveats and, for a guardrail
+/// that did not show it held or that rejected, that guardrail's own line.
+#[test]
+fn a_short_block_keeps_its_caveats_and_the_guardrail_that_matters() {
+    let d = repo("brief-caveat", "0.3");
+    new_exp(&d, "5");
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    std::fs::write(d.join("mem"), "4").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    assert!(text(&o).contains("ACCEPT"), "{}", text(&o));
+    let o = prova(&d, &["exp", "status", "e", "e"]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let blocks: Vec<&str> = out.trim_end().split("\n\n").collect();
+    assert_eq!(blocks.len(), 2, "{out}");
+    for b in blocks {
+        assert!(
+            b.contains("caveat: guardrail mem_kb did not show it held"),
+            "{b}"
+        );
+        assert!(
+            b.lines().any(|l| l.trim_start().starts_with("mem_kb:")),
+            "the guardrail's own line:\n{b}"
+        );
+        assert!(b.lines().last().unwrap().starts_with("next:"), "{b}");
+    }
+
+    // A REJECT on a guardrail names it and shows its line.
+    let d = repo("brief-reject", "0.3");
+    new_exp(&d, "5");
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    std::fs::write(d.join("mem"), "7").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e"]);
+    assert!(text(&o).contains("REJECT"), "{}", text(&o));
+    let o = prova(&d, &["exp", "status", "e", "e"]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(out.contains("reason: guardrail mem_kb"), "{out}");
+    assert!(
+        out.lines().any(|l| l.trim_start().starts_with("mem_kb:")),
         "{out}"
     );
 }

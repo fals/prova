@@ -1504,6 +1504,36 @@ pub fn experiment_brief(r: &prova_core::experiment::Report) {
     {
         println!("{row}");
     }
+    // What a plain ACCEPT or REJECT would hide: the caveats, and the
+    // guardrail that rejected or did not show it held, with its own line.
+    let caveats: Vec<&str> = c
+        .result
+        .as_ref()
+        .and_then(|res| res["caveats"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let reason = c
+        .result
+        .as_ref()
+        .and_then(|res| res["reason"].as_str())
+        .unwrap_or("");
+    for m in c
+        .metrics
+        .iter()
+        .filter(|m| m.role == prova_core::exp_view::Role::Guardrail)
+    {
+        let named = |text: &str| text.contains(&format!("guardrail {} ", m.metric));
+        if (named(reason) || caveats.iter().any(|c| named(c)))
+            && let Some(row) = primary_row(m)
+        {
+            println!("{row}");
+        }
+    }
+    for caveat in caveats {
+        println!("caveat: {}", clean(caveat));
+    }
     println!("next: {}", exp_next(r, c, None));
 }
 
