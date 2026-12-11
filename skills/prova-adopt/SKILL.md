@@ -67,7 +67,51 @@ project's test scripts, Makefile or CI config to adopt prova.
    example enabling the framework's JUnit XML reporter or verbose output.
    See the `prova-<language>` skill for the exact flag.
 
-5. `.prova/` must be in `.gitignore`: `prova init` (the command that
+   When no recipe fits and the command is not a test framework at all (a
+   QEMU boot, a smoke script, a build that prints its own verdict), the
+   suite can declare its verdict instead; see the next step.
+
+5. A suite whose run sees no test (`PASSED (unverified: verdict from exit
+   code only, no test seen)`) can say what passing looks like. When the
+   command prints its own success line, declare it in `prova.toml`:
+
+   ```toml
+   [suite.boot-qwen]
+   run = "scripts/boot-qwen.sh"
+   pass = "^boot-qwen: ok$"          # the run passes only if a line matches
+   fail = "kernel panic|BUG:"        # any match fails the run, even at exit 0
+   ```
+
+   Both are Rust `regex` patterns, matched line by line against the run's
+   whole output (stdout and stderr, colour removed), not only the part
+   prova keeps. Declare `pass` when exit 0 alone proves too little (a script
+   that exits 0 after a failed step); declare `fail` for a known failure
+   line. A `fail` match wins over `pass`, a non-zero exit still fails, and a
+   pass line never excuses a failing test. `prova adopt` proposes `pass =
+   "..."` when an earlier run of the command saw no test and ended on a
+   success line (run it once with `prova run -- <command>` first); it
+   proposes nothing for a last line that does not read as success, and says
+   a pattern can be declared. A bad regex is a usage error (exit 2) that
+   names the suite. Do not declare a pattern for a suite prova already sees
+   at a higher level: its tests are the evidence.
+
+   With `pass` declared, a run that prints the line:
+
+   ```
+   run efc50410  suite boot-qwen  `scripts/boot-qwen.sh`
+   PASSED  51ms  exit 0  level opaque (run outcome only)  code nogit
+   note: pass pattern matched: "boot-qwen: ok"
+   next: done
+   ```
+
+   and one that does not (the log was long; prova still read all of it):
+
+   ```
+   FAILED  36ms  exit 0  level opaque (run outcome only)  code nogit
+   detail: pass pattern not seen: no line of the output matched "^boot-qwen: ok$"
+   ```
+
+6. `.prova/` must be in `.gitignore`: `prova init` (the command that
    installs these skills) adds it; otherwise add the line. `prova.toml`
    belongs in version control; commit it when the user's workflow allows.
 

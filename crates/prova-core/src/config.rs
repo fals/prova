@@ -24,6 +24,13 @@ pub enum ConfigError {
         field: &'static str,
         value: String,
     },
+    #[error("suite {suite}: invalid `{field}` pattern {pattern:?}: {error}")]
+    Pattern {
+        suite: String,
+        field: &'static str,
+        pattern: String,
+        error: String,
+    },
     #[error("no suite named {0:?} in prova.toml (known: {1})")]
     UnknownSuite(String, String),
     #[error("suite {0} has no `select` template; cannot run a single test{1}")]
@@ -128,6 +135,13 @@ pub struct SuiteConfig {
     /// `false` for a command that legitimately runs no tests (a lint step):
     /// "no test ran" is then neither a failure nor a warning (ADR 0017).
     pub expect_tests: Option<bool>,
+    /// Regex (Rust `regex`) matched line by line against the run's whole
+    /// output: the suite's own success line. Declared, a run passes only
+    /// when a line matches (ADR 0040 section 5).
+    pub pass: Option<String>,
+    /// Regex that fails the run when a line matches, whatever the exit
+    /// code; wins over `pass`.
+    pub fail: Option<String>,
 }
 
 /// How to start the process under test.
@@ -220,6 +234,12 @@ pub struct RunSpec {
     /// `Some(false)`: no test is expected (ADR 0017).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_tests: Option<bool>,
+    /// The suite's declared success line (ADR 0040 section 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<String>,
+    /// The suite's declared failure line; wins over `pass`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail: Option<String>,
 }
 
 impl RunSpec {
@@ -270,7 +290,29 @@ pub fn load(root: &Path) -> Result<Config, ConfigError> {
         return Ok(Config::default());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| ConfigError::Read(path.clone(), e))?;
-    toml::from_str(&text).map_err(|e| ConfigError::Parse(path, e))
+    let cfg: Config = toml::from_str(&text).map_err(|e| ConfigError::Parse(path, e))?;
+    cfg.check_patterns()?;
+    Ok(cfg)
+}
+
+/// Compiles a declared pattern; `field` is `pass` or `fail`.
+pub fn compile_pattern(
+    suite: &str,
+    field: &'static str,
+    pattern: &str,
+) -> Result<regex::Regex, ConfigError> {
+    regex::Regex::new(pattern).map_err(|e| ConfigError::Pattern {
+        suite: suite.into(),
+        field,
+        pattern: pattern.into(),
+        error: e
+            .to_string()
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    })
 }
 
 /// Implicit suite name for a bare command (ADR 0013): same command in the
@@ -793,6 +835,19 @@ fn fill_filter(template: &str) -> String {
 }
 
 impl Config {
+    /// A bad declared pattern is the user's mistake, found at load and
+    /// naming the suite (exit 2), not a run that cannot judge itself.
+    fn check_patterns(&self) -> Result<(), ConfigError> {
+        for (name, s) in &self.suite {
+            for (field, p) in [("pass", &s.pass), ("fail", &s.fail)] {
+                if let Some(p) = p {
+                    compile_pattern(name, field, p)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn suite(&self, name: &str) -> Result<&SuiteConfig, ConfigError> {
         self.suite.get(name).ok_or_else(|| {
             let known: Vec<&str> = self.suite.keys().map(String::as_str).collect();
@@ -869,6 +924,8 @@ impl Config {
             inject,
             keep_output: false,
             expect_tests: s.expect_tests,
+            pass: s.pass.clone(),
+            fail: s.fail.clone(),
         })
     }
 }
@@ -1480,5 +1537,38 @@ mod tests {
         assert_eq!(a, implicit_suite(&["make".into(), "test".into()], "."));
         assert_ne!(a, implicit_suite(&["make".into(), "check".into()], "."));
         assert_ne!(a, implicit_suite(&["make".into(), "test".into()], "sub"));
+    }
+}
+
+#[cfg(test)]
+mod declared_verdict_tests {
+    use super::*;
+
+    #[test]
+    fn declared_patterns_reach_the_run_spec() {
+        let c: Config = toml::from_str(
+            "[suite.boot]\nrun = \"x\"\npass = '^ok$'\nfail = 'panic'\n[suite.plain]\nrun = \"y\"\n",
+        )
+        .unwrap();
+        c.check_patterns().unwrap();
+        let s = c.run_spec("boot", None).unwrap();
+        assert_eq!(
+            (s.pass.as_deref(), s.fail.as_deref()),
+            (Some("^ok$"), Some("panic"))
+        );
+        let plain = serde_json::to_value(c.run_spec("plain", None).unwrap()).unwrap();
+        assert!(plain.get("pass").is_none() && plain.get("fail").is_none());
+    }
+
+    #[test]
+    fn a_bad_pattern_names_the_suite_and_the_field() {
+        let c: Config = toml::from_str("[suite.boot]\nrun = \"x\"\nfail = '('\n").unwrap();
+        let e = c.check_patterns().unwrap_err();
+        assert!(e.is_usage());
+        let text = e.to_string();
+        assert!(
+            text.contains("suite boot") && text.contains("`fail`"),
+            "{text}"
+        );
     }
 }

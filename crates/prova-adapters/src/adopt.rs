@@ -37,6 +37,55 @@ pub struct Proposal {
     /// test's start only with its result (issue #88).
     #[serde(default)]
     pub nextest_slow_timeout: bool,
+    /// Suite name to the `pass` pattern proposed for it (ADR 0040 section
+    /// 5): an earlier run saw no test and ended on a success line.
+    #[serde(default)]
+    pub pass: std::collections::BTreeMap<String, String>,
+}
+
+/// A pattern for `line` if it reads like a command's own success line
+/// (`boot-qwen: ok`, `All checks passed`), else `None`. Proposed only for
+/// a suite whose run saw no test, and only when the last line says so.
+pub fn success_pattern(line: &str) -> Option<String> {
+    let line = prova_core::output::plain(line);
+    let line = line.trim();
+    // A single quote would break the TOML literal the pattern is written in.
+    if line.is_empty() || line.chars().count() > 120 || line.contains('\'') {
+        return None;
+    }
+    let lower = line.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    const GOOD: &[&str] = &[
+        "ok",
+        "pass",
+        "passed",
+        "success",
+        "successful",
+        "succeeded",
+        "done",
+        "complete",
+        "completed",
+    ];
+    const BAD: &[&str] = &[
+        "fail", "failed", "failure", "error", "errors", "panic", "fatal", "warning", "warn", "not",
+        "no", "timeout", "abort", "aborted",
+    ];
+    let good = words.iter().any(|w| GOOD.contains(w)) || line.contains('✓') || line.contains('✔');
+    if !good || words.iter().any(|w| BAD.contains(w)) {
+        return None;
+    }
+    let mut out = String::from("^");
+    for c in line.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('$');
+    Some(out)
 }
 
 /// `.config/nextest.toml` written by `prova adopt --write` when the project
@@ -675,6 +724,12 @@ pub fn to_toml(p: &Proposal) -> String {
         if let Some(sel) = &suite.select {
             s.push_str(&format!("select = {sel:?}\n"));
         }
+        if let Some(pass) = p.pass.get(&suite.name) {
+            s.push_str(&format!(
+                "# an earlier run saw no test and ended on this line: the run passes only when it appears\npass = '{}'\n",
+                pass.replace('\'', "")
+            ));
+        }
         let python = suite.run.contains("pytest")
             || (p.languages.iter().any(|l| l == "python")
                 && p.existing.as_deref() == Some(suite.run.as_str()));
@@ -1305,5 +1360,34 @@ mod tests {
                 && !why.contains("-v lines are recognized"),
             "{why}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pass_pattern_tests {
+    use super::success_pattern as p;
+
+    #[test]
+    fn a_success_line_becomes_an_anchored_escaped_pattern() {
+        assert_eq!(p("boot-qwen: ok").as_deref(), Some(r"^boot\-qwen: ok$"));
+        assert_eq!(
+            p("\u{1b}[32mAll checks passed.\u{1b}[0m").as_deref(),
+            Some(r"^All checks passed\.$")
+        );
+    }
+
+    #[test]
+    fn a_line_that_does_not_read_as_success_is_not_proposed() {
+        for l in [
+            "",
+            "finished with 2 warnings",
+            "error: not ok",
+            "boot failed",
+            "it's ok",
+            "no tests found, done",
+            "linking",
+        ] {
+            assert_eq!(p(l), None, "{l:?}");
+        }
     }
 }

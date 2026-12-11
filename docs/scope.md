@@ -23,6 +23,9 @@ its process tree. Where it cannot know, it says so and does not guess.
 - quarantine that names known flaky tests in the open and never makes a run
   pass;
 - test sizes from what tests used, slowest tests, diffs between runs;
+- a suite declaring its own verdict for a command that prints one (`pass` and
+  `fail` patterns in `prova.toml`, matched on the run's whole output), and
+  saying in the headline when a run's verdict rests on the exit code only;
 - `prova adopt` proposing a `prova.toml` and verifying single-test selection.
 
 **Fidelity** rises with what the tools print: opaque process, result files

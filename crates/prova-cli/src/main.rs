@@ -1911,6 +1911,42 @@ fn run_to_end(store: &Store, req: &NewRunRequest) -> Result<Summary> {
     }
 }
 
+/// A suite whose earlier run saw no test (opaque, exit 0): its verdict is the
+/// exit code alone. When that run ended on a success line, propose it as the
+/// suite's `pass` pattern; else say a pattern can be declared (ADR 0040 §5).
+fn propose_declared_verdicts(store: &Store, p: &mut prova_adapters::adopt::Proposal) {
+    let Ok(runs) = store.recent_runs(300) else {
+        return;
+    };
+    for suite in p.suites.clone() {
+        let earlier = runs.iter().find(|r| {
+            r.status == Status::Finished
+                && r.outcome == Some(Outcome::Passed)
+                && r.level == prova_core::model::Level::Opaque
+                && r.exit_code == Some(0)
+                && (r.spec["command"]["shell"].as_str() == Some(suite.run.as_str())
+                    || r.spec["command"]["argv"].as_array().is_some_and(|a| {
+                        a.iter()
+                            .filter_map(|w| w.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            == suite.run
+                    }))
+        });
+        let Some(run) = earlier else { continue };
+        let last = engine::output_tail(store, &run.id, 1).into_iter().next();
+        match last.as_deref().and_then(prova_adapters::adopt::success_pattern) {
+            Some(pattern) => {
+                p.pass.insert(suite.name.clone(), pattern);
+            }
+            None => p.notes.push(format!(
+                "suite {}: an earlier run saw no test, so its verdict is the exit code only; if the command prints a success line, declare it with `pass = \"<regex>\"` (and `fail = \"<regex>\"` for a failure line)",
+                suite.name
+            )),
+        }
+    }
+}
+
 /// The wrapper this project's earlier runs put in front of the test command
 /// (`./dev`, `./dev "dotnet test"`, `nix develop -c`): the most frequent
 /// over the recent runs, argv or a suite's shell command, the newest first
@@ -2237,6 +2273,7 @@ fn adopt(write: bool, verify: Option<String>, filter: Option<String>, json: bool
     if let Some(wrapper) = earlier_wrapper(&store, &root) {
         prova_adapters::adopt::apply_wrapper_form(&mut p, &wrapper);
     }
+    propose_declared_verdicts(&store, &mut p);
     let toml = prova_adapters::adopt::to_toml(&p);
     if json {
         println!("{}", serde_json::json!({ "proposal": p, "toml": toml }));
@@ -3354,6 +3391,8 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                     inject: Vec::new(),
                     keep_output: false,
                     expect_tests: None,
+                    pass: None,
+                    fail: None,
                 };
                 (config::implicit_suite(&command, &rel), spec, cwd)
             } else {

@@ -68,6 +68,9 @@ fn replay(path: &PathBuf) -> usize {
             "superseded" => l.supersede(&t(), pick(s, "b").as_str().expect("b")),
             "exited" => l.exited(Some(int(pick(s, "code")) as i32)),
             "contradicted" => l.contradict(),
+            "declarePass" => l.declare_pass(),
+            "passMatched" => l.pass_matched(),
+            "failMatched" => l.fail_matched(),
             "end" => {
                 // The spec's exit code defaults to 0 before an `exited` step.
                 if l.exit_code().is_none() {
@@ -89,6 +92,22 @@ fn replay(path: &PathBuf) -> usize {
         assert_eq!(l.open(), &spec_open(s), "{ctx}: open tests");
         assert_eq!(l.outcomes(), &spec_outcomes(s), "{ctx}: outcomes");
         assert_eq!(l.dropped(), int(&s["dropped"]), "{ctx}: dropped");
+        let d = l.declared();
+        assert_eq!(
+            d.pass_declared,
+            s["passDeclared"].as_bool().unwrap(),
+            "{ctx}: passDeclared"
+        );
+        assert_eq!(
+            d.pass_seen,
+            s["passSeen"].as_bool().unwrap(),
+            "{ctx}: passSeen"
+        );
+        assert_eq!(
+            d.fail_seen,
+            s["failSeen"].as_bool().unwrap(),
+            "{ctx}: failSeen"
+        );
         let spec_verdict = match tag(&s["verdict"]) {
             "Undecided" => None,
             "Pass" => Some(Outcome::Passed),

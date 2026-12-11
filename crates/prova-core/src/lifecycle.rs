@@ -31,20 +31,40 @@ pub struct Lifecycle {
     /// The framework's own report contradicts a pass (ADR 0017).
     contradiction: bool,
     verdict: Option<Outcome>,
+    /// The suite declared a `pass` pattern (ADR 0040 section 5).
+    pass_declared: bool,
+    /// A line of the output matched the declared `pass` pattern.
+    pass_seen: bool,
+    /// A line of the output matched the declared `fail` pattern.
+    fail_seen: bool,
     /// Names re-keyed under another test's (spec/run.qnt `superseded`):
     /// they never start or finish again.
     superseded: BTreeSet<String>,
 }
 
+/// What the suite's declared patterns saw (ADR 0040 section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Declared {
+    /// A `pass` pattern was declared.
+    pub pass_declared: bool,
+    /// A line matched the `pass` pattern.
+    pub pass_seen: bool,
+    /// A line matched the `fail` pattern.
+    pub fail_seen: bool,
+}
+
 /// The run's verdict (ADR 0017, `decide` in `spec/run.qnt`): a pass must be
 /// earned. `Passed`, `Failed` (a test failed, or the evidence contradicts a
 /// pass, or a non-zero exit) or `Errored` (the run did not finish normally,
-/// the command could not start, or a signal ended it).
+/// the command could not start, or a signal ended it). A `fail` match fails
+/// the run and wins over a `pass` match; a declared `pass` never matched
+/// fails an exit 0; a `pass` match never excuses a failure (ADR 0040 §5).
 pub fn decide(
     status: Status,
     exit_code: Option<i32>,
     outcomes: &BTreeMap<String, Outcome>,
     contradiction: bool,
+    declared: Declared,
 ) -> Outcome {
     if status != Status::Finished {
         return Outcome::Errored;
@@ -57,10 +77,11 @@ pub fn decide(
         .values()
         .any(|o| matches!(o, Outcome::Failed | Outcome::Errored))
         || contradiction
+        || declared.fail_seen
     {
         return Outcome::Failed;
     }
-    if exit_code != Some(0) {
+    if exit_code != Some(0) || (declared.pass_declared && !declared.pass_seen) {
         return Outcome::Failed;
     }
     Outcome::Passed
@@ -82,6 +103,9 @@ impl Lifecycle {
             exit_code: None,
             contradiction: false,
             verdict: None,
+            pass_declared: false,
+            pass_seen: false,
+            fail_seen: false,
             superseded: BTreeSet::new(),
         }
     }
@@ -134,6 +158,43 @@ impl Lifecycle {
         }
         self.contradiction = true;
         Ok(())
+    }
+
+    /// The suite declared a `pass` pattern: an input, fixed before the run
+    /// starts (spec/run.qnt `declarePass`).
+    pub fn declare_pass(&mut self) -> Result<(), LifecycleError> {
+        if self.status != Status::Created {
+            return Err(LifecycleError::WrongState(self.status));
+        }
+        self.pass_declared = true;
+        Ok(())
+    }
+
+    /// A line matched the declared `pass` pattern (`passMatched`).
+    pub fn pass_matched(&mut self) -> Result<(), LifecycleError> {
+        if self.status != Status::Running || !self.pass_declared {
+            return Err(LifecycleError::WrongState(self.status));
+        }
+        self.pass_seen = true;
+        Ok(())
+    }
+
+    /// A line matched the declared `fail` pattern (`failMatched`).
+    pub fn fail_matched(&mut self) -> Result<(), LifecycleError> {
+        if self.status != Status::Running {
+            return Err(LifecycleError::WrongState(self.status));
+        }
+        self.fail_seen = true;
+        Ok(())
+    }
+
+    /// What the declared patterns saw.
+    pub fn declared(&self) -> Declared {
+        Declared {
+            pass_declared: self.pass_declared,
+            pass_seen: self.pass_seen,
+            fail_seen: self.fail_seen,
+        }
     }
 
     pub fn start(&mut self) -> Result<(), LifecycleError> {
@@ -233,6 +294,7 @@ impl Lifecycle {
             self.exit_code,
             &self.outcomes,
             self.contradiction,
+            self.declared(),
         ));
         Ok(closed)
     }
@@ -302,6 +364,57 @@ mod tests {
         );
         assert_eq!(run(None, &ok, false, false), Outcome::Errored, "signal");
         assert_eq!(run(Some(1), &ok, false, false), Outcome::Failed);
+    }
+
+    /// ADR 0040 section 5: declared patterns, as in `spec/run.qnt`.
+    #[test]
+    fn declared_patterns_decide_an_exit_zero() {
+        let run = |declare: bool, pass: bool, fail: bool, exit: i32, failed_test: bool| {
+            let mut l = Lifecycle::new();
+            if declare {
+                l.declare_pass().unwrap();
+            }
+            l.start().unwrap();
+            if pass {
+                l.pass_matched().unwrap();
+            }
+            if fail {
+                l.fail_matched().unwrap();
+            }
+            if failed_test {
+                l.test_finished("a", Outcome::Failed).unwrap();
+            }
+            l.exited(Some(exit)).unwrap();
+            l.end(Status::Finished).unwrap();
+            l.verdict().unwrap()
+        };
+        assert_eq!(run(true, true, false, 0, false), Outcome::Passed);
+        assert_eq!(
+            run(true, false, false, 0, false),
+            Outcome::Failed,
+            "not seen"
+        );
+        assert_eq!(
+            run(true, true, true, 0, false),
+            Outcome::Failed,
+            "fail wins"
+        );
+        assert_eq!(run(false, false, true, 0, false), Outcome::Failed);
+        assert_eq!(run(true, true, false, 1, false), Outcome::Failed, "exit");
+        assert_eq!(run(true, true, false, 0, true), Outcome::Failed, "test");
+        assert_eq!(run(false, false, false, 0, false), Outcome::Passed);
+        assert_eq!(run(true, true, false, 127, false), Outcome::Errored);
+    }
+
+    #[test]
+    fn patterns_are_declared_before_the_start_and_matched_only_while_running() {
+        let mut l = Lifecycle::new();
+        assert!(l.pass_matched().is_err(), "nothing declared, not running");
+        l.start().unwrap();
+        assert!(l.declare_pass().is_err(), "an input, fixed at start");
+        assert!(l.pass_matched().is_err(), "no pass pattern declared");
+        l.end(Status::Finished).unwrap();
+        assert!(l.fail_matched().is_err(), "the run ended");
     }
 
     #[test]

@@ -32,17 +32,30 @@ module runLifecycle {
   var exitCode: int
   var contradiction: bool
   var verdict: Verdict
+  // ADR 0040 section 5: the suite declared a `pass` pattern; a line matched
+  // it, or a `fail` pattern, while the run went on.
+  var passDeclared: bool
+  var passSeen: bool
+  var failSeen: bool
 
   // Exit codes the process can end with, in the bounded model: success,
   // failure, could not start (command not found).
   pure val EXITS = Set(0, 1, 127)
 
-  pure def decide(s: Status, code: int, out: str -> Outcome, contra: bool): Verdict =
+  // A declared `fail` match fails the run and wins over a `pass` match; a
+  // declared `pass` that was never matched fails an exit 0 (ADR 0040 section
+  // 5). A pass match is evidence, never a way out of a failure.
+  pure def decide(
+    s: Status, code: int, out: str -> Outcome, contra: bool,
+    passDecl: bool, passMatch: bool, failMatch: bool
+  ): Verdict =
     if (s != Finished) Error
     else if (code == 126 or code == 127) Error
     else if (out.keys().exists(t => out.get(t) == Failed or out.get(t) == Errored)) Fail
     else if (contra) Fail
+    else if (failMatch) Fail
     else if (code != 0) Fail
+    else if (passDecl and not(passMatch)) Fail
     else Pass
 
   // Quarantine (ADR 0027, 0034): it labels tests and never changes the
@@ -63,6 +76,9 @@ module runLifecycle {
     exitCode' = 0,
     contradiction' = false,
     verdict' = Undecided,
+    passDeclared' = false,
+    passSeen' = false,
+    failSeen' = false,
   }
 
   // Inputs may change only while the run is still being created.
@@ -71,7 +87,7 @@ module runLifecycle {
     inputs' = v,
     frozenInputs' = frozenInputs,
     status' = status, log' = log, open' = open, outcomes' = outcomes, dropped' = dropped,
-    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   action start = all {
@@ -80,6 +96,40 @@ module runLifecycle {
     frozenInputs' = inputs,
     log' = log, open' = open, outcomes' = outcomes,
     inputs' = inputs, dropped' = dropped,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
+  }
+
+  // The suite's declared patterns are part of its inputs: fixed before start.
+  action declarePass = all {
+    status == Created,
+    not(passDeclared),
+    passDeclared' = true,
+    passSeen' = passSeen, failSeen' = failSeen,
+    status' = status, log' = log, open' = open, outcomes' = outcomes,
+    inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
+  }
+
+  // A line of the run's output matched the declared `pass` pattern. Only
+  // while the run goes on, and only when a pattern was declared.
+  action passMatched = all {
+    status == Running,
+    passDeclared,
+    passSeen' = true,
+    passDeclared' = passDeclared, failSeen' = failSeen,
+    status' = status, log' = log, open' = open, outcomes' = outcomes,
+    inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
+  }
+
+  // A line matched the declared `fail` pattern (whether `pass` is declared
+  // or not: the engine only reports it for a suite that declared one).
+  action failMatched = all {
+    status == Running,
+    failSeen' = true,
+    passDeclared' = passDeclared, passSeen' = passSeen,
+    status' = status, log' = log, open' = open, outcomes' = outcomes,
+    inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
     exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
   }
 
@@ -98,7 +148,7 @@ module runLifecycle {
     open' = open.union(Set(t)),
     status' = status, outcomes' = outcomes,
     inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
-    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   action testFinished(t: str, o: Outcome): bool = all {
@@ -109,7 +159,7 @@ module runLifecycle {
     outcomes' = outcomes.put(t, o),
     status' = status,
     inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
-    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   // A test that already has a result is executed again and fails (Go's
@@ -125,7 +175,7 @@ module runLifecycle {
     outcomes' = outcomes.put(t, o),
     open' = open, status' = status,
     inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
-    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   // A result recorded under a provisional name is re-keyed: its test is
@@ -142,7 +192,7 @@ module runLifecycle {
     outcomes' = outcomes.keys().exclude(Set(t)).mapBy(k => outcomes.get(k)),
     log' = log.append(Superseded(t)), open' = open, status' = status,
     inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
-    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   // The process exits (before the run is recorded as ended).
@@ -151,7 +201,7 @@ module runLifecycle {
     exitCode' = code,
     status' = status, log' = log, open' = open, outcomes' = outcomes,
     inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
-    contradiction' = contradiction, verdict' = verdict,
+    contradiction' = contradiction, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   // The framework's own report contradicts a pass.
@@ -160,7 +210,7 @@ module runLifecycle {
     contradiction' = true,
     status' = status, log' = log, open' = open, outcomes' = outcomes,
     inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
-    exitCode' = exitCode, verdict' = verdict,
+    exitCode' = exitCode, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   // Ending closes every open test as errored, then records the end.
@@ -175,7 +225,8 @@ module runLifecycle {
       status' = s,
       inputs' = inputs, frozenInputs' = frozenInputs, dropped' = dropped,
       exitCode' = exitCode, contradiction' = contradiction,
-      verdict' = decide(s, exitCode, closing, contradiction),
+      passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
+      verdict' = decide(s, exitCode, closing, contradiction, passDeclared, passSeen, failSeen),
     },
   }
 
@@ -187,7 +238,7 @@ module runLifecycle {
     log' = log.append(RunEnded(Cancelled)),
     open' = open, outcomes' = outcomes,
     inputs' = inputs, dropped' = dropped,
-    exitCode' = exitCode, contradiction' = contradiction, verdict' = Error,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = Error, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   // A test event that arrives after the end: rejected, counted.
@@ -196,7 +247,7 @@ module runLifecycle {
     dropped' = dropped + 1,
     status' = status, log' = log, open' = open, outcomes' = outcomes,
     inputs' = inputs, frozenInputs' = frozenInputs,
-    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict,
+    exitCode' = exitCode, contradiction' = contradiction, verdict' = verdict, passDeclared' = passDeclared, passSeen' = passSeen, failSeen' = failSeen,
   }
 
   action step = {
@@ -209,6 +260,9 @@ module runLifecycle {
     any {
       exited(code),
       contradicted,
+      declarePass,
+      passMatched,
+      failMatched,
       setInputs(v),
       start,
       testStarted(t),
@@ -274,6 +328,9 @@ module runLifecycle {
       exitCode == 0,
       outcomes.keys().forall(t => outcomes.get(t) != Failed and outcomes.get(t) != Errored),
       not(contradiction),
+      // Declared patterns: the `pass` line was seen, no `fail` line was.
+      passDeclared implies passSeen,
+      not(failSeen),
     }
 
   // A command that could not start is not a test failure.
@@ -369,6 +426,37 @@ module runLifecycle {
       .then(superseded("a", "b"))
       .then(exited(0)).then(end(Finished))
       .then(all { assert(verdict == Pass), assert(safety), late("a", Passed) })
+
+  // ADR 0040 section 5: a declared `pass` pattern that never matched fails
+  // an exit 0; once it matches the run passes.
+  run passPatternNotSeenFailsTest =
+    init.then(declarePass).then(start).then(exited(0)).then(end(Finished))
+      .then(all { assert(verdict == Fail), assert(safety), late("a", Passed) })
+
+  run passPatternSeenPassesTest =
+    init.then(declarePass).then(start).then(passMatched).then(exited(0)).then(end(Finished))
+      .then(all { assert(verdict == Pass), assert(safety), late("a", Passed) })
+
+  // A fail match wins over a pass match, and a pass match never excuses a
+  // non-zero exit or a failed test.
+  run failPatternWinsTest =
+    init.then(declarePass).then(start).then(passMatched).then(failMatched)
+      .then(exited(0)).then(end(Finished))
+      .then(all { assert(verdict == Fail), assert(safety), late("a", Passed) })
+
+  run passPatternNeverExcusesAFailureTest =
+    init.then(declarePass).then(start).then(passMatched)
+      .then(testStarted("a")).then(testFinished("a", Failed))
+      .then(exited(0)).then(end(Finished))
+      .then(all { assert(verdict == Fail), assert(safety), late("a", Passed) })
+
+  run failMatchWithoutPassDeclaredFailsTest =
+    init.then(start).then(failMatched).then(exited(0)).then(end(Finished))
+      .then(all { assert(verdict == Fail), assert(safety), late("a", Passed) })
+
+  // A pass pattern cannot be declared once the run started.
+  run declareAfterStartIsRefusedTest =
+    init.then(start).then(declarePass).fail()
 
   run cleanPassTest =
     init.then(start).then(testStarted("a")).then(testFinished("a", Passed))
