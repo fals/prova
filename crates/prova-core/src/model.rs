@@ -271,6 +271,23 @@ pub enum EventKind {
         idle_ms: u64,
         basis: StallBasis,
     },
+    /// A process of the run is blocked on a file lock held by a process that
+    /// is not its own (ADR 0040 section 2): the run waits, its stall and kill
+    /// clocks are paused.
+    RunWaiting {
+        /// The holder's pid; absent when it is unknown (an OFD lock, another
+        /// pid namespace, or a holder that has gone).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder_pid: Option<u32>,
+        /// What the holder runs, when prova could read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder_command: Option<String>,
+    },
+    /// The lock wait ended; the clocks go on.
+    RunResumed {
+        /// How long this wait lasted.
+        waited_ms: u64,
+    },
     /// Something the agent should know about how much prova could see.
     RunNote {
         message: String,
@@ -322,6 +339,8 @@ impl EventKind {
             EventKind::TestSlow { .. } => "test_slow",
             EventKind::TestFinished { .. } => "test_finished",
             EventKind::RunStalled { .. } => "run_stalled",
+            EventKind::RunWaiting { .. } => "run_waiting",
+            EventKind::RunResumed { .. } => "run_resumed",
             EventKind::RunNote { .. } => "run_note",
             EventKind::RunWarning { .. } => "run_warning",
             EventKind::RunTotals { .. } => "run_totals",
@@ -375,6 +394,11 @@ mod tests {
                 idle_ms: 60_000,
                 basis: StallBasis::ProcessTree,
             },
+            EventKind::RunWaiting {
+                holder_pid: Some(42),
+                holder_command: Some("flock /tmp/x sleep 9".into()),
+            },
+            EventKind::RunResumed { waited_ms: 1500 },
             EventKind::RunFinished {
                 status: Status::Finished,
                 exit_code: Some(1),
