@@ -289,3 +289,75 @@ fn the_guard_says_when_prova_toml_does_not_parse() {
         String::from_utf8_lossy(&o.stderr)
     );
 }
+
+/// Item 9: `prova --help` says what `prova init` installs and where.
+#[test]
+fn help_says_init_installs_the_agent_skills_and_where() {
+    let d = workspace("help");
+    let o = prova(&d, &["--help"]);
+    let help = String::from_utf8_lossy(&o.stdout).into_owned();
+    let line = help
+        .lines()
+        .find(|l| l.trim_start().starts_with("init "))
+        .unwrap_or_else(|| panic!("no init line: {help}"));
+    assert!(
+        line.contains("Agent Skills") && line.contains(".agents/skills"),
+        "{line}"
+    );
+    let o = prova(&d, &["init", "--help"]);
+    let h = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(
+        h.contains(".claude/skills") && h.contains("AGENTS.md"),
+        "{h}"
+    );
+}
+
+/// Item 8: at a first failure `next:` offers three choices; the skill teaches
+/// all three with the real line. The run here is real: a test that fails
+/// first and a command that goes on; the skill must quote the same words
+/// the block prints.
+#[test]
+fn the_test_skill_teaches_the_three_choices_of_a_first_failure() {
+    let d = workspace("firstfailure");
+    let o = prova(
+        &d,
+        &[
+            "run",
+            "--until",
+            "first-failure",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "{WORK}echo 'test calc::a ... FAILED'; echo 'failures:'; echo '    calc::a'; sleep 30"
+            ),
+        ],
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let next = text.lines().last().unwrap();
+    assert!(
+        next.starts_with("next: fix and rerun, or `prova cancel ")
+            && next.contains("` to keep watching")
+            && next.contains("--after "),
+        "{text}"
+    );
+    // Stop the sleeping run.
+    let run = text
+        .lines()
+        .flat_map(|l| l.split_whitespace())
+        .find(|w| w.len() == 8 && w.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or("last")
+        .to_owned();
+    prova(&d, &["cancel", &run]);
+    let skill = std::fs::read_to_string(format!(
+        "{}/../../skills/prova-test/SKILL.md",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    assert!(
+        skill.contains("next: fix and rerun, or `prova cancel ")
+            && skill.contains("` to keep watching")
+            && skill.contains("`prova wait <run> --after N`"),
+        "the skill quotes the real line and explains --after N"
+    );
+}

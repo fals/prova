@@ -410,8 +410,12 @@ Example:
         #[arg(long)]
         json: bool,
     },
-    /// Install prova skills for agents and add a short section to AGENTS.md.
+    /// Install the Agent Skills in .agents/skills and .claude/skills, and add a short section to AGENTS.md
     #[command(after_help = "\
+Installs the Agent Skills (prova-test, prova-adopt, ...) into .agents/skills and
+.claude/skills (and .kiro/.junie when the project uses them), a short section into
+AGENTS.md, and the `prova guard` hook into .claude/settings.json.
+
 Example:
   prova init       in the repository root; safe to run again")]
     Init {

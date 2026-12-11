@@ -20,8 +20,20 @@ needs attention.
 
    A first failure or a slow test ends the wait with the run still going:
    prova exits 5 (not 1), the block shows FAILING and the failure, and
-   `next:` is the wait command. Fix the failure and keep waiting; only a
-   finished run's exit code is the verdict. A stall exits 3.
+   `next:` offers three choices (the real line):
+
+   ```
+   next: fix and rerun, or `prova cancel 3fa9`; `prova wait 3fa9 --after 14` to keep watching
+   ```
+
+   - Fix the failure and rerun (the run goes on meanwhile, or cancel it).
+   - `prova cancel <run>` stops it when you already know enough.
+   - `prova wait <run> --after N` keeps watching: it returns the events
+     after number N (the line gives the N the block ended at), so it
+     reports the next failure, a slow test, a stall or the end, and not the
+     failure you just read again.
+
+   Only a finished run's exit code is the verdict. A stall exits 3.
 
    When the budget ends first, prova exits 5 and prints the one command to
    continue (`next: prova wait <run> --until done`): run exactly that, once
