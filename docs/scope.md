@@ -44,7 +44,13 @@ prova's output piped into other commands or sent to a file or `/dev/null`
 (`prova ... > file`, `>/dev/null 2>&1`; `2>&1` is allowed, and so are
 `prova completions > file` and `prova --help > file`), reads of `prova.db`,
 and a `prova.toml` suite's command run without prova (`bash -n script`, which
-only parses, is not a run).
+only parses, is not a run). A `prova.toml` that parses as TOML but that prova
+refuses (an old key, a bad duration) still names its suites, and the guard
+blocks them. One that is **not valid TOML** names none, and the guard does not
+guess: it allows the commands that need a suite name and prints one line to
+stderr, `prova guard: prova.toml does not parse (line N), ...`, so the agent
+sees why. The rules that need no suite (prova's output piped, store reads)
+hold either way.
 
 ## Not promised
 

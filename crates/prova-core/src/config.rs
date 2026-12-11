@@ -291,52 +291,38 @@ pub fn load(root: &Path) -> Result<Config, ConfigError> {
 
 /// The suites' commands of `prova.toml`, read without validating it, for
 /// `prova guard`: a config prova would refuse (an unknown key, a removed
-/// `pass`, a bad duration, even broken TOML) must not turn the guard off, or
-/// the one file that names the suites would be the way around it. A table
-/// that parses gives each `[suite.NAME]`'s `run`; text that does not is
-/// scanned line by line for the same two things.
-pub fn suite_commands_unchecked(root: &Path) -> Vec<(String, String)> {
+/// `pass`, a bad duration) must not turn the guard off, or the one file that
+/// names the suites would be the way around it. A table that parses gives
+/// each `[suite.NAME]`'s `run`. Text that is not TOML names no suite, and
+/// the guard does not guess one from it (#176): the error carries a one-line
+/// reason with the parse error's line, for the guard to print.
+pub fn suite_commands_unchecked(root: &Path) -> Result<Vec<(String, String)>, String> {
     let Ok(text) = std::fs::read_to_string(root.join("prova.toml")) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    if let Ok(table) = text.parse::<toml::Table>() {
-        return table
-            .get("suite")
-            .and_then(toml::Value::as_table)
-            .map(|suites| {
-                suites
-                    .iter()
-                    .filter_map(|(name, v)| {
-                        let run = v.get("run")?.as_str()?;
-                        Some((name.clone(), run.to_owned()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    let mut out = Vec::new();
-    let mut current: Option<String> = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(name) = t.strip_prefix("[suite.").and_then(|r| r.strip_suffix(']')) {
-            current = Some(name.trim_matches('"').to_owned());
-        } else if t.starts_with('[') {
-            current = None;
-        } else if let (Some(name), Some(rest)) = (&current, t.strip_prefix("run")) {
-            let rest = rest.trim_start();
-            if let Some(value) = rest.strip_prefix('=') {
-                let v = value.trim();
-                let v = v
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')));
-                if let Some(v) = v {
-                    out.push((name.clone(), v.replace("\\\"", "\"")));
-                }
-            }
-        }
-    }
-    out
+    let table = text.parse::<toml::Table>().map_err(|e| {
+        let at = e
+            .span()
+            .map(|r| text[..r.start.min(text.len())].matches('\n').count() + 1);
+        format!(
+            "prova guard: prova.toml does not parse{}, so it cannot tell which commands are suites and allows them: {}",
+            at.map(|l| format!(" (line {l})")).unwrap_or_default(),
+            e.message().lines().next().unwrap_or("invalid TOML")
+        )
+    })?;
+    Ok(table
+        .get("suite")
+        .and_then(toml::Value::as_table)
+        .map(|suites| {
+            suites
+                .iter()
+                .filter_map(|(name, v)| {
+                    let run = v.get("run")?.as_str()?;
+                    Some((name.clone(), run.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// Implicit suite name for a bare command (ADR 0013): same command in the

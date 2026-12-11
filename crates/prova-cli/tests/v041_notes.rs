@@ -196,3 +196,96 @@ fn the_lucky_accept_caveat_is_on_the_accept_not_the_reject() {
         assert!(text.find("lucky ACCEPT").unwrap() < end, "{text}");
     }
 }
+
+// ------------------------------------------------------------------ guard
+
+fn guard(d: &Path, command: &str) -> Output {
+    use std::io::Write as _;
+    let mut child = Command::new(PROVA)
+        .arg("guard")
+        .current_dir(std::env::temp_dir())
+        .env("PROVA_HOME", format!("{}.home", d.display()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "cwd": d,
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Item 7: matrix, prova.toml state x command. A prova.toml that is not
+/// TOML names no suite command, so the guard cannot know one: it does not
+/// guess, it allows that command and says why on stderr, with the line of
+/// the parse error. What needs no suite (prova's output piped, a read of the
+/// store) is blocked whatever the file says; a valid file that prova refuses
+/// (an old key) still names its suites and blocks.
+#[test]
+fn the_guard_says_when_prova_toml_does_not_parse() {
+    let d = workspace("guard-unparsable");
+    let toml = d.join("prova.toml");
+
+    // Not TOML (line 3 is the broken one).
+    std::fs::write(
+        &toml,
+        "[suite.unit]\nrun = \"make test\"\nthis is not toml\n",
+    )
+    .unwrap();
+    let o = guard(&d, "make test");
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert_eq!(err.trim().lines().count(), 1, "one line: {err}");
+    assert!(
+        err.contains("prova.toml does not parse") && err.contains("line 3"),
+        "{err}"
+    );
+    // Suite-free rules still hold.
+    let o = guard(&d, "prova status | grep passed");
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // Valid TOML that prova refuses: blocks, says nothing of parsing.
+    std::fs::write(
+        &toml,
+        "[suite.unit]\nrun = \"make test\"\npass = \"^ok$\"\n",
+    )
+    .unwrap();
+    let o = guard(&d, "make test");
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("does not parse"));
+
+    // Valid and fine: an unrelated command passes in silence.
+    std::fs::write(&toml, "[suite.unit]\nrun = \"make test\"\n").unwrap();
+    let o = guard(&d, "ls");
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // No prova.toml at all: nothing to warn about.
+    std::fs::remove_file(&toml).unwrap();
+    let o = guard(&d, "make test");
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}

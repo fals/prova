@@ -1543,7 +1543,13 @@ fn guard() -> Result<u8> {
     let root = config::find_root(&cwd);
     // The suites' commands as written, not as validated: a prova.toml prova
     // would refuse must not switch the guard off.
-    let suites: Vec<(String, guard::Key)> = config::suite_commands_unchecked(&root)
+    // Text that is not TOML names no suite: the guard says so and allows
+    // what needs a suite name; the rules that need none still hold.
+    let commands = config::suite_commands_unchecked(&root).unwrap_or_else(|why| {
+        eprintln!("{why}");
+        Vec::new()
+    });
+    let suites: Vec<(String, guard::Key)> = commands
         .into_iter()
         .map(|(name, run)| (name, guard::suite_key(&run)))
         .collect();
