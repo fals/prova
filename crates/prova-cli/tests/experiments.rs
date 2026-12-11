@@ -1037,11 +1037,14 @@ fn status_leads_with_the_best_after_a_later_reject() {
     let o = prova(&d, &["exp", "status", "e"]);
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(o.status.code(), Some(0), "{out}");
-    let best = out
-        .find("best: c1 (ACCEPT")
-        .unwrap_or_else(|| panic!("{out}"));
-    let latest = out.find("REJECT  c2").unwrap_or_else(|| panic!("{out}"));
-    assert!(best < latest, "{out}");
+    // The verdict opens (ADR 0040 §7), and the best that stands is in the
+    // headline and spelled out right after it.
+    let headline = out.lines().next().unwrap();
+    assert!(
+        headline.contains("REJECT  c2") && headline.contains("best=c1"),
+        "{out}"
+    );
+    assert!(out.contains("\nbest: c1 (ACCEPT"), "{out}");
     // Holm: what the family holds is said.
     assert!(
         out.contains("comparison(s) in this experiment's family for this metric, Holm"),
@@ -1228,7 +1231,8 @@ fn unmeasured_experiments_do_not_count_as_other_experiments() {
         ],
     );
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let st = prova(&d, &["exp", "status", "e0"]);
+    // The protocol line comes with --verbose (ADR 0040 §7).
+    let st = prova(&d, &["exp", "status", "e0", "--verbose"]);
     let shown = String::from_utf8_lossy(&st.stdout).into_owned();
     assert!(
         shown.contains("Cargo.toml") && shown.contains("Makefile"),

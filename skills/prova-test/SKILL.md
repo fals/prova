@@ -101,6 +101,15 @@ needs attention.
 ## Useful
 
 - `prova status` recent runs; `prova status <run>` one run.
+- Commands other tools have do not exist here, and prova says the real one
+  (exit 2): `prova show`, `runs`, `report` are `prova status [run]`;
+  `prova list` is `prova status` (runs) or `prova exp list` (experiments);
+  `prova log` is `prova output [run]` (or `prova exp log <name>`);
+  `prova compare` is `prova diff <base> <head>`.
+  ```
+  $ prova show last
+  prova: error: `prova show` is not a command: a run's result is `prova status [RUN]`; its output is `prova output [RUN]`
+  ```
 - `prova output <run> --test <name>` prints a failing test's own output
   (stack trace, captured output); `prova output <run>` prints the run's kept
   excerpt (first lines, error blocks, last lines). While the run is still

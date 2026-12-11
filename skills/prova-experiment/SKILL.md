@@ -110,13 +110,17 @@ minimum of five trials each. Keep `--trials 5` for them; more adds nothing.
 ```sh
 <edit code>
 prova exp candidate <name> --label <idea>   # records the working tree
-prova exp run <name> --detach
+prova exp run <name> --detach              # prints the comparison id, any warning, and next:
 prova exp wait <name> --max-wait 30s       # short while running (exit 5); full report at the end
 prova exp trials <name> --since <seq>      # the trials that finished since you last looked (follow its next:, which keeps the comparison)
 ```
 
 `prova exp candidate` snapshots the working tree (a commit under
-`refs/prova/candidates/`; your branch, index and stash are untouched), and every
+`refs/prova/candidates/`; your branch, index and stash are untouched). It
+takes no commit: `prova exp candidate <name> HEAD` exits 2 and says so. To
+measure a commit, record it with `--ref` (`prova exp candidate <name> --ref
+<ref>`); to compare against a commit, make it the baseline when you create
+the experiment (`prova exp new <name> --baseline <ref> ...`). Every
 arm runs in its own checkout. Editing files afterwards does not change what is
 measured; record a new candidate to measure the edit. Git-ignored files are not
 in the checkout: rebuild them with the protocol's `--setup`.
@@ -161,9 +165,10 @@ the foreground budget). To wait for a long comparison, run that one command,
 in the background if your tool calls are short, never a shell loop around
 `exp status`. An oracle that cannot run (exit 126 or 127: command not found)
 fails the comparison with a reason saying so; it is never a REJECT, so install
-what it needs and run again. `prova exp status` leads with the current best,
-then the latest comparison; it exits 0 when a kept best stands after a later
-REJECT. The Holm family is every hypothesis tested in this experiment on its metric;
+what it needs and run again. `prova exp status` opens with the verdict
+(experiment, ACCEPT or REJECT or the state, candidate against reference,
+comparison id, trials) and ends with `next:`; it exits 0 when a kept best
+stands after a later REJECT. The Holm family is every hypothesis tested in this experiment on its metric;
 a revalidation replicates one, adds none, and a revalidation that does not
 hold, or is void (extra metric lines, leaked processes, rewritten tracked
 files), withdraws the accept (the best goes back). A comparison that
@@ -186,12 +191,37 @@ below. Read them whole: never query `prova.db`, filter the text with
 missing? Say so (a prova bug) rather than script around it.
 
 ```sh
-prova exp status <name>                 the best, the latest comparison, every metric, the decisions
+prova exp status <name>                 verdict first, then why, every metric, the decisions, next: last
+prova exp status <a> <b> <c>            several: a short block each (verdict, reason, primary metric, next:); the worst exit code
+prova exp status <name> --verbose       also the hypothesis and the protocol (always in --json)
 prova exp trials <name> --since <seq>   trials after <seq> of the latest comparison (numbers restart per comparison; --comparison <id> pins one)
-prova exp list                          every experiment: best, latest verdict or state, primary median change
+prova exp list [PATTERN]                newest first, one line each: best, latest verdict or state, primary median change
+prova exp list --running --since 2h     only those running now, or made in the last 2 hours
 prova exp wait <name> --max-wait 1h     wait; while running it prints only the state and next:
 prova exp log <name> [<trial>|oracle-candidate] [--comparison <id>]   kept logs of what failed
 prova exp status <name> --comparison <id>    an older comparison (ids are in the decisions)
+```
+
+A dashboard of experiments takes one call, never a loop or a `grep`:
+
+```
+$ prova exp status speed p95
+experiment speed  ACCEPT  c1 vs baseline  (6 + 6 trials, target 6 per arm, max 10, took 3.0s)  comparison c2eed346  best=c1
+reason: wall_ms improved: estimate -82.6%, median 303.4 ms -> 52.86 ms (5.74x better) (CI [-82.6%, -82.5%], lower is better, p=0.0022; 0.0022 is the smallest p possible with 6 + 6 trials)
+  wall_ms: 303.4 ms -> 52.86 ms (-82.6%), p=0.0022
+next: it is the best now, but only its speed was checked: run the tests (or add an --oracle); ...
+
+experiment p95  no comparison yet  best=baseline
+next: prova exp candidate p95
+```
+
+Finding your own experiments among many is `exp list` with a pattern (a
+case-insensitive part of the name); the hypothesis is shortened to one line
+there, whole in `--json`:
+
+```
+$ prova exp list SPE
+speed  best=c1  ACCEPT c1 vs baseline (6 + 6 trials), wall_ms median change -82.6%  (1 decision)  a cached lookup beats the linear scan, because the scan dom…
 ```
 
 `exp status` has a table of every metric the workload printed: its role
