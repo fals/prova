@@ -40,8 +40,11 @@ status` (tested only once decided), per-trial rows (`prova exp trials`), and
 the raw evidence behind every verdict (`prova exp export`).
 
 **Guard** (`prova guard`, installed by `prova init` for Claude Code): blocks
-prova's output piped into other commands, reads of `prova.db`, and a
-`prova.toml` suite's command run without prova.
+prova's output piped into other commands or sent to a file or `/dev/null`
+(`prova ... > file`, `>/dev/null 2>&1`; `2>&1` is allowed, and so are
+`prova completions > file` and `prova --help > file`), reads of `prova.db`,
+and a `prova.toml` suite's command run without prova (`bash -n script`, which
+only parses, is not a run).
 
 ## Not promised
 

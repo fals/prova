@@ -33,7 +33,11 @@ needs attention.
    `prova history <test>`. Do not script over `--json` either: read it
    whole. A view you need is missing? Say so (a prova bug); do not build it
    with a script. In Claude Code, `prova init` installs a `prova guard`
-   hook that blocks prova output piped into other commands, reads of
+   hook that blocks prova output piped into other commands or sent to a
+   file or `/dev/null` (`prova run unit > out.txt`, `>/dev/null 2>&1`: the
+   final block is the result, so read it whole; `prova output <run>` has the
+   log, `prova exp export <name> --output f` the evidence; `2>&1` is fine),
+   reads of
    `prova.db` and `catalog.db`, and a `prova.toml` suite's command run without
    prova (so only once `prova.toml` exists: adopt first); its message names the
    command to use. If your tool calls are shorter than 9 minutes, pass

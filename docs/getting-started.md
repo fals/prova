@@ -326,7 +326,7 @@ oracle is rejected without being measured.
 | `.kiro/skills/`, `.junie/skills/` | Kiro, Junie: only when `.kiro/` or `.junie/` already exists |
 | a prova section in `AGENTS.md` | nearly every harness; it says where the skills are |
 | the same section in `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.rules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md` | only where the file already exists: a `CLAUDE.md` makes Claude Code skip `AGENTS.md`, Gemini CLI reads `GEMINI.md`, Zed reads only the first of these it finds |
-| a `prova guard` PreToolUse hook in `.claude/settings.json` (merged; other settings kept) | Claude Code: before each Bash call, blocks prova output piped into other commands, reads of `prova.db`, and a `prova.toml` suite's command run without prova, naming the prova command to use |
+| a `prova guard` PreToolUse hook in `.claude/settings.json` (merged; other settings kept) | Claude Code: before each Bash call, blocks prova output piped into other commands or sent to a file or `/dev/null`, reads of `prova.db`, and a `prova.toml` suite's command run without prova, naming the prova command to use |
 
 It creates none of those instruction files, so it never hides `AGENTS.md`
 from another harness, and it writes no MCP configuration (the skills drive
