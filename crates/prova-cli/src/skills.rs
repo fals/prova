@@ -116,8 +116,10 @@ Do not run test commands directly or wrap them in timeouts.
   `~/.local/share/prova`), shared by all clones and worktrees.
 - Read prova's output whole; never filter it with grep, head or tail, or
   script over its JSON: it is short and ends with warnings and the `next:`
-  command. Experiments: `prova exp status` (every metric), `prova exp
-  trials --since N`, `prova exp list`. A missing view is a prova bug to
+  command. Experiments: `prova exp status a b c` (verdict first, a short
+  block each), `prova exp trials --since N`, `prova exp list [PATTERN]`.
+  Commands from other tools (`show`, `runs`, `log`, `compare`) get the real
+  one: `prova status`, `prova output`, `prova diff`. A missing view is a prova bug to
   report, not a script to write. In Claude Code, the `prova guard` hook
   that `prova init` installs blocks filtered output, reads of prova's
   store and, once `prova.toml` defines suites, their commands run without

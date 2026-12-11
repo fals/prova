@@ -247,9 +247,11 @@ prova exp new speed --hypothesis "sieve beats trial division" \
 # change code (uncommitted; baseline is HEAD)
 prova exp candidate speed
 prova exp run speed             # ABBA trials, Mann-Whitney + Hodges-Lehmann CI, verdict
-prova exp status speed          # every metric: medians, change, the test once decided
+prova exp status speed          # verdict first; every metric, the test once decided; next: last
+prova exp status speed p95      # several experiments: a short block each, the worst exit code
 prova exp trials speed --since 8   # trials finished after trial 8
-prova exp list                  # every experiment's latest verdict
+prova exp list                  # every experiment's latest verdict, newest first
+prova exp list speed --running  # a name pattern; only running; --since 2h for recent ones
 prova exp log speed             # what failed: a trial, the setup, the oracle
 prova exp export speed          # every trial and sample behind the verdicts, as JSON
 ```

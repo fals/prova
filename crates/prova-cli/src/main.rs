@@ -677,7 +677,9 @@ Example:
 Examples:
   prova exp candidate speed                      the working tree as it is now
   prova exp candidate speed --ref feature/sieve
-  prova exp candidate speed --param THREADS=8")]
+  prova exp candidate speed --param THREADS=8
+A candidate is never a positional git ref (`exp candidate speed HEAD` exits 2):
+record a commit with --ref, or make it the baseline in `exp new --baseline`.")]
     Candidate {
         /// Experiment name.
         #[arg(add = ArgValueCompleter::new(complete_experiments))]
@@ -691,6 +693,10 @@ Examples:
         /// Parameter passed to the workload as PROVA_PARAM_<KEY> (KEY=VALUE).
         #[arg(long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
+        /// Not an argument: caught to explain that a candidate is the
+        /// working tree.
+        #[arg(hide = true, num_args = 0.., value_name = "REF")]
+        stray: Vec<String>,
     },
     /// Run trials of a candidate against the current best and decide.
     #[command(after_help = "\
@@ -757,27 +763,33 @@ wait again.")]
         #[arg(long)]
         json: bool,
     },
-    /// Show the experiment, latest comparison and decision log. Read the
-    /// frozen protocol, the verdict and its statistics from `--json`, never
-    /// from the database or the text.
+    /// Show the experiment, latest comparison and decision log, verdict
+    /// first. Read the frozen protocol, the verdict and its statistics from
+    /// `--json`, never from the database or the text.
     #[command(after_help = "\
 Examples:
-  prova exp status speed
+  prova exp status speed                 verdict first, `next:` last
+  prova exp status speed p95 mem         several: a short block each, one call
+  prova exp status speed --verbose       also the hypothesis and the protocol
   prova exp status speed --json
   prova exp status speed --comparison 6ddda6cb   an older comparison
 `prova exp protocol` changes the protocol (before the first trial); it is
 not how to read it.
 Exit codes: 0 ACCEPT, no comparison yet, or a REJECT after a candidate was
 accepted as best; 1 REJECT with no accepted best; 3 cancelled; 4 the
-comparison failed; 5 still running.")]
+comparison failed; 5 still running. With several names, the worst of them:
+4, 3, 1, 5, 0.")]
     Status {
-        /// Experiment name.
-        #[arg(add = ArgValueCompleter::new(complete_experiments))]
-        name: String,
+        /// Experiment names; several print one short block each.
+        #[arg(required = true, add = ArgValueCompleter::new(complete_experiments))]
+        name: Vec<String>,
         /// Show this comparison instead of the latest (an id from the
-        /// decision log).
+        /// decision log); with one experiment.
         #[arg(long, value_name = "ID")]
         comparison: Option<String>,
+        /// Also the hypothesis and the protocol (always in `--json`).
+        #[arg(long, short = 'v')]
+        verbose: bool,
         /// JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -794,9 +806,20 @@ Example:
     /// List experiments with their latest comparison.
     #[command(after_help = "\
 Examples:
-  prova exp list          name, best, latest verdict or state, change of the primary median
-  prova exp list --json")]
+  prova exp list          newest first: name, best, latest verdict or state, change of the primary median
+  prova exp list z1       only names that contain z1 (any case)
+  prova exp list --running --since 2h   running now, or made in the last 2 hours
+  prova exp list --json   the whole hypothesis, not the shortened one
+Dashboard of a few: prova exp status a b c")]
     List {
+        /// Only experiments whose name contains this (case-insensitive).
+        pattern: Option<String>,
+        /// Only experiments with a running comparison.
+        #[arg(long)]
+        running: bool,
+        /// Only experiments created within this long (e.g. 2h, 30m).
+        #[arg(long, value_name = "DURATION")]
+        since: Option<String>,
         /// JSON instead of text.
         #[arg(long)]
         json: bool,
@@ -1232,6 +1255,22 @@ fn exp_exit(r: &experiment::Report) -> u8 {
     }
 }
 
+/// The worst of several exit codes, most severe first: 4, 3, 1, 5, 0
+/// (ADR 0040 §3, §7).
+fn worst_exit(codes: impl IntoIterator<Item = u8>) -> u8 {
+    let rank = |c: u8| match c {
+        exit::INFRA => 4,
+        exit::STALLED_OR_KILLED => 3,
+        exit::FAILED => 2,
+        exit::RUNNING => 1,
+        _ => 0,
+    };
+    codes
+        .into_iter()
+        .max_by_key(|c| rank(*c))
+        .unwrap_or(exit::PASSED)
+}
+
 /// `exp status` exit: the experiment's state. A REJECT after an accepted best
 /// is not a failure of the experiment; a running comparison stays 5.
 fn exp_status_exit(r: &experiment::Report) -> u8 {
@@ -1263,11 +1302,15 @@ fn exp_start(
     let id = experiment::start(store, name, candidate, against)?;
     let best = experiment::get(store, name)?.best;
     let live = experiment::live_tree_variants(store, name, &[candidate, against.unwrap_or(&best)]);
+    // A detached start prints its warnings in its block, on stdout, between
+    // the id line and `next:` (ADR 0040 §1, §7); a foreground run prints
+    // them before its report, on stderr.
+    let mut warnings: Vec<String> = Vec::new();
     if !live.is_empty() {
-        eprintln!(
+        warnings.push(format!(
             "warning: {} has no snapshot (recorded before snapshots, or outside git) and runs in the live working tree; record it again with `prova exp candidate {name}` to pin it",
             live.join(", ")
-        );
+        ));
     }
     // Holm: each decided comparison raises the bar for the next one, and few
     // trials have a floor; say when ACCEPT has become impossible (round 6).
@@ -1278,16 +1321,21 @@ fn exp_start(
         e.protocol.max_trials as usize,
     );
     if floor * (decided as f64 + 1.0) >= e.protocol.alpha {
-        eprintln!(
+        warnings.push(format!(
             "warning: this is comparison {} of experiment {name}; with at most {} + {} trials the adjusted p cannot go below {:.4} (alpha {}), so this comparison cannot be accepted; start a new experiment with more --max-trials",
             decided + 1,
             e.protocol.max_trials,
             e.protocol.max_trials,
             floor * (decided as f64 + 1.0),
             e.protocol.alpha
-        );
+        ));
     }
     let mut child = spawn_exp_worker(store, &id)?;
+    if !detach || json {
+        for w in &warnings {
+            eprintln!("{w}");
+        }
+    }
     if detach {
         if json {
             println!(
@@ -1299,6 +1347,9 @@ fn exp_start(
                 "comparison {id} started: {candidate} vs {}",
                 against.unwrap_or("best")
             );
+            for w in &warnings {
+                println!("{w}");
+            }
             println!("next: prova exp wait {name}");
         }
         return Ok(exit::PASSED);
@@ -1312,7 +1363,7 @@ fn exp_start(
         let r = experiment::wait(store, name, left.min(Duration::from_secs(30)))?;
         if exp_exit(&r) != exit::RUNNING {
             let _ = child.wait();
-            render::experiment(&r, json);
+            render::experiment(&r, json, false);
             return Ok(exp_exit(&r));
         }
         if std::time::Instant::now() >= deadline {
@@ -2302,7 +2353,16 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
             label,
             git_ref,
             params,
+            stray,
         } => {
+            if let Some(r) = stray.first() {
+                return Err(UsageError(format!(
+                    "a candidate is the working tree as it is now, not a git ref; \
+                     to measure a commit, record it: prova exp candidate {name} --ref {r}; \
+                     to compare against a commit, make it the experiment's baseline: prova exp new <name> --baseline {r} ..."
+                ))
+                .into());
+            }
             experiment::get(&store, &name)?;
             let label = match label {
                 Some(l) => l,
@@ -2380,11 +2440,38 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
         ExpCmd::Status {
             name,
             comparison,
+            verbose,
             json,
         } => {
-            let r = experiment::report_at(&store, &name, comparison.as_deref())?;
-            render::experiment(&r, json);
-            Ok(exp_status_exit(&r))
+            if let [one] = name.as_slice() {
+                let r = experiment::report_at(&store, one, comparison.as_deref())?;
+                render::experiment(&r, json, verbose);
+                return Ok(exp_status_exit(&r));
+            }
+            if comparison.is_some() {
+                return Err(UsageError(
+                    "--comparison names one comparison of one experiment: give one name".into(),
+                )
+                .into());
+            }
+            // Every name is read before anything is printed: a typo is one
+            // error, not half a dashboard.
+            let reports = name
+                .iter()
+                .map(|n| experiment::report(&store, n))
+                .collect::<Result<Vec<_>, _>>()?;
+            if json {
+                println!("{}", serde_json::to_string(&reports)?);
+            }
+            for (i, r) in reports.iter().enumerate() {
+                if !json {
+                    if i > 0 {
+                        println!();
+                    }
+                    render::experiment_brief(r);
+                }
+            }
+            Ok(worst_exit(reports.iter().map(exp_status_exit)))
         }
         ExpCmd::Best {
             name,
@@ -2527,12 +2614,32 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
                 exit::FAILED
             })
         }
-        ExpCmd::List { json } => {
-            let rows = prova_core::exp_view::list(&store)?;
+        ExpCmd::List {
+            pattern,
+            running,
+            since,
+            json,
+        } => {
+            let since = since
+                .as_deref()
+                .map(|d| {
+                    parse_duration(d)
+                        .ok_or_else(|| UsageError(format!("invalid --since {d:?}: e.g. 2h, 30m")))
+                })
+                .transpose()?;
+            let filtered = pattern.is_some() || running || since.is_some();
+            let rows = prova_core::exp_view::list_filtered(
+                &store,
+                &prova_core::exp_view::ListFilter {
+                    pattern,
+                    running,
+                    since,
+                },
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&rows)?);
             } else {
-                render::exp_list(&rows);
+                render::exp_list(&rows, filtered);
             }
             Ok(exit::PASSED)
         }
@@ -2615,6 +2722,39 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
     }
 }
 
+/// The real command for a top-level command other tools have (ADR 0040 §6,
+/// issue #163 pattern 8). These are not aliases: each intent keeps one
+/// command (0019), and the answer teaches it once. Any other unknown
+/// command keeps clap's message.
+fn guessed_command(e: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if e.kind() != ErrorKind::InvalidSubcommand {
+        return None;
+    }
+    let Some(ContextValue::String(guess)) = e.get(ContextKind::InvalidSubcommand) else {
+        return None;
+    };
+    // Only at the top level: `prova exp show` is not `prova show`.
+    if std::env::args().nth(1).as_deref() != Some(guess.as_str()) {
+        return None;
+    }
+    let use_instead = match guess.as_str() {
+        "show" | "report" => {
+            "a run's result is `prova status [RUN]`; its output is `prova output [RUN]`"
+        }
+        "runs" => "the recent runs are `prova status`",
+        "list" => "recent runs are `prova status`; experiments are `prova exp list`",
+        "log" => {
+            "a run's output is `prova output [RUN]`; an experiment's logs are `prova exp log NAME`"
+        }
+        "compare" => {
+            "two runs, test by test, are `prova diff BASE HEAD`; an experiment's comparison is `prova exp status NAME`"
+        }
+        _ => return None,
+    };
+    Some(format!("`prova {guess}` is not a command: {use_instead}"))
+}
+
 /// A mistake in how prova was asked: exit 2.
 #[derive(Debug)]
 struct UsageError(String);
@@ -2643,7 +2783,16 @@ fn main() -> ExitCode {
     }));
     // `COMPLETE=<shell> prova ...`: the shell asking for completions.
     clap_complete::CompleteEnv::with_factory(Cli::command).complete();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            if let Some(msg) = guessed_command(&e) {
+                eprintln!("prova: error: {msg}");
+                return ExitCode::from(exit::USAGE);
+            }
+            e.exit()
+        }
+    };
     match dispatch(cli.cmd) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {

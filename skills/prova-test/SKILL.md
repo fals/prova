@@ -208,6 +208,15 @@ raise `lock_wait_max` in the suite and run again.
 ## Useful
 
 - `prova status` recent runs of this worktree (`--repo`: every worktree of the repository); `prova status <run>` one run; `prova status <batch>` one batch.
+- Commands other tools have do not exist here, and prova says the real one
+  (exit 2): `prova show`, `runs`, `report` are `prova status [run]`;
+  `prova list` is `prova status` (runs) or `prova exp list` (experiments);
+  `prova log` is `prova output [run]` (or `prova exp log <name>`);
+  `prova compare` is `prova diff <base> <head>`.
+  ```
+  $ prova show last
+  prova: error: `prova show` is not a command: a run's result is `prova status [RUN]`; its output is `prova output [RUN]`
+  ```
 - `prova output <run> --test <name>` prints a failing test's own output
   (stack trace, captured output); `prova output <run>` prints the run's kept
   excerpt (first lines, error blocks, last lines). While the run is still
