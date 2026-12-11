@@ -610,6 +610,9 @@ fn history_line(h: &serde_json::Value) -> String {
             // worktree's is named as such (ADR 0040 section 4).
             match p["from"].as_str() {
                 Some("this worktree") | None => "",
+                Some("same commit of another worktree") => {
+                    " (of another worktree, at the same commit)"
+                }
                 Some(_) => " (of another worktree, at an ancestor of this commit)",
             }
         )),

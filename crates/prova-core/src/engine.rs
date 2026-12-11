@@ -2522,6 +2522,9 @@ fn reference_note(store: &Store, row: &RunRow) -> Result<Option<String>> {
         )),
         // Said only when the suite has passes somewhere else: with none at
         // all, there is nothing to compare with in any worktree.
+        Pick::SameCommit(id) => Some(format!(
+            "compared with run {id}, the last pass of another worktree at the same commit: this worktree has no pass of its own yet"
+        )),
         Pick::None => {
             let (scope, _, _) = crate::scope::of_run(store, &row.id)?;
             if reference_cands(store, &row.id, &row.suite, true, &scope, false)?.is_empty() {
@@ -4450,6 +4453,7 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
     let from = match &pick {
         crate::scope::Pick::Scope(_) => Some("this worktree"),
         crate::scope::Pick::Ancestor(_) => Some("ancestor commit of another worktree"),
+        crate::scope::Pick::SameCommit(_) => Some("same commit of another worktree"),
         crate::scope::Pick::None => None,
     };
     // The newest pass of another worktree, when this one has none
