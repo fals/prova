@@ -1193,7 +1193,7 @@ pub fn experiment_wait(
                 r.experiment
             );
         }
-        _ => experiment_with_next(r, json, running_next),
+        _ => experiment_with_next(r, json, false, running_next),
     }
 }
 
@@ -1282,8 +1282,17 @@ pub fn exp_trials(v: &TrialsView) {
     }
 }
 
+/// `s` cut to `max` characters with an ellipsis (the whole text is in JSON).
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let cut: String = s.chars().take(max - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
 /// `exp list`: each experiment with its latest comparison.
-pub fn exp_list(rows: &[prova_core::exp_view::ListRow]) {
+pub fn exp_list(rows: &[prova_core::exp_view::ListRow], filtered: bool) {
     for e in rows {
         let latest = match &e.latest {
             None => "no comparison yet".to_owned(),
@@ -1311,37 +1320,205 @@ pub fn exp_list(rows: &[prova_core::exp_view::ListRow]) {
             e.best,
             e.decisions,
             if e.decisions == 1 { "" } else { "s" },
-            clean(&e.hypothesis)
+            shorten(&clean(&e.hypothesis), 60)
         );
     }
-    if rows.is_empty() {
+    if rows.is_empty() && filtered {
+        println!("no experiment matches; next: prova exp list");
+    } else if rows.is_empty() {
         println!("no experiments; next: prova exp new <name> --hypothesis \"...\" -- <workload>");
     }
 }
 
-pub fn experiment(r: &prova_core::experiment::Report, json: bool) {
-    experiment_with_next(r, json, None);
+/// What to do after this comparison's state: the `next:` command or advice.
+fn exp_next(
+    r: &prova_core::experiment::Report,
+    c: &prova_core::experiment::ComparisonReport,
+    running_next: Option<String>,
+) -> String {
+    match (c.status.as_str(), c.verdict.as_deref()) {
+        ("running", _) => running_next
+            .clone()
+            .unwrap_or_else(|| format!("prova exp wait {}", r.experiment)),
+        // A revalidation: the best, again, against the original baseline.
+        ("decided", Some("accept"))
+            if c.baseline == "baseline"
+                && r.best == c.candidate
+                && r.decisions
+                    .iter()
+                    .filter(|d| d.candidate == c.candidate)
+                    .count()
+                    > 1 =>
+        {
+            format!(
+                "revalidated against the original baseline: report experiment {} and this verdict",
+                r.experiment
+            )
+        }
+        // Beat something other than the best: the best is unchanged.
+        ("decided", Some("accept")) if c.baseline != r.best && c.candidate != r.best => {
+            format!(
+                "accepted against {}, not against the best: the best is still {}; compare with it: prova exp run {} --against {}",
+                c.baseline, r.best, r.experiment, r.best
+            )
+        }
+        ("decided", Some("accept"))
+            if c.result.as_ref().is_some_and(|res| {
+                res["reason"]
+                    .as_str()
+                    .is_some_and(|x| x.contains("a change this large is rarely real"))
+            }) =>
+        {
+            format!(
+                "read the candidate's diff before trusting this: a change this large usually means the code special-cases the benchmark or the workload changed; if so, put the best back: prova exp best {} <label> --reason \"...\"",
+                r.experiment
+            )
+        }
+        ("decided", Some("accept"))
+            if r.protocol.oracle.is_none() && r.protocol.specs.is_empty() =>
+        {
+            format!(
+                "it is the best now, but only its speed was checked: run the tests (or add an --oracle); if they fail, put the earlier best back with `prova exp best {} <label> --reason \"...\"`; then try the next idea, or `prova exp revalidate {}`",
+                r.experiment, r.experiment
+            )
+        }
+        ("decided", Some("accept")) => format!(
+            "keep it; try the next idea, or `prova exp revalidate {}`",
+            r.experiment
+        ),
+        ("decided", _) => format!(
+            "discard it; record another candidate: prova exp candidate {}",
+            r.experiment
+        ),
+        ("cancelled", _) => format!(
+            "no verdict, it was cancelled; to measure it again: prova exp run {}",
+            r.experiment
+        ),
+        _ => format!(
+            "read what failed: {}",
+            r.logs
+                .clone()
+                .unwrap_or_else(|| format!("prova exp log {}", r.experiment))
+        ),
+    }
+}
+
+/// The first line of every experiment report (ADR 0040 §1, §7): the verdict
+/// or state, the arms, the trials and the comparison id.
+fn exp_headline(
+    r: &prova_core::experiment::Report,
+    c: &prova_core::experiment::ComparisonReport,
+) -> String {
+    format!(
+        "experiment {}  {}  comparison {}  best={}",
+        r.experiment,
+        comparison_head(c),
+        c.id,
+        r.best
+    )
+}
+
+/// The reason of a decided comparison, with a warning on its own line, not
+/// the end of a long reason (round 16: a 527288x "improvement" from
+/// special-casing the benchmark's input was kept as the best).
+fn print_reason(res: &serde_json::Value) {
+    if let Some(reason) = res["reason"].as_str() {
+        match reason.split_once("; warning: ") {
+            Some((r, w)) => {
+                println!("reason: {}", clean(r));
+                println!("warning: {}", clean(w));
+            }
+            None => println!("reason: {}", clean(reason)),
+        }
+    }
+}
+
+pub fn experiment(r: &prova_core::experiment::Report, json: bool, verbose: bool) {
+    experiment_with_next(r, json, verbose, None);
+}
+
+fn no_comparison_next(r: &prova_core::experiment::Report) -> String {
+    match &r.pending_candidate {
+        Some(c) => format!("prova exp run {} (candidate {c})", r.experiment),
+        None => format!("prova exp candidate {}", r.experiment),
+    }
+}
+
+/// The primary metric in one line; nothing before a trial has a sample.
+fn primary_row(m: &prova_core::exp_view::MetricRow) -> Option<String> {
+    if m.baseline_median.is_none() && m.candidate_median.is_none() {
+        return None;
+    }
+    let unit = m.unit.as_deref();
+    let side = |v: Option<f64>| v.map_or("-".to_owned(), |v| prova_core::exp_view::human(v, unit));
+    Some(format!(
+        "  {}: {} -> {} ({}){}",
+        m.metric,
+        side(m.baseline_median),
+        side(m.candidate_median),
+        m.change.map_or("-".to_owned(), pct),
+        m.test.as_ref().map_or(String::new(), |t| format!(
+            ", p={:.4}",
+            t.p_adjusted.unwrap_or(t.p)
+        ))
+    ))
+}
+
+/// One experiment in a few lines, for `exp status A B C`: the headline, the
+/// reason, the primary metric and `next:`.
+pub fn experiment_brief(r: &prova_core::experiment::Report) {
+    let Some(c) = &r.comparison else {
+        println!(
+            "experiment {}  no comparison yet  best={}",
+            r.experiment, r.best
+        );
+        println!("next: {}", no_comparison_next(r));
+        return;
+    };
+    println!("{}", exp_headline(r, c));
+    if let Some(res) = &c.result {
+        print_reason(res);
+    }
+    if let Some(row) = c
+        .metrics
+        .iter()
+        .find(|m| m.role == prova_core::exp_view::Role::Primary)
+        .and_then(primary_row)
+    {
+        println!("{row}");
+    }
+    println!("next: {}", exp_next(r, c, None));
 }
 
 /// `experiment`, with the `next:` of a comparison that is still running
-/// replaced (a timed-out foreground wait hands over its own budget).
+/// replaced (a timed-out foreground wait hands over its own budget). The
+/// order is fixed (ADR 0040 §1, §7): the headline with the verdict, then
+/// failures, warnings and notes, the decision log, and `next:` last. The
+/// hypothesis and the protocol come with `verbose` and stay in JSON.
 pub fn experiment_with_next(
     r: &prova_core::experiment::Report,
     json: bool,
+    verbose: bool,
     running_next: Option<String>,
 ) {
     if json {
         println!("{}", serde_json::to_string(r).unwrap_or_default());
         return;
     }
-    println!(
-        "experiment {}  best={}  protocol {}",
-        r.experiment, r.best, r.protocol_hash
-    );
-    println!("hypothesis: {}", clean(&r.hypothesis));
-    println!("{}", protocol_line(&r.protocol));
-    // The current best leads, with how it became best, before the latest
-    // comparison (which may be a later REJECT).
+    match &r.comparison {
+        Some(c) => println!("{}", exp_headline(r, c)),
+        None => println!(
+            "experiment {}  no comparison yet  best={}",
+            r.experiment, r.best
+        ),
+    }
+    if verbose {
+        println!("hypothesis: {}", clean(&r.hypothesis));
+        println!("{}", protocol_line(&r.protocol));
+        println!("protocol hash: {}", r.protocol_hash);
+    }
+    // The current best, with how it became best, before the latest
+    // comparison's details (which may be a later REJECT).
     if r.best != "baseline" {
         let how = r
             .decisions
@@ -1352,6 +1529,9 @@ pub fn experiment_with_next(
                 let why = clean(&d.reason);
                 if d.decision == "reset" {
                     format!("set by hand: {why}")
+                } else if r.comparison.as_ref().is_some_and(|c| c.id == d.comparison) {
+                    // The verdict and the decision log below give the reason.
+                    format!("ACCEPT, comparison {}", d.comparison)
                 } else {
                     format!("ACCEPT, comparison {}: {why}", d.comparison)
                 }
@@ -1360,20 +1540,8 @@ pub fn experiment_with_next(
         println!("best: {} ({how})", r.best);
     }
     if let Some(c) = &r.comparison {
-        println!("{}", comparison_head(c));
         if let Some(res) = &c.result {
-            if let Some(reason) = res["reason"].as_str() {
-                // A warning gets its own line, not the end of a long reason
-                // (round 16: a 527288x "improvement" from special-casing the
-                // benchmark's input was kept as the best).
-                match reason.split_once("; warning: ") {
-                    Some((r, w)) => {
-                        println!("reason: {}", clean(r));
-                        println!("warning: {}", clean(w));
-                    }
-                    None => println!("reason: {}", clean(reason)),
-                }
-            }
+            print_reason(res);
             if let Some(spec) = res["specification"].as_str().filter(|s| *s != "violated") {
                 println!("specification: {}", clean(spec));
             }
@@ -1408,83 +1576,6 @@ pub fn experiment_with_next(
                 }
             }
         }
-        let next = match (c.status.as_str(), c.verdict.as_deref()) {
-            ("running", _) => running_next
-                .clone()
-                .unwrap_or_else(|| format!("prova exp wait {}", r.experiment)),
-            // A revalidation: the best, again, against the original baseline.
-            ("decided", Some("accept"))
-                if c.baseline == "baseline"
-                    && r.best == c.candidate
-                    && r.decisions
-                        .iter()
-                        .filter(|d| d.candidate == c.candidate)
-                        .count()
-                        > 1 =>
-            {
-                format!(
-                    "revalidated against the original baseline: report experiment {} and this verdict",
-                    r.experiment
-                )
-            }
-            // Beat something other than the best: the best is unchanged.
-            ("decided", Some("accept")) if c.baseline != r.best && c.candidate != r.best => {
-                format!(
-                    "accepted against {}, not against the best: the best is still {}; compare with it: prova exp run {} --against {}",
-                    c.baseline, r.best, r.experiment, r.best
-                )
-            }
-            ("decided", Some("accept"))
-                if c.result.as_ref().is_some_and(|res| {
-                    res["reason"]
-                        .as_str()
-                        .is_some_and(|x| x.contains("a change this large is rarely real"))
-                }) =>
-            {
-                format!(
-                    "read the candidate's diff before trusting this: a change this large usually means the code special-cases the benchmark or the workload changed; if so, put the best back: prova exp best {} <label> --reason \"...\"",
-                    r.experiment
-                )
-            }
-            ("decided", Some("accept"))
-                if r.protocol.oracle.is_none() && r.protocol.specs.is_empty() =>
-            {
-                format!(
-                    "it is the best now, but only its speed was checked: run the tests (or add an --oracle); if they fail, put the earlier best back with `prova exp best {} <label> --reason \"...\"`; then try the next idea, or `prova exp revalidate {}`",
-                    r.experiment, r.experiment
-                )
-            }
-            ("decided", Some("accept")) => format!(
-                "keep it; try the next idea, or `prova exp revalidate {}`",
-                r.experiment
-            ),
-            ("decided", _) => format!(
-                "discard it; record another candidate: prova exp candidate {}",
-                r.experiment
-            ),
-            ("cancelled", _) => format!(
-                "no verdict, it was cancelled; to measure it again: prova exp run {}",
-                r.experiment
-            ),
-            _ => format!(
-                "read what failed: {}",
-                r.logs
-                    .clone()
-                    .unwrap_or_else(|| format!("prova exp log {}", r.experiment))
-            ),
-        };
-        println!("next: {next}");
-    } else {
-        match &r.pending_candidate {
-            Some(c) => println!(
-                "no comparison yet; next: prova exp run {} (candidate {c})",
-                r.experiment
-            ),
-            None => println!(
-                "no comparison yet; next: prova exp candidate {}",
-                r.experiment
-            ),
-        }
     }
     if !r.decisions.is_empty() {
         // The latest few: the log grows with every candidate (round 7).
@@ -1507,6 +1598,10 @@ pub fn experiment_with_next(
                 clean(&d.reason)
             );
         }
+    }
+    match &r.comparison {
+        Some(c) => println!("next: {}", exp_next(r, c, running_next)),
+        None => println!("no comparison yet; next: {}", no_comparison_next(r)),
     }
 }
 
@@ -1553,6 +1648,18 @@ mod direction_tests {
             confidence: Some(0.95),
             in_verdict: true,
         }
+    }
+
+    /// Review of #168: a running comparison with no sample yet printed
+    /// `wall_ms: - -> - (-)`.
+    #[test]
+    fn a_primary_without_samples_has_no_row() {
+        let mut m = row(0.0, None);
+        m.baseline_median = None;
+        m.candidate_median = None;
+        m.change = None;
+        assert_eq!(super::primary_row(&m), None);
+        assert!(super::primary_row(&row(5.0, None)).is_some());
     }
 
     /// RC 0.3.8 probe: a guardrail at p=0.39 whose interval holds 0 read

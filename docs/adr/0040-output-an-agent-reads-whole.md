@@ -50,8 +50,10 @@ cut.
 
    On a pass the block is all of stdout. Live output and progress go to
    stderr, and the run's own output comes before the block only when the
-   run did not pass. `--detach` still prints the id alone, and `--json`
-   one object (0019 §4).
+   run did not pass. `prova run --detach` still prints the id alone,
+   `prova exp run --detach` prints its `comparison <id> started` line first
+   and `next:` last (a warning may sit between them), and `--json` one
+   object (0019 §4).
 2. **A run blocked on a lock is waiting, not stalled.** A run waits while
    one of its processes is blocked on a file lock held by a process that
    is not one of its own. Its own processes are the run's observed process

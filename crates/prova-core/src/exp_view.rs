@@ -243,10 +243,46 @@ pub struct Latest {
     pub change: Option<f64>,
 }
 
-/// Every experiment with its latest comparison.
+/// Which experiments `exp list` shows (ADR 0040 §7).
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    /// A case-insensitive substring of the name.
+    pub pattern: Option<String>,
+    /// Only experiments with a running comparison.
+    pub running: bool,
+    /// Only experiments created within this long.
+    pub since: Option<std::time::Duration>,
+}
+
+/// Every experiment with its latest comparison, newest first.
 pub fn list(store: &Store) -> Result<Vec<ListRow>> {
+    list_filtered(store, &ListFilter::default())
+}
+
+/// The experiments `filter` keeps, newest first.
+pub fn list_filtered(store: &Store, filter: &ListFilter) -> Result<Vec<ListRow>> {
     let mut out = Vec::new();
+    let pattern = filter.pattern.as_ref().map(|p| p.to_lowercase());
+    let oldest = filter
+        .since
+        .map(|d| crate::ids::now_ms().saturating_sub(d.as_millis() as u64) as i64);
     for e in experiment::list(store)? {
+        if pattern
+            .as_ref()
+            .is_some_and(|p| !e.name.to_lowercase().contains(p))
+        {
+            continue;
+        }
+        if let Some(oldest) = oldest {
+            let created: i64 = store.conn().query_row(
+                "SELECT created_ms FROM experiments WHERE name = ?1",
+                params![e.name],
+                |r| r.get(0),
+            )?;
+            if created < oldest {
+                continue;
+            }
+        }
         let latest = match experiment::latest_comparison(store, &e.name)? {
             Some(id) => {
                 let c = experiment::comparison_summary(store, &e, &id)?;
@@ -268,6 +304,9 @@ pub fn list(store: &Store) -> Result<Vec<ListRow>> {
             }
             None => None,
         };
+        if filter.running && latest.as_ref().is_none_or(|l| l.status != "running") {
+            continue;
+        }
         let decisions: i64 = store.conn().query_row(
             "SELECT COUNT(*) FROM decisions WHERE experiment = ?1",
             params![e.name],
