@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0013_quarantine_file.sql"),
     include_str!("migrations/0014_passed_in_iteration.sql"),
     include_str!("migrations/0015_history_indexes.sql"),
+    include_str!("migrations/0016_batches.sql"),
 ];
 
 pub struct Store {
@@ -53,6 +54,18 @@ pub struct Store {
     dir: PathBuf,
     repo: Option<crate::home::Repo>,
     fallback: bool,
+}
+
+/// A batch of suites run as one intent, as read back (ADR 0040 section 3).
+#[derive(Debug, Clone)]
+pub struct BatchRow {
+    pub id: String,
+    /// `first-failure`, `stall` or `done`: how the batch waits.
+    pub mode: String,
+    pub options: serde_json::Value,
+    /// Each suite, in order, with the run started for it (none yet if the
+    /// batch ended before it).
+    pub suites: Vec<(String, Option<String>)>,
 }
 
 /// A stored run, as read back.
@@ -608,6 +621,75 @@ impl Store {
             "{RUN_SELECT} ORDER BY created_ms DESC, id DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![limit as i64], row_to_run)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records a batch of suites run as one intent (ADR 0040 section 3).
+    pub fn create_batch(
+        &self,
+        id: &str,
+        mode: &str,
+        options: &serde_json::Value,
+        suites: &[String],
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO batches (id, mode, options, created_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![id, mode, options.to_string(), crate::ids::now_ms() as i64],
+        )?;
+        for (i, s) in suites.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO batch_suites (batch_id, position, suite) VALUES (?1, ?2, ?3)",
+                params![id, i as i64, s],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Notes the run a batch started for the suite at `position`.
+    pub fn batch_set_run(&self, batch: &str, position: usize, run: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE batch_suites SET run_id = ?3 WHERE batch_id = ?1 AND position = ?2",
+            params![batch, position as i64, run],
+        )?;
+        Ok(())
+    }
+
+    /// A batch by its id or a unique prefix of it.
+    pub fn batch(&self, query: &str) -> Result<BatchRow> {
+        let found: Vec<(String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, mode, options FROM batches WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2",
+            )?;
+            stmt.query_map(params![query], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let [(id, mode, options)] = found.as_slice() else {
+            return Err(StoreError::RunNotFound(query.into()));
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT suite, run_id FROM batch_suites WHERE batch_id = ?1 ORDER BY position",
+        )?;
+        let suites = stmt
+            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(BatchRow {
+            id: id.clone(),
+            mode: mode.clone(),
+            options: serde_json::from_str(options).unwrap_or_default(),
+            suites,
+        })
+    }
+
+    /// The newest runs that ran in one worktree (ADR 0040 section 4). A run
+    /// recorded before scopes existed is placed by its directory.
+    pub fn recent_runs_in(&self, scope: &str, limit: usize) -> Result<Vec<RunRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{RUN_SELECT} WHERE COALESCE(json_extract(origin, '$.scope'), cwd) = ?1
+             ORDER BY created_ms DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![scope, limit as i64], row_to_run)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
