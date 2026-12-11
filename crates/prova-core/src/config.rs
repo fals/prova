@@ -323,6 +323,22 @@ pub fn compile_pattern(
             error: "it matches an empty line, so it matches every line: anchor it to text only the verdict line has".into(),
         });
     }
+    // A `pass` that a generic line matches (`.`, `\\w`, `\\b`) verifies any
+    // run that prints something. A broad `fail` errs safe, so it is allowed.
+    if field == "pass"
+        && let Some(probe) = ["x", "1", "a b", "ok", "done", "hello", "-"]
+            .into_iter()
+            .find(|p| re.is_match(p))
+    {
+        return Err(ConfigError::Pattern {
+            suite: suite.into(),
+            field,
+            pattern: pattern.into(),
+            error: format!(
+                "it matches a generic line such as {probe:?}: pick a line only a success prints"
+            ),
+        });
+    }
     Ok(re)
 }
 
@@ -1558,14 +1574,14 @@ mod declared_verdict_tests {
     #[test]
     fn declared_patterns_reach_the_run_spec() {
         let c: Config = toml::from_str(
-            "[suite.boot]\nrun = \"x\"\npass = '^ok$'\nfail = 'panic'\n[suite.plain]\nrun = \"y\"\n",
+            "[suite.boot]\nrun = \"x\"\npass = '^boot: ok$'\nfail = 'panic'\n[suite.plain]\nrun = \"y\"\n",
         )
         .unwrap();
         c.check_patterns().unwrap();
         let s = c.run_spec("boot", None).unwrap();
         assert_eq!(
             (s.pass.as_deref(), s.fail.as_deref()),
-            (Some("^ok$"), Some("panic"))
+            (Some("^boot: ok$"), Some("panic"))
         );
         let plain = serde_json::to_value(c.run_spec("plain", None).unwrap()).unwrap();
         assert!(plain.get("pass").is_none() && plain.get("fail").is_none());

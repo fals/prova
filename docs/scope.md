@@ -83,7 +83,7 @@ What follows from the rules above, so it is not a surprise:
   line split across stdout and stderr is not joined, and a `\r`-redrawn
   line is matched by segment. Anchor the pattern and choose a line only a
   success (or a failure) prints; prova refuses a pattern that matches an
-  empty line. A pass match does not verify a selection (`--select`) in which
+  empty line, and a `pass` that a generic line (`x`, `ok`, `a b`) matches (`.`, `\w`). `pass` is matched on what a terminal shows (the last `\r` segment); `fail` on every segment. A pass match does not verify a selection (`--select`) in which
   no test was observed.
 
 - **A known flaky test makes every pass of its suite unverified**, and

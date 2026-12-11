@@ -891,13 +891,20 @@ impl Supervisor<'_> {
         let text = crate::output::plain(line);
         // A progress line redraws itself with `\r`: each segment is what a
         // terminal showed at some moment, and a match in any of them counts.
+        // `fail` sees every segment; `pass` only the last, what the terminal
+        // is left showing (`ok\rfailed!!!` is not a success).
+        let last = text.rsplit('\r').next().unwrap_or_default();
+        if self.patterns.pass_line.is_none()
+            && self
+                .patterns
+                .pass
+                .as_ref()
+                .is_some_and(|r| r.is_match(last))
+        {
+            self.patterns.pass_line = Some(quote_line(last));
+            let _ = self.lifecycle.pass_matched();
+        }
         for seg in text.split('\r') {
-            if self.patterns.pass_line.is_none()
-                && self.patterns.pass.as_ref().is_some_and(|r| r.is_match(seg))
-            {
-                self.patterns.pass_line = Some(quote_line(seg));
-                let _ = self.lifecycle.pass_matched();
-            }
             if self.patterns.fail_line.is_none()
                 && self.patterns.fail.as_ref().is_some_and(|r| r.is_match(seg))
             {

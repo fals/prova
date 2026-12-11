@@ -357,3 +357,44 @@ fn declared_pass_line_does_not_verify_a_selection_that_ran_no_test() {
     let (_, whole) = run_json(&d);
     assert_eq!(whole["verified"], true, "{whole}");
 }
+
+#[test]
+fn declared_a_pass_pattern_any_generic_line_matches_is_refused_at_load() {
+    for pat in [".", "\\w", "\\b", "[\\s\\S]", "\\S"] {
+        let d = workspace(
+            "generic",
+            &suite(&format!("pass = '{pat}'")),
+            "echo hello\n",
+        );
+        let o = prova(&d, &["run", "boot"]);
+        assert_eq!(o.status.code(), Some(2), "{pat:?}: {}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            err.contains("suite boot") && err.contains("pass") && err.contains("generic line"),
+            "{err}"
+        );
+    }
+    // A broad `fail` errs safe: it is allowed.
+    let d = workspace("broad-fail", &suite("fail = 'rror'"), "echo hello\n");
+    let (code, s) = run_json(&d);
+    assert_eq!(verdict(&s, code), (Some("passed"), Some(0)), "{s}");
+}
+
+#[test]
+fn declared_pass_is_matched_on_what_a_terminal_shows_and_fail_on_every_segment() {
+    // The success text was overwritten by the line after it.
+    let d = workspace(
+        "cr-overwritten",
+        &suite("pass = 'boot-qwen: ok'"),
+        "printf 'boot-qwen: ok\\rboot failed!!!\\n'\n",
+    );
+    let (code, s) = run_json(&d);
+    assert_eq!(verdict(&s, code), (Some("failed"), Some(1)), "{s}");
+    assert!(
+        s["detail"]
+            .as_str()
+            .unwrap()
+            .contains("pass pattern not seen"),
+        "{s}"
+    );
+}
