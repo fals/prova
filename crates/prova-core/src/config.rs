@@ -329,16 +329,6 @@ pub fn compile_pattern(
             error: "it matches an empty line, so it matches every line: anchor it to text only the verdict line has".into(),
         });
     }
-    // A `pass` found anywhere in a line matches a command echo (make prints
-    // the recipe) or a shell trace (`+ MSG='...'`) as readily as the success.
-    if field == "pass" && !starts_anchored(pattern) {
-        return Err(ConfigError::Pattern {
-            suite: suite.into(),
-            field,
-            pattern: pattern.into(),
-            error: "anchor it to the start of the line the success prints (`^...`), because a command echo or a shell trace also contains the text".into(),
-        });
-    }
     // A `pass` that a generic line matches (`.`, `\\w`, `\\b`) verifies any
     // run that prints something. A broad `fail` errs safe, so it is allowed.
     if field == "pass"
@@ -353,6 +343,16 @@ pub fn compile_pattern(
             error: format!(
                 "it matches a generic line such as {probe:?}: pick a line only a success prints"
             ),
+        });
+    }
+    // A `pass` found anywhere in a line matches a command echo (make prints
+    // the recipe) or a shell trace (`+ MSG='...'`) as readily as the success.
+    if field == "pass" && !starts_anchored(pattern) {
+        return Err(ConfigError::Pattern {
+            suite: suite.into(),
+            field,
+            pattern: pattern.into(),
+            error: "anchor it to the start of the line the success prints (`^...`), because a command echo or a shell trace also contains the text".into(),
         });
     }
     Ok(re)
@@ -1642,7 +1642,7 @@ mod declared_verdict_tests {
             "x^done",
             "(a|^b)ok",
             "(?i)ALL PASSED",
-            "\\s*^ok",
+            "\\s*^boot ok",
         ] {
             let e = compile_pattern("s", "pass", bad).unwrap_err().to_string();
             assert!(

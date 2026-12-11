@@ -769,3 +769,22 @@ fn without_a_pass_here_the_history_line_names_an_ancestors_pass_or_says_none() {
     );
     assert!(!text.contains("last green: run"), "{text}");
 }
+
+/// RC1 of 0.4.0: a batch whose suites passed but one without a test seen
+/// opened with a plain PASSED. The headline says unverified, as a lone run's.
+#[test]
+fn a_batch_that_passed_unverified_says_so_in_its_headline() {
+    let d = workspace("batchunver");
+    std::fs::write(
+        d.join("prova.toml"),
+        "[suite.q1]\nrun = \"true\"\n\n[suite.q2]\nrun = \"true\"\n",
+    )
+    .unwrap();
+    let o = prova(&d, &["run", "q1", "q2", "--until", "done"]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let l = lines(&o);
+    assert!(
+        l[0].starts_with("PASSED (unverified)  batch b-") && l[0].contains("2 passed unverified"),
+        "{l:?}"
+    );
+}

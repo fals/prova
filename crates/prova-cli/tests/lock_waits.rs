@@ -296,6 +296,8 @@ fn lockwait_a_trial_that_waits_on_a_foreign_lock_is_not_killed_and_its_wall_time
         .find(|c| c.contains("waited on a file lock"))
         .unwrap_or_else(|| panic!("the comparison says a trial waited: {r}"));
     assert!(said.contains("trial(s)"), "{said}");
+    // No warmup here: nothing is said of one.
+    assert!(!said.contains("warmup"), "{said}");
     let st = prova(&d, &["exp", "status", "e"]);
     let out = String::from_utf8_lossy(&st.stdout).into_owned();
     assert!(
@@ -310,6 +312,47 @@ fn lockwait_a_trial_that_waits_on_a_foreign_lock_is_not_killed_and_its_wall_time
         log.contains("prova: waited ") && log.contains(" ms on a lock (held by pid "),
         "{log}"
     );
+}
+
+/// RC1 of 0.4.0: the caveat counted a warmup trial's wait with the scored
+/// ones. A warmup's time is no sample; the caveat says how many were warmup.
+#[test]
+fn lockwait_a_warmup_trial_that_waited_is_said_to_be_warmup() {
+    let lock = std::env::temp_dir().join(format!("prova-lwx-wlock-{}", std::process::id()));
+    let d = repo("warmup", &format!("flock -x {} sleep 0.2", lock.display()));
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "w",
+            "--hypothesis",
+            "h",
+            "--warmup",
+            "1",
+            "--trials",
+            "5",
+            "--min-trials",
+            "5",
+            "--max-trials",
+            "5",
+            "--kill-after",
+            "2s",
+            "--min-effect",
+            "20%",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let holder = hold_for(&lock, 5);
+    let r = candidate_and_run(&d, "w", "2");
+    drop(holder);
+    let said = caveats(&r)
+        .into_iter()
+        .find(|c| c.contains("waited on a file lock"))
+        .unwrap_or_else(|| panic!("the comparison says a trial waited: {r}"));
+    assert!(said.starts_with("1 trial(s) (1 of them warmup"), "{said}");
 }
 
 #[test]

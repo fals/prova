@@ -113,8 +113,9 @@ project's test scripts, Makefile or CI config to adopt prova.
    With `pass` declared, a run that prints the line:
 
    ```
-   run efc50410  suite boot-qwen  `scripts/boot-qwen.sh`
-   PASSED  51ms  exit 0  level opaque (run outcome only)  code nogit
+   run 5ac1e689 started; waiting up to 9m00s for the result
+   PASSED  run 5ac1e689  suite boot-qwen  31ms  exit 0
+   command: `scripts/boot-qwen.sh`  level opaque (run outcome only)  code nogit
    note: pass pattern matched: "boot-qwen: ok"
    next: done
    ```
@@ -122,8 +123,14 @@ project's test scripts, Makefile or CI config to adopt prova.
    and one that does not (the log was long; prova still read all of it):
 
    ```
-   FAILED  36ms  exit 0  level opaque (run outcome only)  code nogit
+   run 7cae3e42 started; waiting up to 9m00s for the result
+   output (last 1 lines):
+     | booting
+   FAILED  run 7cae3e42  suite boot-qwen  31ms  exit 0
+   command: `scripts/boot-qwen.sh`  level opaque (run outcome only)  code nogit
    detail: pass pattern not seen: no line of the output matched "^boot-qwen: ok$"
+   history: 1 earlier finished run of this suite (full runs); last green: run 5ac1e689 at nogit; on this exact code: passed
+   next: prova output 7cae3e42 --tail 200
    ```
 
 6. `.prova/` must be in `.gitignore`: `prova init` (the command that

@@ -89,6 +89,10 @@ needs attention.
    (`PASSED  run 7e3230d1  suite small  206ms  exit 0  tests: 2 passed, ...`
    then `next: done`).
 
+   When every suite passed but one without a test seen (or with a
+   warning), the batch headline says so: `PASSED (unverified)  batch b-...
+   2 passed unverified`; read the warnings below it.
+
    Many worktrees share one prova home. `prova status` lists the runs of the
    worktree you are in and says so on its first line; `prova status --repo`
    lists every worktree's; `last` (`prova status last`, `wait last`, `output last`)
@@ -216,8 +220,11 @@ raise `lock_wait_max` in the suite and run again.
 - Commands other tools have do not exist here, and prova says the real one
   (exit 2): `prova show`, `runs`, `report` are `prova status [run]`;
   `prova list` is `prova status` (runs) or `prova exp list` (experiments);
-  `prova log` is `prova output [run]` (or `prova exp log <name>`);
-  `prova compare` is `prova diff <base> <head>`.
+  `prova log`, `logs` are `prova output <run>` (or `prova exp log <name>`);
+  `prova results` is `prova status <run>`; `prova rerun` is `prova run
+  <suite> --select <test>`; `prova test` is `prova run <suite>`;
+  `prova compare` is `prova diff <base> <head>`; `prova exp show` and
+  `prova exp compare` are `prova exp status <name>`.
   ```
   $ prova show last
   prova: error: `prova show` is not a command: a run's result is `prova status [RUN]`; its output is `prova output [RUN]`
