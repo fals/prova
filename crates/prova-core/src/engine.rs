@@ -4431,7 +4431,7 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
         }
         Ok(out)
     };
-    let (pick, _) = crate::scope::choose(store, &row.id, &find)?;
+    let (pick, _) = crate::scope::choose(store, &row.id, find)?;
     let by_id = |id: &str| prev.iter().find(|r| r.id == id);
     let last_passed = pick.id().and_then(by_id);
     let from = match &pick {
