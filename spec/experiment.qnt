@@ -18,6 +18,8 @@ module experiment {
   pure val MIN_TRIALS = 2
   pure val MAX_TRIALS = 4
   pure val FINGERPRINTS = Set(1, 2)
+  // Time limit of a trial (kill_after), in the same ticks as `timing`.
+  pure val TRIAL_LIMIT = 3
 
   var protocol: int
   var frozenProtocol: int
@@ -32,6 +34,12 @@ module experiment {
   var recorded: int
   var workTree: int
   var measured: int
+  // ADR 0040 section 2: what the last trial took. `raw` is the time from
+  // start to exit, `waited` the time it spent blocked on a file lock held by
+  // a process that is not its own, `wall` what is measured and held to the
+  // kill limit: raw minus waited. `waitedTrials` counts the trials that
+  // waited, so the comparison can say so.
+  var timing: { raw: int, waited: int, wall: int, waitedTrials: int }
 
   action init = all {
     protocol' = 0,
@@ -45,6 +53,7 @@ module experiment {
     recorded' = 1,
     workTree' = 1,
     measured' = 0,
+    timing' = { raw: 0, waited: 0, wall: 0, waitedTrials: 0 },
   }
 
   pure def total(b: int, c: int): int = b + c
@@ -55,7 +64,7 @@ module experiment {
     protocol' = v,
     frozenProtocol' = v,
     baseTrials' = baseTrials, candTrials' = candTrials,
-    fingerprints' = fingerprints, verdict' = verdict,
+    fingerprints' = fingerprints, timing' = timing, verdict' = verdict,
     baseSpec' = baseSpec, candSpec' = candSpec,
     recorded' = recorded, workTree' = workTree, measured' = measured,
   }
@@ -71,7 +80,7 @@ module experiment {
       all { candSpec == Unchecked, candSpec' = result, baseSpec' = baseSpec },
     protocol' = protocol, frozenProtocol' = frozenProtocol,
     baseTrials' = baseTrials, candTrials' = candTrials,
-    fingerprints' = fingerprints, verdict' = verdict,
+    fingerprints' = fingerprints, timing' = timing, verdict' = verdict,
     recorded' = recorded, workTree' = workTree,
     // The candidate's oracle runs in its snapshot checkout, not the live tree.
     measured' = if (arm == Candidate) recorded else measured,
@@ -85,7 +94,7 @@ module experiment {
     verdict' = Reject,
     protocol' = protocol, frozenProtocol' = frozenProtocol,
     baseTrials' = baseTrials, candTrials' = candTrials,
-    fingerprints' = fingerprints, baseSpec' = baseSpec, candSpec' = candSpec,
+    fingerprints' = fingerprints, timing' = timing, baseSpec' = baseSpec, candSpec' = candSpec,
     recorded' = recorded, workTree' = workTree, measured' = measured,
   }
 
@@ -95,20 +104,39 @@ module experiment {
   pure def baselineNext(b: int, c: int): bool =
     if (b == c) b % 2 == 0 else b < c
 
-  action trial(fp: int): bool = all {
+  // A trial that ran for `raw` ticks, `waited` of them blocked on a lock
+  // held by another process. Only the rest counts: a trial is killed when its
+  // own time passes the limit, and its measured time leaves the wait out.
+  action runTrial(fp: int, raw: int, waited: int): bool = all {
     verdict == NoVerdict or verdict == Inconclusive,
     baseSpec == Holds,
     candSpec == Holds,
     total(baseTrials, candTrials) < 2 * MAX_TRIALS,
+    waited >= 0,
+    waited <= raw,
+    raw - waited <= TRIAL_LIMIT,
     fingerprints' = fingerprints.union(Set(fp)),
     if (baselineNext(baseTrials, candTrials))
       all { baseTrials' = baseTrials + 1, candTrials' = candTrials }
     else
       all { baseTrials' = baseTrials, candTrials' = candTrials + 1 },
+    timing' = {
+      raw: raw, waited: waited, wall: raw - waited,
+      waitedTrials: timing.waitedTrials + (if (waited > 0) 1 else 0),
+    },
     verdict' = NoVerdict,
     protocol' = protocol, frozenProtocol' = frozenProtocol,
     baseSpec' = baseSpec, candSpec' = candSpec,
     recorded' = recorded, workTree' = workTree, measured' = recorded,
+  }
+
+  action trial(fp: int): bool = runTrial(fp, 1, 0)
+
+  // A trial that waited on a lock: slower on the clock, not in what is
+  // measured, and never killed for the wait.
+  action trialWaited(fp: int, raw: int, waited: int): bool = all {
+    waited > 0,
+    runTrial(fp, raw, waited),
   }
 
   // The live working tree may change at any time, including mid-comparison.
@@ -117,7 +145,7 @@ module experiment {
     recorded' = recorded, measured' = measured,
     protocol' = protocol, frozenProtocol' = frozenProtocol,
     baseTrials' = baseTrials, candTrials' = candTrials,
-    fingerprints' = fingerprints, verdict' = verdict,
+    fingerprints' = fingerprints, timing' = timing, verdict' = verdict,
     baseSpec' = baseSpec, candSpec' = candSpec,
   }
 
@@ -134,7 +162,7 @@ module experiment {
                else if (outcome == Inconclusive and candTrials >= MAX_TRIALS) Reject
                else outcome,
     protocol' = protocol, frozenProtocol' = frozenProtocol,
-    baseTrials' = baseTrials, candTrials' = candTrials, fingerprints' = fingerprints,
+    baseTrials' = baseTrials, candTrials' = candTrials, fingerprints' = fingerprints, timing' = timing,
     baseSpec' = baseSpec, candSpec' = candSpec,
     recorded' = recorded, workTree' = workTree, measured' = measured,
   }
@@ -145,9 +173,11 @@ module experiment {
     nondet o = Set(Accept, Reject, Inconclusive).oneOf()
     nondet w = 1.to(3).oneOf()
     nondet arm = Set(Baseline, Candidate).oneOf()
+    nondet raw = 1.to(6).oneOf()
+    nondet lockWait = 1.to(4).oneOf()
     // Holds more often than not, so long traces still reach decisions.
     nondet holds = Set(true, true, false).oneOf()
-    any { setProtocol(v), checkSpec(arm, holds), rejectViolation, trial(fp), decide(o), editWorkTree(w) }
+    any { setProtocol(v), checkSpec(arm, holds), rejectViolation, trial(fp), trialWaited(fp, raw, lockWait), decide(o), editWorkTree(w) }
   }
 
   // ---------------- invariants
@@ -179,7 +209,18 @@ module experiment {
 
   val boundedTrials = baseTrials <= MAX_TRIALS and candTrials <= MAX_TRIALS
 
+  // The measured time leaves the lock wait out, and the kill limit holds
+  // the rest only: a trial that waited longer than the limit is not killed.
+  val wallExcludesTheLockWait = timing.wall == timing.raw - timing.waited
+  val killLimitExcludesTheLockWait = timing.wall <= TRIAL_LIMIT
+  val waitedTrialsAreCounted =
+    timing.waitedTrials <= total(baseTrials, candTrials)
+      and (timing.waited > 0 implies timing.waitedTrials >= 1)
+
   val safety = all {
+    wallExcludesTheLockWait,
+    killLimitExcludesTheLockWait,
+    waitedTrialsAreCounted,
     verdictNeedsEvidence,
     protocolFrozen,
     armsInterleaved,
@@ -231,4 +272,20 @@ module experiment {
     init.then(checkSpec(Baseline, true)).then(editWorkTree(3)).then(checkSpec(Candidate, true))
       .then(trial(1)).then(editWorkTree(2)).then(trial(1)).then(trial(1)).then(trial(1))
       .then(all { assert(measured == recorded and workTree != recorded), decide(Accept) })
+
+  // ADR 0040 section 2: a trial that waited 5 ticks on a lock with a limit
+  // of 3 is not killed, and its wall time is the 2 ticks it worked.
+  run lockWaitIsNotMeasuredTest =
+    init.then(checkSpec(Baseline, true)).then(checkSpec(Candidate, true))
+      .then(trialWaited(1, 7, 5))
+      .then(all { assert(timing.wall == 2 and timing.raw == 7 and timing.waitedTrials == 1), assert(safety), trial(1) })
+      .then(all { assert(timing.wall == 1 and timing.waitedTrials == 1), assert(safety), trialWaited(1, 3, 1) })
+      .then(all { assert(timing.waitedTrials == 2), assert(safety), trial(1) })
+      .then(all { assert(timing.waitedTrials == 2), trial(1) })
+      .then(decide(Accept))
+
+  // The limit still holds the time that is not a wait.
+  run workBeyondTheLimitIsKilledTest =
+    init.then(checkSpec(Baseline, true)).then(checkSpec(Candidate, true))
+      .then(trialWaited(1, 8, 2)).fail()
 }
