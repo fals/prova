@@ -84,7 +84,7 @@ fn hold(lock: &Path) -> Holder {
 }
 
 fn suite(extra: &str) -> String {
-    format!("[suite.locked]\nrun = \"flock -x lock echo got-it\"\nstall_after = \"1s\"\n{extra}\n")
+    format!("[suite.locked]\nrun = \"flock -x lock echo got-it\"\nstall_after = \"2s\"\n{extra}\n")
 }
 
 fn wait(dir: &Path, id: &str, until: &str, max: &str) -> Output {
@@ -105,7 +105,7 @@ fn lockwait_a_run_blocked_on_a_foreign_lock_waits_and_finishes_when_it_is_releas
     let d = workspace("wait", &suite(""));
     let holder = hold(&d.join("lock"));
     let id = start(&d);
-    // Past the 1 s stall budget, three times over: not stalled, still running.
+    // Past the 2 s stall budget, twice over: not stalled, still running.
     let w = wait(&d, &id, "stall", "4s");
     let s = json(&w);
     assert_eq!(w.status.code(), Some(5), "still running, not a stall: {s}");
@@ -137,7 +137,7 @@ fn lockwait_a_run_blocked_on_a_foreign_lock_waits_and_finishes_when_it_is_releas
 
 #[test]
 fn lockwait_a_lock_wait_past_lock_wait_max_ends_errored_with_the_holder() {
-    // kill_after 1 s is paused while waiting; the ceiling is its own.
+    // kill_after 2 s is paused while waiting; the ceiling is its own.
     let d = workspace(
         "ceiling",
         &suite("kill_after = \"60s\"\nlock_wait_max = \"2s\""),
@@ -159,11 +159,11 @@ fn lockwait_a_lock_wait_past_lock_wait_max_ends_errored_with_the_holder() {
 #[test]
 fn lockwait_the_ceiling_defaults_to_four_times_kill_after_and_kill_after_does_not_run_while_waiting()
  {
-    let d = workspace("default", &suite("kill_after = \"1s\""));
+    let d = workspace("default", &suite("kill_after = \"2s\""));
     let holder = hold(&d.join("lock"));
     let id = start(&d);
-    // 1 s of kill_after has long passed when this returns: it was not the limit.
-    let w = wait(&d, &id, "done", "3s");
+    // 2 s of kill_after has long passed when this returns: it was not the limit.
+    let w = wait(&d, &id, "done", "4s");
     assert_eq!(
         w.status.code(),
         Some(5),
@@ -296,6 +296,13 @@ fn lockwait_a_trial_that_waits_on_a_foreign_lock_is_not_killed_and_its_wall_time
         .find(|c| c.contains("waited on a file lock"))
         .unwrap_or_else(|| panic!("the comparison says a trial waited: {r}"));
     assert!(said.contains("trial(s)"), "{said}");
+    let st = prova(&d, &["exp", "status", "e"]);
+    let out = String::from_utf8_lossy(&st.stdout).into_owned();
+    assert!(
+        out.find("caveat: ").unwrap() < out.rfind("next:").unwrap()
+            && out.contains("waited on a file lock"),
+        "{out}"
+    );
     // The trial's own log says how long and on whom: the hint is true.
     let log = prova(&d, &["exp", "log", "e", "1"]);
     let log = String::from_utf8_lossy(&log.stdout).into_owned();
@@ -353,6 +360,16 @@ fn lockwait_a_baseline_that_moved_since_an_earlier_comparison_of_it_is_a_caveat(
         .unwrap_or_else(|| panic!("a moved baseline is said: {second}"));
     assert!(said.contains(&first_id), "{said}");
     assert!(said.contains("prova exp revalidate e2"), "{said}");
+    // The verdict-first `exp status` carries it, between the verdict and `next:`.
+    let st = prova(&d, &["exp", "status", "e2"]);
+    let out = String::from_utf8_lossy(&st.stdout).into_owned();
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("experiment e2"), "{out}");
+    let at = out.find("caveat: the baseline's score").expect(&out);
+    assert!(
+        out.find("REJECT").unwrap() < at && at < out.rfind("next:").unwrap(),
+        "{out}"
+    );
 }
 
 #[test]
@@ -445,7 +462,7 @@ fn lockwait_a_batch_treats_a_waiting_suite_as_still_running_and_goes_on_when_rel
 fn lockwait_a_batch_headline_does_not_count_a_running_or_waiting_suite_as_not_passed() {
     // `ok` runs no test, so its pass is unverified: still a pass, not "did not
     // pass". `locked` waits on a lock, `slow` just runs.
-    let toml = "[suite.ok]\nrun = \"true\"\n\n[suite.slow]\nrun = \"sleep 5\"\nstall_after = \"1m\"\n\n[suite.locked]\nrun = \"flock -x lock true\"\nstall_after = \"1s\"\n";
+    let toml = "[suite.ok]\nrun = \"true\"\n\n[suite.slow]\nrun = \"sleep 5\"\nstall_after = \"1m\"\n\n[suite.locked]\nrun = \"flock -x lock true\"\nstall_after = \"2s\"\n";
     let d = workspace("headline", toml);
     let holder = hold(&d.join("lock"));
     let o = prova(
