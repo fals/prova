@@ -147,6 +147,13 @@ fn walk(root: &Path, dir: &Path, depth: usize, f: &mut dyn FnMut(&str, &Path)) {
             if SKIP_DIRS.contains(&name.as_ref()) {
                 continue;
             }
+            // Another checkout of the repository (an agent's git worktree
+            // under the root) is not this run's tree: its files change
+            // whenever its owner works, and a committed corpus file
+            // written fresh by `git worktree add` read as a failing test.
+            if is_linked_worktree(&path) {
+                continue;
+            }
             // Build output under target/ is huge: only enter result dirs.
             if rel.starts_with("target/")
                 && depth == 1
@@ -159,6 +166,22 @@ fn walk(root: &Path, dir: &Path, depth: usize, f: &mut dyn FnMut(&str, &Path)) {
             f(&rel, &path);
         }
     }
+}
+
+/// Whether `dir` is the root of a linked git worktree: its `.git` is a file
+/// pointing at a git directory that has a `commondir` file (git writes one
+/// only for a linked worktree). A submodule's git directory has none, wherever
+/// it lives (`.git/modules/x`, or `.git/worktrees/w/modules/x` for a
+/// submodule inside a linked worktree), so it is still searched.
+fn is_linked_worktree(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(".git")) else {
+        return false;
+    };
+    let Some(target) = text.trim_start().strip_prefix("gitdir:") else {
+        return false;
+    };
+    let gitdir = dir.join(target.trim());
+    gitdir.join("commondir").is_file()
 }
 
 /// Minimal glob: `**` spans directories, `*` and `?` stay within one.
@@ -229,6 +252,12 @@ impl ResultFiles {
             }
             if cases.is_empty() {
                 continue;
+            }
+            if cases
+                .iter()
+                .any(|c| c.attempts.last().is_some_and(|a| a.outcome.is_failure()))
+            {
+                report.failing_result_files.push(path.clone());
             }
             for case in cases {
                 if let (Some(code), Some(last)) = (&case.code_name, case.attempts.last()) {

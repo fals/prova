@@ -82,8 +82,61 @@ prova history <test>       # before calling a failure new or flaky
 - Never run raw test commands in Stage B, except to debug prova itself, and say so in your report. A Claude Code hook (`.claude/hooks/require-prova.sh`) blocks direct `cargo test` / `cargo nextest`, and prova output piped into filters; other harnesses must follow the rules by hand.
 - Every performance claim (faster, smaller, fewer allocations) requires a prova experiment with a frozen protocol and an `accept` verdict ([0007](docs/adr/0007-experiments.md)). Link the experiment id in the PR. "It looked faster once" is not evidence.
 - One command per intent ([0019](docs/adr/0019-one-command-per-intent.md)): no shell loops, pipes or output parsing around prova. If you are about to write one, that is a prova bug: open a `dogfood` issue with the loop.
-- Read prova's output whole. Never pipe it through `grep`, `head`, `tail` or `cut`: it is already short, and filtering drops the warnings, notes and `next:` line that say whether a pass is verified and what to run next. The hook blocks it here; ask prova for detail instead (`status`, `output --tail N`, `history`).
+- Read prova's output whole. Never pipe it through `grep`, `head`, `tail` or `cut`: it is already short, and filtering drops the warnings, notes and `next:` line that say what a pass did not show and what to run next. The hook blocks it here; ask prova for detail instead (`status`, `output --tail N`, `history`).
 - If prova gets in the way, that is a prova bug: open an issue labelled `dogfood` with the exact command and run id, then work around it.
+
+## Enumerate before building
+
+Trial and error is not a method. Four release-candidate rounds of 0.3.8 found
+the same classes of defect again and again, one case at a time:
+- a metric read in the wrong direction;
+- a guard bypass in a new shell shape;
+- a false pass from text in the output.
+
+Each fix closed the case found and left its siblings. Work is done in this
+order, and a step is not skipped because the change looks small.
+
+1. **Map the space first (MECE).** Before code, for any change that decides
+   a verdict, an exit code, a guard rule or an experiment statistic, write
+   the scenario matrix in the PR body.
+   - List the dimensions that vary. For a run these are: where a line comes
+     from, the exit code, which tests were seen, the selection, the
+     lifecycle state, and concurrency (other runs, worktrees, locks).
+   - Give each dimension values that are mutually exclusive and
+     collectively exhaustive.
+   - State the expected outcome for every combination that matters.
+
+   Each cell gets a test, or an explicit "out of scope" with its reason in
+   docs/scope.md. A cell nobody thought about is the bug the next probe
+   will find.
+2. **Triangulate.** Check each behaviour three independent ways, so a gap in
+   one does not hide behind the others:
+   - an invariant: a Quint property for the lifecycle and experiments, or a
+     stated rule such as "the outcome follows the exit code alone";
+   - example tests from the matrix, with real tools' output;
+   - a generative test. Property-based or table-driven, it produces many
+     inputs across the dimensions and checks the invariant on each. This
+     is the test for scenarios nobody listed.
+3. **A finding is a missing dimension, not a missing case.** When review, a
+   probe or a user finds a defect:
+   - name the dimension or value the matrix missed;
+   - add it and derive every new cell;
+   - test the whole class, then fix.
+
+   Patching only the reported input is not done.
+4. **Stop rule.** Stop coding and redo the matrix with the area's owner when
+   either happens:
+   - the same class of defect is found twice;
+   - a fix fails review twice.
+5. **Compute follows design.** Do not launch probes, cold agents or long
+   suites to discover what a change should do. Do that only to confirm a
+   design that already has its matrix and invariants. Give probes the matrix,
+   so they look for what it is missing.
+6. **Simple rules over clever readers.** Prefer a rule whose outcome is
+   decided by one signal (an exit code, a structured result) to one that
+   reads free text. Free text needs its own matrix: who can print it, where,
+   and when. A text rule that cannot be made exhaustive is out of scope, or
+   is out of scope, or is a note that never decides a verdict.
 
 ## Testing rules
 
@@ -99,7 +152,7 @@ Sizes follow [0005](docs/adr/0005-test-sizes.md).
 - No `sleep` to wait for something to happen. Wait on an event or a condition with a bound.
 - Every bug fix starts with a failing test, and the failure is seen: the PR gives, for each fix, a prova run id where the new test fails on the code before the fix (or with the fix's core line reverted). A test that never failed proves nothing; "written after the fix" is not done.
 - Behavior that depends on what a framework or tool prints is tested against its real output: a capture in a corpus (`crates/prova-cli/tests/fixtures/`, with the command that made it) or the real tool in a large test. A fake may only print lines the real tool prints (libtest always prints `test result:`, nextest's `Summary` always has its counts). Containers: at least one large test with a real container per behavior (cancel, mounts, first wait).
-- Every blocker a usability round finds becomes a permanent regression test with the real tool before its fix merges, so later releases are checked against it.
+- Every blocker a usability round finds becomes a permanent regression test with the real tool before its fix merges, so later releases are checked against it, together with the matrix row (dimension and value) it was missing (see [Enumerate before building](#enumerate-before-building)).
 - Lifecycle changes: spec, then trace replay test, then code.
 - Statistics: verify against reference values computed with R or SciPy, stored as test vectors with the command that produced them.
 - Process handling (signals, process groups, leaked children) is tested with real processes in medium tests, on Linux in CI.

@@ -11,7 +11,7 @@ its process tree. Where it cannot know, it says so and does not guess.
 `prova.toml`:
 
 - the run's outcome and exit code (0 passed, 1 test failure, 2 usage,
-  3 stall/slow/killed, 4 infrastructure, 5 still running), never green when
+  3 stall/killed, 4 infrastructure, 5 still running), never green when
   the command or a test failed;
 - the first failure while the suite still runs, slow and stalled tests, all
   within a bounded wait that ends with the one command to run next;
@@ -23,9 +23,9 @@ its process tree. Where it cannot know, it says so and does not guess.
 - quarantine that names known flaky tests in the open and never makes a run
   pass;
 - test sizes from what tests used, slowest tests, diffs between runs;
-- a suite declaring its own verdict for a command that prints one (`pass` and
-  `fail` patterns in `prova.toml`, matched on the run's whole output), and
-  saying in the headline when a run's verdict rests on the exit code only;
+- the command's exit code as the verdict (ADR 0041), with notes in the run's
+  block for what the output says beyond it (no test seen, failures printed
+  while the command exited 0);
 - `prova adopt` proposing a `prova.toml` and verifying single-test selection.
 
 **Fidelity** rises with what the tools print: opaque process, result files
@@ -40,8 +40,11 @@ status` (tested only once decided), per-trial rows (`prova exp trials`), and
 the raw evidence behind every verdict (`prova exp export`).
 
 **Guard** (`prova guard`, installed by `prova init` for Claude Code): blocks
-prova's output piped into other commands, reads of `prova.db`, and a
-`prova.toml` suite's command run without prova.
+prova's output piped into other commands or sent to a file or `/dev/null`
+(`prova ... > file`, `>/dev/null 2>&1`; `2>&1` is allowed, and so are
+`prova completions > file` and `prova --help > file`), reads of `prova.db`,
+and a `prova.toml` suite's command run without prova (`bash -n script`, which
+only parses, is not a run).
 
 ## Not promised
 
@@ -78,13 +81,16 @@ prova's output piped into other commands, reads of `prova.db`, and a
 
 What follows from the rules above, so it is not a surprise:
 
-- **A declared `pass` or `fail` pattern matches any line any process
-  prints**: a debug `echo`, `set -x` output, a `cat` of expected output. A
-  line split across stdout and stderr is not joined, and a `\r`-redrawn
-  line is matched by segment. Anchor the pattern and choose a line only a
-  success (or a failure) prints; prova refuses a pattern that matches an
-  empty line, and a `pass` that a generic line (`x`, `ok`, `a b`) matches (`.`, `\w`). `pass` is matched on what a terminal shows (the last `\r` segment); `fail` on every segment. A pass match does not verify a selection (`--select`) in which
-  no test was observed.
+- **A result file is attributed to the run by when it changed, not by who
+  wrote it.** After the run, prova reads the JUnit and TRX files under the
+  workspace root that are new or changed since the run started. A suite in
+  a batch finds them as a lone run does. Another checkout of the repository
+  (a linked git worktree, such as an agent's under `.claude/worktrees/`) is
+  not searched: its files change when its owner works. Any other process
+  that writes a result file in the tree during the run, including a
+  background process an earlier suite left behind, is counted as this
+  run's; `results` globs add places, and prova does not tell the writers
+  apart.
 
 - **A lock wait is seen only where the kernel lists it.** A run blocked on a
   file lock held by a process outside the run reads `waiting: lock held by
@@ -118,10 +124,47 @@ What follows from the rules above, so it is not a surprise:
   floored at 0.5% of the median, so a metric that does not vary is not
   "noisier" by a rounding digit. It says the numbers; the verdict stands, and
   `prova exp revalidate` measures again.
-- **A known flaky test makes every pass of its suite unverified**, and
-  `last green` stays at the last pass without one. A quarantine names the
-  test in every run but does not change this. Fix or remove the flaky test,
-  or rerun the rest with `--select`.
+- **A known flaky test makes every pass of its suite carry a warning**, and
+  `last green` stays at the last pass without one. The exit is unchanged
+  (ADR 0041). A quarantine names the test in every run but does not change
+  this. Fix or remove the flaky test, or rerun the rest with `--select`.
+- **pipefail covers a suite's own command string only** (ADR 0041). An argv
+  command (`prova run -- sh -c 'a | b'`) is run as given, without a shell
+  of prova's, and a pipe inside a script or a Makefile recipe is the
+  script's own: prova cannot reach it. `prova adopt` names those lines and
+  proposes a suite that avoids them; the run notes failures printed under
+  exit 0. Without bash or an `sh` that takes `pipefail`, the run says so.
+- **A bash that is `sh`** (Arch, Fedora) already behaved as bash. On a host
+  whose `sh` is dash, the move to `bash -o pipefail -c` also means
+  `BASH_ENV` is sourced, exported functions are inherited, and `echo`
+  escapes differ. A suite that needs plain `sh` semantics calls `sh -c`
+  itself.
+- **Runs recorded before the exit code became the verdict keep the verdict
+  stored then.** Some were decided by output, and old Errored signal rows
+  show as stored. `prova history` mixes the two contracts for a suite that
+  predates it; prova does not rewrite stored runs. Out of scope: a
+  migration cannot recover why an old run was decided as it was.
+- **Exit 141 stays FAILED.** A reader that closed the pipe early
+  (`cargo test | head`) kills the writer; the run notes it and the fix is
+  to drop the pipe, since prova keeps the output.
+- **Experiment setup and oracle commands run as `sh -c` without pipefail.**
+  Their exit decides whether a trial starts or a candidate is rejected; a
+  pipe in them hides a failure. Write them without a pipe.
+- **The exit code is the verdict, so a swallowed exit is a pass.** A script
+  that ends in `exit 0` after a failed step, `|| true`, make's `-` prefix,
+  `make -k` passes with a note naming the likely cause. The notes are text: a framework's wording that prova does not
+  recognise gives no note, and the pass stands. Out of scope, by design: a
+  verdict decided by reading text.
+- **Shell text is not read for a swallowed exit.** `prova adopt` does not
+  read Makefiles, scripts or npm scripts for a pipe without pipefail,
+  `|| true`, make's `-`, `-i`, `-k`, `.IGNORE`, `; exit 0` or control flow
+  (`if`, `case`, functions, `trap`). Reason: shell text has no complete map,
+  and the reader gave false findings three rounds running (ADR 0041, amended
+  2026-12-11). Behind a wrapper adopt always also proposes a suite that calls
+  the detected test runner directly; the prova-adopt skill teaches the model
+  to read the chain and fix or bypass it, and the run note "failures were
+  reported while the command exited 0" is the live signal. A run that
+  passes through a swallowed exit still passes.
 - **The same command run ad hoc and as a suite keeps two histories**
   (`cmd:<hash>` and the suite's name). Use the suite once `prova adopt` has
   written it.

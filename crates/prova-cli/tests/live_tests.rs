@@ -43,7 +43,7 @@ fn first_failure_arrives_while_the_suite_is_still_running() {
     let id = detach(&d, &["--", "sh", "-c", script]);
     let w = prova(&d, &["wait", &id, "--max-wait", "20s", "--json"]);
     let s = json(&w);
-    assert_eq!(w.status.code(), Some(1));
+    assert_eq!(w.status.code(), Some(5));
     assert_eq!(s["reason"], "failure");
     assert_eq!(s["status"], "running", "reported before the run ended");
     assert_eq!(s["level"], "recognized");
@@ -91,7 +91,7 @@ size = "small"
     let w = prova(&d, &["wait", &id, "--max-wait", "20s", "--json"]);
     let s = json(&w);
     assert_eq!(s["reason"], "slow", "{s}");
-    assert_eq!(w.status.code(), Some(3));
+    assert_eq!(w.status.code(), Some(5));
     assert_eq!(s["slow"][0]["test"], "p::TestHang");
     assert_eq!(s["slow"][0]["budget_ms"], 1000, "small-size default budget");
     assert_eq!(s["status"], "running");
@@ -148,7 +148,7 @@ fn quiet_output_says_what_prova_could_not_see() {
 fn failure_on_code_where_the_suite_passed_is_flagged_likely_flaky() {
     let d = workspace("same-code");
     std::fs::write(d.join("state"), "pass").unwrap();
-    // Real work first: an echoed pass with no CPU is unverified (round 10).
+    // Real work first: an echoed pass with no CPU carries a warning (round 10).
     let script = "b=0; while [ $b -lt 60000 ]; do b=$((b+1)); done; if [ \"$(cat state)\" = pass ]; then echo 'test m::a ... ok'; else echo 'test m::a ... FAILED'; exit 1; fi";
     prova(&d, &["run", "--json", "--", "sh", "-c", script]);
     std::fs::write(d.join("state"), "fail").unwrap();

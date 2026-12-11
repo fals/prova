@@ -126,26 +126,30 @@ inject = ["pytest-reportlog"] # every test live; or "pytest-junit", "go-nocache"
                               # also: prova run --inject <recipe> -- <command>
 ```
 
-A command that is no test framework but prints its own verdict (a QEMU
-boot that ends with `boot-qwen: ok`) declares it, so prova does not rest on
-the exit code alone:
+The exit code is the verdict ([ADR 0041](adr/0041-the-exit-code-is-the-verdict.md)):
+exit 0 passes, any other exit fails, and 126 or 127 (the command could not
+run) is an error. What prova reads in the output (per-test results, the
+first failure live, history) never changes it; when the output disagrees
+with the exit, the run says so in a `note:`. A command that is no test
+framework but prints its own verdict (a QEMU boot that ends with
+`boot-qwen: ok`) makes its exit code say it:
 
 ```toml
 [suite.boot-qwen]
-run = "scripts/boot-qwen.sh"
-pass = "^boot-qwen: ok$"     # exit 0 and a matching line: PASSED, the line quoted
-fail = "kernel panic|BUG:"   # a matching line fails the run, even at exit 0
+run = "scripts/boot-qwen.sh | grep -q '^boot-qwen: ok$'"
 ```
 
-Both are Rust [`regex`](https://docs.rs/regex) patterns, matched line by
-line against the run's whole stdout and stderr (not the kept excerpt), with
-terminal colour removed. A `fail` match wins over `pass`; with `pass`
-declared, exit 0 and no match fails the run (`pass pattern not seen`, exit
-1); a non-zero exit, a failing test and the checks that catch a false pass
-still fail it. A match is evidence: the pass counts as verified, and the
-matched line is quoted with the run. Without patterns, a run that saw no
-test says in its headline that the verdict comes from the exit code only.
-A bad regex is a usage error (exit 2) that names the suite.
+A suite command runs with `pipefail` (`bash -o pipefail -c`, or `sh` with
+`set -o pipefail` when bash is missing and `sh` takes it), so `grep -q`
+exits 1 when no line matches and a failing script keeps its own exit. With
+neither, the run notes that pipes can hide a failing exit. A pipe inside a
+script or a Makefile recipe is the script's own: behind `make`, a script or
+`npm`, `prova adopt` always also proposes a suite that calls the detected
+runner directly (a wrapper can hide the runner's exit code: a pipe,
+`|| true`, make's `-`), and the prova-adopt skill teaches an agent to read
+that chain and fix it. prova does not read your scripts. The old
+`pass` and `fail` keys are gone: a `prova.toml` that still has them is a
+usage error (exit 2) that names the key.
 
 Every test live with its duration (native level): Rust via cargo-nextest's
 libtest JSON (`prova adopt` proposes it when nextest 0.9.66+ is installed), Go via
@@ -155,8 +159,8 @@ in the suite command (the reporter runs in Vitest's main process, so starts and
 early failures arrive at Vitest's own reporting cadence, at times a few seconds
 late).
 
-Exit codes: 0 passed, 1 test failure, 2 usage, 3 stall/slow/killed,
-4 prova or infrastructure error, 5 still running.
+Exit codes: 0 passed, 1 test failure, 2 usage, 3 stall/killed,
+4 prova or infrastructure error, 5 still running (also while a first failure or slow test is shown).
 
 ## Test sizes: why they matter
 
@@ -323,7 +327,7 @@ oracle is rejected without being measured.
 | `.kiro/skills/`, `.junie/skills/` | Kiro, Junie: only when `.kiro/` or `.junie/` already exists |
 | a prova section in `AGENTS.md` | nearly every harness; it says where the skills are |
 | the same section in `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.rules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md` | only where the file already exists: a `CLAUDE.md` makes Claude Code skip `AGENTS.md`, Gemini CLI reads `GEMINI.md`, Zed reads only the first of these it finds |
-| a `prova guard` PreToolUse hook in `.claude/settings.json` (merged; other settings kept) | Claude Code: before each Bash call, blocks prova output piped into other commands, reads of `prova.db`, and a `prova.toml` suite's command run without prova, naming the prova command to use |
+| a `prova guard` PreToolUse hook in `.claude/settings.json` (merged; other settings kept) | Claude Code: before each Bash call, blocks prova output piped into other commands or sent to a file or `/dev/null`, reads of `prova.db`, and a `prova.toml` suite's command run without prova, naming the prova command to use |
 
 It creates none of those instruction files, so it never hides `AGENTS.md`
 from another harness, and it writes no MCP configuration (the skills drive

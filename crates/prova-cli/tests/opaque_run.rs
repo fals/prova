@@ -1221,7 +1221,7 @@ fn tests_run_through_a_container_client_get_no_size() {
         "{v}"
     );
     // Its CPU is spent in the container: no "used no CPU" warning.
-    assert_eq!(v["verified"], true, "{v}");
+    assert!(v.get("warnings").is_none(), "{v}");
     let ev = stdout(&prova(&d, &["events", "last"]));
     assert!(
         !ev.contains("\"run_size\"") && !ev.contains("\"test_size\""),

@@ -2,7 +2,7 @@
 
 Contents: [Failure history](#failure-history) ·
 [Flaky tests](#flaky-tests) · [Run state](#run-state) ·
-[Unverified passes](#unverified-passes) · [Failed runs](#failed-runs) ·
+[Passes with warnings and notes](#passes-with-warnings-and-notes) · [Failed runs](#failed-runs) ·
 [Notes and counts](#notes-and-counts)
 
 ## Failure history
@@ -30,7 +30,7 @@ Contents: [Failure history](#failure-history) ·
   evidence: a failure that only one way of running the tests produces is a
   real failure there, not flakiness.
 - `failed, then passed on a retry`: the run passes (a test's last attempt
-  decides) but unverified: the test is flaky.
+  decides) with a warning: the test is flaky.
 - `failing now: more failures in a row than its flakiness explains`: a
   test once flaky that has failed too many times in a row for its usual
   failure rate (3 for a rare flake, about 7 for a coin flip). Treat it as a
@@ -42,7 +42,7 @@ Contents: [Failure history](#failure-history) ·
   two failures; find which one matters.
 - `warning: N known flaky test(s) did not run: ...`: the command left a
   known flaky test out (an exclude filter, a narrower suite). That is not a
-  pass of it, and the run is unverified. To mark a known flaky test in the
+  pass of it, and the run carries the warning. To mark a known flaky test in the
   open instead, `prova quarantine add <test> --reason "..."` (expires in 14
   days, `--days N` up to 90): it still runs and keeps its history, and every
   summary lists it as `quarantined: <test> <result> (<reason>; expires in
@@ -53,7 +53,7 @@ Contents: [Failure history](#failure-history) ·
   failing test is quarantined the run says `every failing test is
   quarantined: <test>` and nothing more, since what did not run or ran out
   of sight prints nothing. A quarantined test that passes is still a known
-  flaky test passing (an unverified pass), and one left out of the command
+  flaky test passing (a pass with a warning), and one left out of the command
   is still warned about. What it does change: `--until first-failure` does
   not stop for a failure already known. `prova quarantine list` and `remove`
   manage it. When tests of several places share a name (two crates'
@@ -97,30 +97,46 @@ Contents: [Failure history](#failure-history) ·
   declared size stalls after 20 s of no activity, and a test with no history
   is slow after 20 s: a hang is named within the first 30 s wait.
 
-## Unverified passes
+## Passes with warnings and notes
 
-`PASSED (unverified: ...)` with `warning:` lines: the command succeeded but
-proved little. The warnings name the reason:
+`PASSED` is exit 0 and nothing else (ADR 0041): the exit code is the
+verdict, and nothing prova reads in the output changes it. A pass can still
+carry two kinds of lines under it.
 
-- no test was observed, or every test was skipped;
+`note:` lines say what prova could not see or what looks wrong, and never
+change the verdict:
+
+- no test was observed (the verdict rests on the exit code only);
+- failing tests were reported (in the output, or in a result file, named)
+  while the command exited 0: likely a pipe without pipefail inside a
+  script, `|| true`, make's `-` prefix or `; exit 0` around the runner;
+  call the runner directly in `prova.toml` (`prova adopt` proposes a
+  `direct` suite behind a wrapper);
+- the selection matched nothing (`that test did not run`);
+- a process the command started was still running when it exited;
+- every test seen passed while the command failed (the failure is outside
+  the tests: a build step, a lint, a coverage gate);
+- a result file is incomplete (cut short, or its header counts more tests
+  than it holds).
+
+`warning:` lines are about the tests' history; the exit is unchanged:
+
 - tests from the last passing run did not run or were skipped (`#[ignore]`,
   `@Disabled`, `skip`);
-- a test reports (or always took) longer than the whole run;
-- the results equal an earlier run's to the millisecond (stale files);
-- the command used no CPU at all (results printed, not run);
-- another run in the same directory may have written the result files;
-- the output shows a crash outside any test;
-- a test passed only on a retry.
+- a known flaky test passed, or did not run;
+- a test passed only on a retry;
+- results that are no evidence about the tests: a test reports (or always
+  took) longer than the whole run, the results equal an earlier run's to
+  the millisecond (stale files), the command used no CPU at all (printed,
+  not run), another run in the same directory may have written the result
+  files.
 
-A warning that ends with "no evidence about the tests" (impossible or
-identical durations, no CPU, shared result files, replayed output) keeps
-the run out of every test's history.
+A warning that ends with "no evidence about the tests" keeps the run out of
+every test's history.
 
-`prova status` lists an unverified run as `passed?` (runs recorded before
-quarantines stopped passing runs show `passed*` for a pass with quarantined
-failures set aside). In `--json`,
-`verified` is `true` only for a clean pass. Do not report "tests pass" on
-an unverified run; read the warnings and make the suite run its tests.
+`prova status` lists every pass as `passed`. Read the warnings and notes before
+reporting "tests pass"; for a suite that shows no test, make it show its
+tests.
 
 `prova forget <run> --reason "..."` takes a run whose results were not real
 out of every test's history (and the flaky labels it caused). A run that

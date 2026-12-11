@@ -560,7 +560,8 @@ fn csharp() {
 
 /// ADR 0038 section 2 with the real tool: `dotnet test` starts build servers
 /// and test hosts that outlive it; a passing run must not be called
-/// unverified because of them (they let go of the output).
+/// given a note about a process left running because of them (they let go
+/// of the output).
 #[test]
 #[ignore = "large: needs docker and NuGet access"]
 fn csharp_pass_is_verified_despite_dotnet_helper_processes() {
@@ -577,12 +578,12 @@ fn csharp_pass_is_verified_despite_dotnet_helper_processes() {
     );
     let s = json_last_line(&o);
     assert_eq!(s["outcome"], "passed", "{s}");
-    // Plain `dotnet test` output names no test, so the pass is unverified
-    // for that reason; what matters here is that dotnet's helper processes
-    // (build server, node reuse) are not taken for one holding the output.
+    // Plain `dotnet test` output names no test, so the run says so in a
+    // note; what matters here is that dotnet's helper processes (build
+    // server, node reuse) are not taken for one holding the output.
+    let said = format!("{} {}", s["warnings"], s["notes"]);
     assert!(
-        !s["warnings"].to_string().contains("holding the output")
-            && !s["warnings"].to_string().contains("still holds the output"),
+        !said.contains("holding the output") && !said.contains("still holds the output"),
         "{s}"
     );
 }

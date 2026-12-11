@@ -100,7 +100,7 @@ fn a_missing_go_subtest_is_not_a_pass_because_its_parent_ran() {
     );
     let o = prova(&d, &["run", "go", "--select", "TestTable/x"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
 }
 
@@ -118,7 +118,7 @@ fn verify_says_the_selected_test_failed() {
     );
     let o = prova(&d, &["adopt", "--verify", "t", "--filter", "divides"]);
     let out = text(&o);
-    assert!(out.starts_with("VERIFIED"), "{out}");
+    assert!(out.starts_with("SELECT OK"), "{out}");
     assert!(
         out.contains("failed") && out.contains("calc::divides"),
         "{out}"
@@ -202,7 +202,7 @@ OUT\n",
     suite(&d, "py", "./pytest -v -rfE -k {filter}");
     let o = prova(&d, &["run", "py", "--select", "tests/test_api.py"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
 }
 
@@ -226,7 +226,7 @@ fn an_xunit_display_name_does_not_turn_the_selection_check_off() {
     );
     let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.Adds"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
     // The display-named test itself is selected by its method.
     let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.AddsPretty"]);
@@ -253,7 +253,7 @@ fn an_xunit_display_name_is_not_read_as_a_class() {
     );
     let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.Muls"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
     let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.MulsV2"]);
     let out = text(&o);
@@ -283,7 +283,14 @@ fn an_xunit_display_named_theory_case_is_selected_by_its_method() {
     ] {
         let o = prova(&d, &["run", "d", "--select", sel]);
         let out = text(&o);
-        assert_eq!(o.status.code(), Some(code), "{sel}: {out}");
+        // ADR 0041: a selection that ran no such test is a note; the exit
+        // code (0) stays the verdict. `code` 1 marks the unselected ones.
+        assert_eq!(o.status.code(), Some(0), "{sel}: {out}");
+        assert_eq!(
+            out.contains("that test did not run"),
+            code == 1,
+            "{sel}: {out}"
+        );
     }
 }
 
@@ -306,7 +313,7 @@ fn a_display_name_taken_from_another_test_does_not_pass_its_selection() {
     );
     let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.Target"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
     let o = prova(&d, &["run", "d", "--select", "Calc3.Tests.TargetMore"]);
     let out = text(&o);
@@ -339,7 +346,14 @@ fn display_named_cases_beside_the_console_are_checked_by_their_method() {
     ] {
         let o = prova(&d, &["run", "d", "--select", sel]);
         let out = text(&o);
-        assert_eq!(o.status.code(), Some(code), "{sel}: {out}");
+        // ADR 0041: a selection that ran no such test is a note; the exit
+        // code (0) stays the verdict. `code` 1 marks the unselected ones.
+        assert_eq!(o.status.code(), Some(0), "{sel}: {out}");
+        assert_eq!(
+            out.contains("that test did not run"),
+            code == 1,
+            "{sel}: {out}"
+        );
     }
 }
 
@@ -367,7 +381,14 @@ fn an_nunit_case_is_checked_by_its_method_and_arguments() {
     ] {
         let o = prova(&d, &["run", "d", "--select", sel]);
         let out = text(&o);
-        assert_eq!(o.status.code(), Some(code), "{sel}: {out}");
+        // ADR 0041: a selection that ran no such test is a note; the exit
+        // code (0) stays the verdict. `code` 1 marks the unselected ones.
+        assert_eq!(o.status.code(), Some(0), "{sel}: {out}");
+        assert_eq!(
+            out.contains("that test did not run"),
+            code == 1,
+            "{sel}: {out}"
+        );
     }
 }
 
@@ -439,7 +460,7 @@ fn a_java_class_beside_a_trx_file_is_checked_by_its_own_results() {
     for sel in ["calc.CalcTestGone", "Calc3.Tests.Adds"] {
         let o = prova(&d, &["run", "w", "--select", sel]);
         let out = text(&o);
-        assert_eq!(o.status.code(), Some(1), "{sel}: {out}");
+        assert_eq!(o.status.code(), Some(0), "{sel}: {out}");
         assert!(out.contains("that test did not run"), "{sel}: {out}");
     }
 }
@@ -484,7 +505,7 @@ fn a_skipped_pytest_class_beside_a_trx_file_still_did_not_run() {
     );
     let o = prova(&d, &["run", "w", "--select", "tests.test_mix.TestK"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
 }
 
@@ -503,7 +524,7 @@ fn a_display_name_holding_colons_does_not_pass_a_skipped_test() {
         script_beside(&d, "xunit-displayname-colon.trx", more);
         let o = prova(&d, &["run", "w", "--select", "Mix.T.Add"]);
         let out = text(&o);
-        assert_eq!(o.status.code(), Some(1), "{more}: {out}");
+        assert_eq!(o.status.code(), Some(0), "{more}: {out}");
         assert!(out.contains("that test did not run"), "{more}: {out}");
     }
 }
@@ -518,7 +539,7 @@ fn a_display_name_holding_colons_is_no_other_frameworks_test() {
     script_beside(&d, "xunit-displayname-colon-only.trx", "");
     let o = prova(&d, &["run", "w", "--select", "Mix.T.Add"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
 }
 
@@ -559,7 +580,7 @@ fn a_java_class_run_by_its_nested_class_beside_a_trx_file_ran() {
     assert_eq!(o.status.code(), Some(0), "{out}");
     let o = prova(&d, &["run", "w", "--select", "calc.OnlyNestedTest.outer"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("that test did not run"), "{out}");
 }
 
@@ -580,7 +601,7 @@ fn a_dotnet_method_named_js_is_no_javascript_file() {
         script_beside(&d, trx, "");
         let o = prova(&d, &["run", "w", "--select", sel]);
         let out = text(&o);
-        assert_eq!(o.status.code(), Some(1), "{sel}: {out}");
+        assert_eq!(o.status.code(), Some(0), "{sel}: {out}");
         assert!(out.contains("that test did not run"), "{sel}: {out}");
     }
 }

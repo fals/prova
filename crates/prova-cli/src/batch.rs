@@ -206,7 +206,7 @@ fn peek(store: &Store, id: &str) -> Result<Summary> {
     Ok(s)
 }
 
-/// A pass that needs no reading: verified, nothing set aside.
+/// A pass with nothing to read: no warning, no known flaky test passed.
 fn clean_pass(s: &Summary) -> bool {
     s.reason == WaitReason::Done
         && s.status == Status::Finished
@@ -381,17 +381,17 @@ fn print_batch(id: &str, mode: UntilArg, rows: &[Row], stopper: Option<usize>, c
     let n = rows.len();
     let ran: Vec<&Summary> = rows.iter().filter_map(|(_, _, s)| s.as_ref()).collect();
     // A suite that has not ended did not fail, and a pass that needs reading
-    // (no test seen, a warning) is still a pass: the headline says which is which.
+    // (a warning) is still a pass: the exit code is the verdict (ADR 0041).
     let ended: Vec<&&Summary> = ran.iter().filter(|s| s.status.is_terminal()).collect();
     let bad = ended
         .iter()
         .filter(|s| s.outcome != Some(Outcome::Passed))
         .count();
-    let unverified = ended
+    let warned = ended
         .iter()
         .filter(|s| s.outcome == Some(Outcome::Passed) && !clean_pass(s))
         .count();
-    let clean = ended.len() - bad - unverified;
+    let clean = ended.len() - bad - warned;
     let running = ran.iter().filter(|s| !s.status.is_terminal()).count();
     let waiting = ran
         .iter()
@@ -418,11 +418,11 @@ fn print_batch(id: &str, mode: UntilArg, rows: &[Row], stopper: Option<usize>, c
     }
     // Said beside something that did not finish or fail, so the reader can
     // tell the suites that are fine from the ones that are not.
-    if clean > 0 && (bad > 0 || unverified > 0 || running > 0) {
+    if clean > 0 && (bad > 0 || warned > 0 || running > 0) {
         parts.push(format!("{clean} passed"));
     }
-    if unverified > 0 {
-        parts.push(format!("{unverified} passed unverified"));
+    if warned > 0 {
+        parts.push(format!("{warned} passed with warnings"));
     }
     if running > 0 {
         parts.push(if waiting == running {

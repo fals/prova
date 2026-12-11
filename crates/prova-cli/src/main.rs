@@ -1188,6 +1188,13 @@ fn protocol_from(
 ) -> Result<experiment::Protocol> {
     let specs = spec_files(&a.specs, root)?;
     let guardrails = parse_guardrails(&a.guardrails)?;
+    if let Some(g) = guardrails.iter().find(|g| g.metric == a.metric) {
+        return Err(UsageError(format!(
+            "guardrail {} is the primary metric: a guardrail is another metric that must not get worse; the primary is what the experiment tries to improve",
+            g.metric
+        ))
+        .into());
+    }
     Ok(experiment::Protocol {
         metric: a.metric.clone(),
         unit: a.unit.clone(),
@@ -1534,14 +1541,12 @@ fn guard() -> Result<u8> {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
     let root = config::find_root(&cwd);
-    let suites: Vec<(String, guard::Key)> = config::load(&root)
-        .map(|c| {
-            c.suite
-                .iter()
-                .map(|(name, s)| (name.clone(), guard::suite_key(&s.run)))
-                .collect()
-        })
-        .unwrap_or_default();
+    // The suites' commands as written, not as validated: a prova.toml prova
+    // would refuse must not switch the guard off.
+    let suites: Vec<(String, guard::Key)> = config::suite_commands_unchecked(&root)
+        .into_iter()
+        .map(|(name, run)| (name, guard::suite_key(&run)))
+        .collect();
     match guard::check_in(
         command,
         &suites,
@@ -1786,52 +1791,6 @@ fn run_to_end(store: &Store, req: &NewRunRequest) -> Result<Summary> {
     }
 }
 
-/// A suite whose earlier run saw no test (opaque, exit 0): its verdict is the
-/// exit code alone. When that run ended on a success line, propose it as the
-/// suite's `pass` pattern; else say a pattern can be declared (ADR 0040 §5).
-fn propose_declared_verdicts(store: &Store, p: &mut prova_adapters::adopt::Proposal) {
-    let Ok(runs) = store.recent_runs(300) else {
-        return;
-    };
-    for suite in p.suites.clone() {
-        let earlier = runs.iter().find(|r| {
-            r.status == Status::Finished
-                && r.outcome == Some(Outcome::Passed)
-                && r.level == prova_core::model::Level::Opaque
-                && r.exit_code == Some(0)
-                && (r.spec["command"]["shell"].as_str() == Some(suite.run.as_str())
-                    || r.spec["command"]["argv"].as_array().is_some_and(|a| {
-                        a.iter()
-                            .filter_map(|w| w.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            == suite.run
-                    }))
-        });
-        let Some(run) = earlier else { continue };
-        // Failure text anywhere in the kept output means the last line may
-        // print whatever happened before it: nothing is proposed.
-        let tail = engine::output_tail(store, &run.id, 40);
-        let failed_before = tail
-            .iter()
-            .any(|l| prova_adapters::adopt::has_failure_word(l));
-        let last = tail.last().cloned();
-        match last
-            .as_deref()
-            .filter(|_| !failed_before)
-            .and_then(prova_adapters::adopt::success_pattern)
-        {
-            Some(pattern) => {
-                p.pass.insert(suite.name.clone(), pattern);
-            }
-            None => p.notes.push(format!(
-                "suite {}: an earlier run saw no test, so its verdict is the exit code only; if the command prints a success line, declare it with `pass = \"<regex>\"` (and `fail = \"<regex>\"` for a failure line)",
-                suite.name
-            )),
-        }
-    }
-}
-
 /// The wrapper this project's earlier runs put in front of the test command
 /// (`./dev`, `./dev "dotnet test"`, `nix develop -c`): the most frequent
 /// over the recent runs, argv or a suite's shell command, the newest first
@@ -2022,9 +1981,13 @@ fn adopt(write: bool, verify: Option<String>, filter: Option<String>, json: bool
         // The framework's own "nothing matched" beats a level diagnosis: an
         // opaque run with that message means the filter's syntax is wrong
         // for the framework, not the level (round 8: surefire with -q).
+        // A pass carries no output tail (ADR 0041: the exit code decides, and
+        // a verifying run that passed has none): read it from the store.
+        let kept_tail = engine::output_tail(&store, &s.run, 40);
         let lines: Vec<&String> = s
             .output_tail
             .iter()
+            .chain(kept_tail.iter())
             .chain(s.notes.iter())
             .chain(s.detail.iter())
             .collect();
@@ -2143,12 +2106,12 @@ fn adopt(write: bool, verify: Option<String>, filter: Option<String>, json: bool
         if json {
             println!(
                 "{}",
-                serde_json::json!({ "run": s.run, "verified": ok, "reason": why, "tests": tests })
+                serde_json::json!({ "run": s.run, "select_checked": ok, "reason": why, "tests": tests })
             );
         } else {
             println!(
                 "{} run {}: {why}",
-                if ok { "VERIFIED" } else { "NOT VERIFIED" },
+                if ok { "SELECT OK" } else { "SELECT NOT OK" },
                 s.run
             );
         }
@@ -2158,7 +2121,6 @@ fn adopt(write: bool, verify: Option<String>, filter: Option<String>, json: bool
     if let Some(wrapper) = earlier_wrapper(&store, &root) {
         prova_adapters::adopt::apply_wrapper_form(&mut p, &wrapper);
     }
-    propose_declared_verdicts(&store, &mut p);
     let toml = prova_adapters::adopt::to_toml(&p);
     if json {
         println!("{}", serde_json::json!({ "proposal": p, "toml": toml }));
@@ -2443,6 +2405,32 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
             verbose,
             json,
         } => {
+            // Every name must be an experiment, and each one that is not is
+            // said at once (a usage mistake, exit 2), with what a comparison
+            // id is for when that is what was typed.
+            let missing: Vec<String> = name
+                .iter()
+                .filter(|n| experiment::get(&store, n).is_err())
+                .map(|n| {
+                    let owner: Option<String> = store
+                        .conn()
+                        .query_row(
+                            "SELECT experiment FROM comparisons WHERE id = ?1",
+                            [n],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    match owner {
+                        Some(e) => {
+                            format!("{n} is a comparison id; prova exp status {e} --comparison {n}")
+                        }
+                        None => format!("no experiment named {n:?}; `prova exp list` shows them"),
+                    }
+                })
+                .collect();
+            if !missing.is_empty() {
+                return Err(UsageError(missing.join("\n")).into());
+            }
             if let [one] = name.as_slice() {
                 let r = experiment::report_at(&store, one, comparison.as_deref())?;
                 render::experiment(&r, json, verbose);
@@ -2734,8 +2722,20 @@ fn guessed_command(e: &clap::Error) -> Option<String> {
     let Some(ContextValue::String(guess)) = e.get(ContextKind::InvalidSubcommand) else {
         return None;
     };
-    // Only at the top level: `prova exp show` is not `prova show`.
-    if std::env::args().nth(1).as_deref() != Some(guess.as_str()) {
+    // `prova exp show` and `prova exp compare` are not `prova show`: they
+    // get the experiment command.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("exp")
+        && args.get(2).map(String::as_str) == Some(guess.as_str())
+    {
+        return matches!(guess.as_str(), "show" | "compare" | "info" | "results").then(|| {
+            format!(
+                "`prova exp {guess}` is not a command: an experiment's verdict, metrics and decisions are `prova exp status NAME`"
+            )
+        });
+    }
+    // Otherwise only at the top level.
+    if args.get(1).map(String::as_str) != Some(guess.as_str()) {
         return None;
     }
     let use_instead = match guess.as_str() {
@@ -2744,8 +2744,15 @@ fn guessed_command(e: &clap::Error) -> Option<String> {
         }
         "runs" => "the recent runs are `prova status`",
         "list" => "recent runs are `prova status`; experiments are `prova exp list`",
-        "log" => {
-            "a run's output is `prova output [RUN]`; an experiment's logs are `prova exp log NAME`"
+        "log" | "logs" => {
+            "a run's output is `prova output <run>`; an experiment's logs are `prova exp log NAME`"
+        }
+        "results" => "a run's result is `prova status <run>`; the recent runs are `prova status`",
+        "rerun" => {
+            "run one test again with `prova run <suite> --select <test>`; the whole suite is `prova run <suite>`"
+        }
+        "test" => {
+            "run a suite with `prova run <suite>` (several: `prova run a b c`); any command: `prova run -- <command>`"
         }
         "compare" => {
             "two runs, test by test, are `prova diff BASE HEAD`; an experiment's comparison is `prova exp status NAME`"
@@ -3435,8 +3442,6 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                     inject: Vec::new(),
                     keep_output: false,
                     expect_tests: None,
-                    pass: None,
-                    fail: None,
                 };
                 (config::implicit_suite(&command, &rel), spec, cwd)
             } else {
@@ -3624,7 +3629,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                     out.push(serde_json::json!({ "repo": k, "runs": runs }));
                 } else if !runs.is_empty() {
                     println!("== {}  ({})", k.name, k.workspace);
-                    render::runs(&runs, &engine::unverified_runs(&store, &runs)?, false);
+                    render::runs(&runs, false);
                 }
             }
             if json {
@@ -3672,7 +3677,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                         runs = load(&store)?;
                     }
                     if json {
-                        render::runs(&runs, &engine::unverified_runs(&store, &runs)?, true);
+                        render::runs(&runs, true);
                     } else if repo {
                         println!("runs of every worktree of this repository");
                         let mut groups: Vec<(String, Vec<prova_core::store::RunRow>)> = Vec::new();
@@ -3688,7 +3693,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                         }
                         for (at, rows) in groups {
                             println!("== {at}");
-                            render::runs(&rows, &engine::unverified_runs(&store, &rows)?, false);
+                            render::runs(&rows, false);
                         }
                     } else {
                         println!(
@@ -3699,7 +3704,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                                 "none yet: start one with `prova run <suite>` or `prova run -- <your test command>`"
                             );
                         } else {
-                            render::runs(&runs, &engine::unverified_runs(&store, &runs)?, false);
+                            render::runs(&runs, false);
                         }
                     }
                     Ok(exit::PASSED)
@@ -4176,8 +4181,8 @@ fn repeat_runs(
     // Tests skipped whenever they appeared.
     let mut skipped_in: std::collections::BTreeMap<String, u32> = Default::default();
     let mut quarantined = std::collections::BTreeSet::new();
-    let (mut quiet, mut unverified) = (0u32, Vec::<String>::new());
-    let mut unverified_why: Option<String> = None;
+    let (mut quiet, mut warned) = (0u32, Vec::<String>::new());
+    let mut warned_why: Option<String> = None;
     let mut failed_why: Option<String> = None;
     // Runs in which each test had a result.
     let mut seen_in: std::collections::BTreeMap<String, u32> = Default::default();
@@ -4226,17 +4231,17 @@ fn repeat_runs(
             !s.flaky_passed.iter().any(|t| before.contains(t))
         };
         if s.outcome == Some(Outcome::Passed)
-            && (!s.warnings.is_empty() || s.verified == Some(false))
+            && (!s.warnings.is_empty() || !s.flaky_passed.is_empty())
             && !flaky_only
         {
             // The reason itself, not a generic one (round 16: "e.g. cached
             // results" for a known flaky test's pass).
-            unverified_why.get_or_insert_with(|| {
+            warned_why.get_or_insert_with(|| {
                 s.warnings.first().cloned().unwrap_or_else(|| {
                     format!("known flaky test(s) passed: {}", s.flaky_passed.join(", "))
                 })
             });
-            unverified.push(id.clone());
+            warned.push(id.clone());
         }
         // A result re-keyed under another name (a Go test once its package
         // is known) counts under that name only (round 15: tallied twice).
@@ -4387,7 +4392,7 @@ fn repeat_runs(
             .collect();
         if !skipped_every.is_empty() {
             println!(
-                "  {} test(s) skipped in every run, so never verified: {}",
+                "  {} test(s) skipped in every run, so never ran: {}",
                 skipped_every.len(),
                 skipped_every
                     .iter()
@@ -4405,12 +4410,12 @@ fn repeat_runs(
                 "  {quiet} of {done} run(s) showed only some tests one by one (quiet output): passes there were not seen"
             );
         }
-        if !unverified.is_empty() {
+        if !warned.is_empty() {
             println!(
-                "  {} of {done} pass(es) verified little: {} (e.g. {})",
-                unverified.len(),
-                unverified.join(", "),
-                render::clean(unverified_why.as_deref().unwrap_or("see each run's status"))
+                "  {} of {done} pass(es) carried warnings: {} (e.g. {})",
+                warned.len(),
+                warned.join(", "),
+                render::clean(warned_why.as_deref().unwrap_or("see each run's status"))
             );
         }
         if failed_otherwise > 0 {
@@ -4427,7 +4432,7 @@ fn repeat_runs(
             && failed_otherwise == 0
             && skipped_every.is_empty()
             && quiet == 0
-            && unverified.is_empty()
+            && warned.is_empty()
         {
             println!("  every test passed every time");
         } else if mixed.is_empty() && always.is_empty() {
@@ -4626,8 +4631,11 @@ fn attached(store: &Store, id: &str, json: bool) -> Result<(u8, bool)> {
 fn exit_code(s: &Summary) -> u8 {
     match s.reason {
         WaitReason::Running => exit::RUNNING,
-        WaitReason::Stall | WaitReason::Slow => exit::STALLED_OR_KILLED,
-        WaitReason::Failure => exit::FAILED,
+        // The run is still going (ADR 0041: 5); the block shows the failure
+        // or the slow test, and `next:` is the wait command. A stall is
+        // prova's own liveness check on process activity (ADR 0040): 3.
+        WaitReason::Failure | WaitReason::Slow => exit::RUNNING,
+        WaitReason::Stall => exit::STALLED_OR_KILLED,
         WaitReason::Done => match (s.outcome, s.status) {
             (Some(Outcome::Passed), _) => exit::PASSED,
             (Some(Outcome::Failed), _) => exit::FAILED,

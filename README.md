@@ -140,8 +140,8 @@ prova history <t>                 new failure, pre-existing, or flaky?
 prova exp ...                     any "is it better?" claim, gated by the spec
 ```
 
-- **Exit codes:** 0 passed, 1 test failure, 2 usage, 3 stall/slow/killed,
-  4 infrastructure, 5 still running.
+- **Exit codes:** 0 passed, 1 test failure, 2 usage, 3 stall/killed,
+  4 infrastructure, 5 still running (also while a first failure or slow test is shown).
 - **JSON:** `run`, `wait`, `status`, `output`, `history`, `flaky`, `diff`,
   `sizes`, `adopt` and the `exp` reports take `--json`; events are JSON Lines
   with a [schema](schemas/event.v1.json).

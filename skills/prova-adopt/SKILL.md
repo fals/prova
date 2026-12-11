@@ -68,54 +68,127 @@ project's test scripts, Makefile or CI config to adopt prova.
    See the `prova-<language>` skill for the exact flag.
 
    When no recipe fits and the command is not a test framework at all (a
-   QEMU boot, a smoke script, a build that prints its own verdict), the
-   suite can declare its verdict instead; see the next step.
+   QEMU boot, a smoke script, a build that prints its own verdict), make
+   its exit code say the verdict; see the next step.
 
-5. A suite whose run sees no test (`PASSED (unverified: verdict from exit
-   code only, no test seen)`) can say what passing looks like. When the
-   command prints its own success line, declare it in `prova.toml`:
+5. The exit code is the verdict (ADR 0041): a run passes when the command
+   exits 0 and fails on any other exit, and nothing prova reads in the
+   output changes that. So the whole chain from `prova.toml` down to the
+   test runner must keep the runner's exit code. `prova adopt` does not read
+   your scripts for this: you do. When a proposed suite reaches the runner
+   through `make`, a script, `npm`/`yarn`/`pnpm` or any wrapper, adopt also
+   proposes a suite named `direct` that calls the detected runner itself,
+   with the line "a wrapper can hide the runner's exit code (a pipe, `||
+   true`, make `-`); this suite calls the runner directly". It claims
+   nothing about the wrapper; you find out.
+
+   Read the chain, one level at a time, and stop at the runner (`go test`,
+   `cargo nextest`, `pytest`, `vitest`, `mvn test`, `dotnet test`):
+
+   1. `prova.toml` `run`: a pipe here is safe (prova adds `pipefail`).
+   2. If it calls `make <target>`: read the recipe lines of that target,
+      the targets it depends on, `$(MAKE) t` and `make -C dir t`, and the
+      `SHELL`, `.SHELLFLAGS` and `.IGNORE` lines of the Makefile.
+   3. If it calls `npm test`, `yarn test` or `pnpm test`: read the
+      `pretest`, `test` and `posttest` scripts in `package.json`.
+   4. If it calls a script (`./test.sh`, `scripts/ci.sh`): read the script,
+      including what it sources and calls.
+   5. At each line that runs the runner, or that the runner's exit passes
+      through, check the list below.
+
+   Swallows the exit (fix, or bypass with `direct`):
+
+   | Shape | Example | Fix |
+   |---|---|---|
+   | pipe without pipefail | `go test ./... \| tee out.txt` | `set -o pipefail` in the script, or `SHELL := /bin/bash` and `.SHELLFLAGS := -o pipefail -c` in the Makefile, or call the runner directly |
+   | `\|\| true`, `\|\| :`, `\|\| echo ...` | `pytest \|\| true` | drop it, or run the runner directly |
+   | `; true`, `; exit 0` | `go test ./... ; exit 0` | drop it |
+   | make `-` prefix | `-go test ./...` | drop the `-` |
+   | `make -i` or `-i` | `$(MAKE) -i test` | drop the flag |
+   | `make -k` | `$(MAKE) -k test` | drop the flag |
+   | `.IGNORE` with no target (every line) | `.IGNORE:` | remove it |
+   | `.IGNORE: target` (that target's lines) | `.IGNORE: test` | remove the target from it |
+   | `if` without a failing else | `if go test ./...; then echo ok; fi` | `else exit 1`, or `go test ./... \|\| exit 1` |
+
+   Fine, leave it:
+
+   - `exit $${PIPESTATUS[0]}` (or `${PIPESTATUS[0]}` in a script) after the
+     pipe: the runner's own exit is kept;
+   - `set -o pipefail` (script) or `.SHELLFLAGS := -o pipefail -c` with a
+     bash `SHELL` (Makefile) before the pipe;
+   - a step that is not the runner: `rm -f log || true`, `mkdir -p out || true`,
+     `go vet ./... || true` (a lint is not the tests; just do not count it as
+     one);
+   - `set -e` at the top of a script with the runner as a plain line.
+
+   Worked examples:
+
+   ```make
+   test:
+   	go vet ./...
+   	go test ./... | tee test.out     # swallows: tee's exit is the recipe's
+   ```
+
+   Fix: `go test ./... | tee test.out; exit $${PIPESTATUS[0]}`, or run
+   `direct` (`go test -json ...`). `go vet ./...` is another step: the
+   direct suite is the runner, never the vet.
+
+   ```make
+   test:
+   	-pytest tests/                   # swallows: make ignores the failure
+   ```
+
+   ```make
+   .IGNORE:                           # swallows every recipe line
+   test:
+   	cargo test
+   ```
+
+   ```sh
+   #!/bin/sh
+   set -o pipefail
+   npm run build || true              # fine: not the runner
+   vitest run | tee out.log           # fine: pipefail keeps vitest's exit
+   ```
+
+   Suggest edits to the user's scripts only as suggestions the user makes:
+   say the file, the line and the one-line change. Never edit them to
+   adopt prova (0013). The usual answer is to run the `direct` suite, or to
+   write that call into `prova.toml` yourself.
+
+   The live signal that something swallowed an exit is a run note: `N
+   failing test(s) were reported in the output (or in a result file (<path>)),
+   but the command exited 0, so the run passed`. If you see it after
+   adopting, a pipe or `|| true` is still in the chain: go back to the
+   checklist, or switch the suite to `direct`.
+
+   prova runs a suite's own command string with `pipefail` (`bash -o
+   pipefail -c`, or `sh` with `set -o pipefail` when that shell takes it),
+   so a pipe written in `prova.toml` is honest; a pipe inside a script or
+   a recipe is not reached. Without bash or a pipefail shell the run says
+   `pipes in this command can hide a failing exit: install bash or remove
+   the pipe`.
+
+   A script that prints its own verdict (a QEMU boot, a smoke script) and
+   exits 0 after a failed step: make the suite command check the line, so
+   the exit says it:
 
    ```toml
    [suite.boot-qwen]
-   run = "scripts/boot-qwen.sh"
-   pass = "^boot-qwen: ok$"          # the run passes only if a line matches
-   fail = "kernel panic|BUG:"        # any match fails the run, even at exit 0
+   run = "scripts/boot-qwen.sh | grep -q '^boot-qwen: ok$'"
    ```
 
-   Both are Rust `regex` patterns, matched line by line against the run's
-   whole output (stdout and stderr, colour removed), not only the part
-   prova keeps. Declare `pass` when exit 0 alone proves too little (a script
-   that exits 0 after a failed step); declare `fail` for a known failure
-   line. A `fail` match wins over `pass`, a non-zero exit still fails, and a
-   pass line never excuses a failing test. Always anchor (`^...$`) and pick
-   a line only a success prints: any line from any process counts (a debug
-   `echo`, `set -x`, a `cat` of expected output), so `Done` or `ok` that
-   also prints after a failed step proves nothing. A pattern that matches
-   an empty line (`""`, `.*`) is refused. `prova adopt` never writes `pass`
-   live: when an earlier run of the command (`prova run -- <command>`)
-   saw no test and ended on a success line, it proposes it commented out
-   (`# pass = '...'`); confirm the line appears only on success, then
-   remove the `#`. It proposes nothing for a generic word (`done`, `ok`),
-   a last line that does not read as success, or output with failure
-   words, and says a pattern can be declared. A bad regex is a usage error (exit 2) that
-   names the suite. Do not declare a pattern for a suite prova already sees
-   at a higher level: its tests are the evidence.
+   `grep -q` exits 1 when no line matches, and `pipefail` keeps a failing
+   script's own exit. The old `pass = ` and `fail = ` keys are gone: a
+   `prova.toml` that still has them is a usage error (exit 2) that names
+   the key. Pick a line only a success prints: any line from any process
+   counts (a debug `echo`, `set -x`).
 
-   With `pass` declared, a run that prints the line:
-
-   ```
-   run efc50410  suite boot-qwen  `scripts/boot-qwen.sh`
-   PASSED  51ms  exit 0  level opaque (run outcome only)  code nogit
-   note: pass pattern matched: "boot-qwen: ok"
-   next: done
-   ```
-
-   and one that does not (the log was long; prova still read all of it):
-
-   ```
-   FAILED  36ms  exit 0  level opaque (run outcome only)  code nogit
-   detail: pass pattern not seen: no line of the output matched "^boot-qwen: ok$"
-   ```
+   What prova does read in the output is detail and notes: per-test
+   results, the first failure live, `note:` lines such as `no test was
+   seen`. A note never changes the verdict; act on it by fixing the chain
+   above. Do not declare anything for a suite prova already sees at a
+   higher level.
 
 6. `.prova/` must be in `.gitignore`: `prova init` (the command that
    installs these skills) adds it; otherwise add the line. `prova.toml`

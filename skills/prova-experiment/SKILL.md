@@ -242,6 +242,26 @@ experiment p95  no comparison yet  best=baseline
 next: prova exp candidate p95
 ```
 
+A short block keeps what a plain ACCEPT or REJECT would hide: every
+`caveat:` line, and the row of a guardrail that rejected or that did not
+show it held, so a verdict is never read without its warnings:
+
+```
+$ prova exp status speed p95
+experiment speed  ACCEPT  c1 vs baseline  (5 + 5 trials, target 5 per arm, max 10, took 2.8s)  comparison 1ec5c319  best=c1
+reason: wall_ms improved: estimate -79.3%, median 313.0 ms -> 64.89 ms (4.82x better) (CI [-80.1%, -78.8%], lower is better, p=0.0079; 0.0079 is the smallest p possible with 5 + 5 trials)
+  wall_ms: 313.0 ms -> 64.89 ms (-79.3%), p=0.0079
+  mem_kb: 100 -> 100 (+0.0%), p=0.4444
+caveat: no oracle or spec in the protocol: correctness was not checked, only speed
+caveat: guardrail mem_kb did not show it held: its change may be as bad as +100.0% (interval [+0.0%, +100.0%]); more trials narrow it
+next: it is the best now, but only its speed was checked: run the tests (or add an --oracle); ...
+```
+
+A name that is not an experiment exits 2 with every missing name said
+(and, for a comparison id, `prova exp status <its experiment> --comparison
+<id>`). A guardrail cannot be the primary metric. `exp show` and `exp
+compare` are not commands: `exp status` is.
+
 Finding your own experiments among many is `exp list` with a pattern (a
 case-insensitive part of the name); the hypothesis is shortened to one line
 there, whole in `--json`:

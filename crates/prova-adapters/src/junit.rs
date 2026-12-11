@@ -530,7 +530,7 @@ mod tests {
 
     /// Real Catch2 and doctest reports (README-assertion-counters.md): their
     /// `tests=` counts assertions, so a header above the test cases is not
-    /// a cut report and the pass is not made unverified.
+    /// a cut report and the pass keeps its place in history.
     #[test]
     fn real_assertion_counting_reports_are_not_called_incomplete() {
         for (name, cases) in [
@@ -564,7 +564,7 @@ mod tests {
     }
 
     /// Catch2 and doctest put the number of assertions in `tests=`: a
-    /// passing run must stay verified, while a header that counts more tests
+    /// passing run must stay clean, while a header that counts more tests
     /// than a plain JUnit file holds is still incomplete.
     #[test]
     fn header_counts_of_assertion_counting_generators_are_not_missing_tests() {

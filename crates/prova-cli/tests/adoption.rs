@@ -141,7 +141,7 @@ fn verify_accepts_an_anchored_filter() {
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.starts_with("VERIFIED"), "{out}");
+    assert!(out.starts_with("SELECT OK"), "{out}");
 }
 
 /// Round 7: Vitest `-t` reports the tests it did not select as skipped;
@@ -163,7 +163,7 @@ fn verify_ignores_tests_the_filter_skipped() {
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.starts_with("VERIFIED"), "{out}");
+    assert!(out.starts_with("SELECT OK"), "{out}");
 }
 
 /// Every major harness finds prova (researched 2026-11-24): skills in
@@ -371,7 +371,7 @@ fn verify_accepts_the_parent_of_a_selected_subtest() {
     .unwrap();
     let o = prova(&d, &["adopt", "--verify", "t", "--filter", "TestX/case"]);
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.starts_with("VERIFIED"), "{out}");
+    assert!(out.starts_with("SELECT OK"), "{out}");
 }
 
 /// Round 14: `init` said it "updated" an AGENTS.md it had just created.

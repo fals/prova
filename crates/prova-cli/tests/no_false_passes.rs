@@ -1,6 +1,8 @@
-//! Medium tests for ADR 0017: a pass needs evidence. Each case is a command
-//! printing what a real framework prints; real processes are needed because
-//! the verdict combines the exit code, the output and the store's history.
+//! Medium tests for what the output says beside the exit code. ADR 0017 made
+//! output change a verdict; ADR 0041 undid that: the exit code is the verdict
+//! and what the output says is a note or a warning in the run's block. Each
+//! case is a command printing what a real framework prints; real processes
+//! are needed because the notes combine the output and the store's history.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -41,41 +43,43 @@ fn run_sh(dir: &Path, script: &str) -> (Option<i32>, serde_json::Value) {
     (o.status.code(), serde_json::from_str(last).unwrap())
 }
 
-/// (case, script, expected outcome, expected exit, text the explanation contains)
+/// (case, script, expected outcome, expected exit, text the explanation
+/// contains). The outcome is the command's exit code's alone (ADR 0041);
+/// the text is in the run's detail or its notes.
 const CASES: &[(&str, &str, &str, i32, &str)] = &[
     (
         "libtest_zero",
         "echo 'running 0 tests'; echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out'",
-        "failed",
-        1,
+        "passed",
+        0,
         "counts 0 tests",
     ),
     (
         "go_no_test_files",
         "printf '?   \\texample.com/x\\t[no test files]\\n'",
-        "failed",
-        1,
+        "passed",
+        0,
         "no test ran",
     ),
     (
         "jest_no_tests",
         "echo 'No tests found, exiting with code 0'",
-        "failed",
-        1,
+        "passed",
+        0,
         "no test ran",
     ),
     (
         "maven_no_tests",
         "echo '[INFO] No tests to run.'; echo '[INFO] BUILD SUCCESS'",
-        "failed",
-        1,
+        "passed",
+        0,
         "no test ran",
     ),
     (
         "vstest_no_tests",
         "echo 'No test is available in /x.dll.'",
-        "failed",
-        1,
+        "passed",
+        0,
         "no test ran",
     ),
     (
@@ -88,16 +92,16 @@ const CASES: &[(&str, &str, &str, i32, &str)] = &[
     (
         "unfinished_test",
         "echo '=== RUN   TestA'",
-        "failed",
-        1,
+        "passed",
+        0,
         "did not finish",
     ),
     (
-        "summary_beats_exit",
+        "summary_disagrees_with_exit",
         "echo 'test a ... ok'; echo 'test result: FAILED. 1 passed; 3 failed'",
-        "failed",
-        1,
-        "reported 3 failed",
+        "passed",
+        0,
+        "3 failing test(s) were reported",
     ),
     (
         "not_found",
@@ -109,8 +113,8 @@ const CASES: &[(&str, &str, &str, i32, &str)] = &[
     (
         "jest_failed_suite_exit0",
         "printf '%s\\n' 'Test Suites: 1 failed, 1 passed, 2 total' 'Tests:       3 passed, 3 total'; exit 0",
-        "failed",
-        1,
+        "passed",
+        0,
         "failed test file",
     ),
     (
@@ -123,20 +127,20 @@ const CASES: &[(&str, &str, &str, i32, &str)] = &[
 ];
 
 #[test]
-fn contradicted_passes_fail_and_explain_themselves() {
+fn output_that_disagrees_with_the_exit_is_a_note_never_a_verdict() {
     for (name, script, outcome, exit, says) in CASES {
         let d = workspace(name);
         let (code, s) = run_sh(&d, script);
         assert_eq!(s["outcome"], *outcome, "{name}: {s}");
         assert_eq!(code, Some(*exit), "{name}: {s}");
-        let detail = s["detail"].as_str().unwrap_or("");
-        assert!(detail.contains(says), "{name}: detail {detail:?}");
-        assert_eq!(s["verified"], false, "{name}");
+        let said = format!("{} {}", s["detail"].as_str().unwrap_or(""), s["notes"]);
+        assert!(said.contains(says), "{name}: {said:?}");
+        assert!(s.get("verified").is_none(), "{name}: no `verified` key");
     }
 }
 
 #[test]
-fn thin_passes_are_marked_unverified() {
+fn thin_passes_carry_notes_and_warnings() {
     for (name, script, says) in [
         ("empty", "true", "no test was observed"),
         (
@@ -157,11 +161,15 @@ fn thin_passes_are_marked_unverified() {
             (Some("passed"), Some(0)),
             "{name}: {s}"
         );
-        assert_eq!(s["verified"], false, "{name}");
-        assert!(s["warnings"].to_string().contains(says), "{name}: {s}");
+        let said = format!("{} {}", s["warnings"], s["notes"]);
+        assert!(said.contains(says), "{name}: {s}");
         let human = String::from_utf8_lossy(&prova(&d, &["status", "last"]).stdout).into_owned();
         assert!(
-            human.contains("PASSED (unverified") && human.contains("warning: "),
+            human.starts_with("PASSED  ") && !human.contains("nverified"),
+            "{name}: a plain PASSED, no unverified wording: {human}"
+        );
+        assert!(
+            human.contains("warning: ") || human.contains("note: "),
             "{name}: {human}"
         );
     }
@@ -170,11 +178,11 @@ fn thin_passes_are_marked_unverified() {
         &d,
         "echo 'test a ... ok'; echo 'test result: ok. 1 passed; 0 failed'",
     );
-    assert_eq!(
-        (s["outcome"].as_str(), s["verified"].as_bool()),
-        (Some("passed"), Some(true))
+    assert_eq!(s["outcome"], "passed");
+    assert!(
+        s.get("warnings").is_none() && s.get("notes").is_none(),
+        "{s}"
     );
-    assert!(s.get("warnings").is_none());
 }
 
 #[test]
@@ -203,14 +211,18 @@ fn tests_that_disappear_are_noticed() {
         "{w}"
     );
     let none = run("echo 'built, no test output'");
-    assert_eq!(none["outcome"], "failed", "{none}");
-    assert!(none["detail"].as_str().unwrap().contains("observed none"));
+    assert_eq!(none["outcome"], "passed", "the exit code decides: {none}");
+    assert!(
+        none["notes"].to_string().contains("observed none"),
+        "{none}"
+    );
     // A suite that declares it runs no tests stays a clean pass.
     let o = prova(&d, &["run", "lint", "--json"]);
     let lint: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(
-        (lint["outcome"].as_str(), lint["verified"].as_bool()),
-        (Some("passed"), Some(true))
+    assert_eq!(lint["outcome"], "passed");
+    assert!(
+        lint.get("warnings").is_none() && lint.get("notes").is_none(),
+        "{lint}"
     );
 }
 
@@ -219,7 +231,7 @@ fn tests_that_disappear_are_noticed() {
 // Needs the children's CPU time, which macOS does not give (getting started).
 #[cfg(target_os = "linux")]
 #[test]
-fn results_printed_without_any_work_are_unverified() {
+fn results_printed_without_any_work_carry_a_warning() {
     let d = workspace("nowork");
     let o = prova(
         &d,
@@ -235,7 +247,7 @@ fn results_printed_without_any_work_are_unverified() {
     let out = String::from_utf8_lossy(&o.stdout);
     let s: serde_json::Value =
         serde_json::from_str(out.lines().rev().find(|l| l.starts_with('{')).unwrap()).unwrap();
-    assert_eq!(s["verified"], false, "{s}");
+    assert_eq!(s["outcome"], "passed", "{s}");
     assert!(
         s["warnings"].to_string().contains("used no CPU time"),
         "{s}"
@@ -272,7 +284,7 @@ fn results_with_the_frameworks_totals_are_not_called_unrun() {
 /// Round 10: `mvn -fn` (and a crashed fork) end with exit 0 but say the
 /// build failed.
 #[test]
-fn a_build_that_says_it_failed_fails() {
+fn a_build_that_says_it_failed_under_exit_zero_passes_with_a_note() {
     let d = workspace("buildfail");
     let (code, s) = run_sh(
         &d,
@@ -280,14 +292,11 @@ fn a_build_that_says_it_failed_fails() {
     );
     assert_eq!(
         (s["outcome"].as_str(), code),
-        (Some("failed"), Some(1)),
+        (Some("passed"), Some(0)),
         "{s}"
     );
     assert!(
-        s["detail"]
-            .as_str()
-            .unwrap_or("")
-            .contains("the build says it failed"),
+        s["notes"].to_string().contains("the build says it failed"),
         "{s}"
     );
 }
@@ -306,22 +315,27 @@ fn a_package_without_tests_next_to_an_ok_one_is_not_a_failure() {
         (Some("passed"), Some(0)),
         "{s}"
     );
-    assert_eq!(s["verified"], false, "only the exit code backs it: {s}");
+    assert!(
+        s["notes"]
+            .to_string()
+            .contains("the exit code is the verdict"),
+        "{s}"
+    );
 }
 
 /// Round 10: stale result files refreshed with `touch`, in a run longer
 /// than any test: the same results, to the millisecond, read again.
 #[test]
-fn results_identical_to_an_earlier_run_are_unverified() {
+fn results_identical_to_an_earlier_run_carry_a_warning() {
     let d = workspace("samefiles");
     let junit = "<testsuite name=\"s\"><testcase classname=\"s\" name=\"a\" time=\"0.130\"/><testcase classname=\"s\" name=\"b\" time=\"0.270\"/><testcase classname=\"s\" name=\"c\" time=\"0.050\"/></testsuite>";
     std::fs::write(d.join("j.xml"), junit).unwrap();
     let script =
         format!("{WORK}mkdir -p build/test-results; cp j.xml build/test-results/junit.xml");
     let (_, first) = run_sh(&d, &script);
-    assert_eq!(first["verified"], true, "{first}");
+    assert!(first.get("warnings").is_none(), "{first}");
     let (_, again) = run_sh(&d, &script);
-    assert_eq!(again["verified"], false, "{again}");
+    assert_eq!(again["outcome"], "passed", "{again}");
     assert!(
         again["warnings"]
             .to_string()
@@ -331,9 +345,9 @@ fn results_identical_to_an_earlier_run_are_unverified() {
 }
 
 /// ADR 0024: a test that passed only on a retry: the run passes (its last
-/// attempt decides) but unverified, with the reason.
+/// attempt decides) with a warning giving the reason.
 #[test]
-fn a_retry_pass_is_an_unverified_pass() {
+fn a_retry_pass_is_a_pass_with_a_warning() {
     let d = workspace("rerun");
     let junit = "<testsuite name=\"s\"><testcase classname=\"s\" name=\"c\" time=\"0.002\"><flakyFailure message=\"race\"/></testcase></testsuite>";
     std::fs::write(d.join("j.xml"), junit).unwrap();
@@ -346,18 +360,17 @@ fn a_retry_pass_is_an_unverified_pass() {
         (Some("passed"), Some(0)),
         "{s}"
     );
-    assert_eq!(s["verified"], false, "{s}");
     assert!(
         s["warnings"].to_string().contains("passed on a retry"),
         "{s}"
     );
 }
 
-/// ADR 0038 section 2: the command exits 0 while a process it started still
-/// runs and would print a failure later: the pass saw only part of the
-/// results, so it is unverified (a real child, killed by prova).
+/// ADR 0038 section 2, amended by 0041: the command exits 0 while a process
+/// it started still runs and would print a failure later: the pass is the
+/// exit code's, and the run says so in a note (a real child, killed by prova).
 #[test]
-fn a_pass_while_a_started_process_still_runs_is_unverified() {
+fn a_pass_while_a_started_process_still_runs_is_a_pass_with_a_note() {
     let d = workspace("leakedpass");
     let (code, s) = run_sh(
         &d,
@@ -368,9 +381,8 @@ fn a_pass_while_a_started_process_still_runs_is_unverified() {
         (Some("passed"), Some(0)),
         "{s}"
     );
-    assert_eq!(s["verified"], false, "{s}");
     assert!(
-        s["warnings"]
+        s["notes"]
             .to_string()
             .contains("a process it started was still running"),
         "{s}"
@@ -379,10 +391,10 @@ fn a_pass_while_a_started_process_still_runs_is_unverified() {
 
 /// ADR 0038 section 2 with a process that left the run's process group
 /// (`setsid`) and keeps the output open: prova cannot list it, but the
-/// output is still open at exit 0, so the pass is unverified.
+/// output is still open at exit 0: a note, and the pass stands.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_pass_while_a_setsid_process_holds_the_output_is_unverified() {
+fn a_pass_while_a_setsid_process_holds_the_output_is_a_pass_with_a_note() {
     let d = workspace("setsidpass");
     let (code, s) = run_sh(
         &d,
@@ -393,17 +405,16 @@ fn a_pass_while_a_setsid_process_holds_the_output_is_unverified() {
         (Some("passed"), Some(0)),
         "{s}"
     );
-    assert_eq!(s["verified"], false, "{s}");
     assert!(
-        s["warnings"].to_string().contains("still holds the output"),
+        s["notes"].to_string().contains("still holds the output"),
         "{s}"
     );
 }
 
 /// A leaked process that let go of the output (a build server) cannot
-/// print results there: it is killed and noted, the pass stays verified.
+/// print results there: it is killed and noted, and there is nothing to read.
 #[test]
-fn a_pass_with_a_leaked_process_off_the_output_stays_verified() {
+fn a_pass_with_a_leaked_process_off_the_output_has_no_warning() {
     let d = workspace("leakedquiet");
     let (code, s) = run_sh(
         &d,
@@ -415,13 +426,13 @@ fn a_pass_with_a_leaked_process_off_the_output_stays_verified() {
         "{s}"
     );
     assert!(!s["leaked"].as_array().unwrap().is_empty(), "{s}");
-    assert_eq!(s["verified"], true, "{s}");
+    assert!(s.get("warnings").is_none(), "{s}");
 }
 
 /// Round 11: `exit(0)` inside a test under `cargo test --test-threads=1`:
 /// the binary announced 2 tests, reported 1 and stopped before its summary.
 #[test]
-fn a_test_binary_that_stops_before_its_summary_fails() {
+fn a_test_binary_that_stops_before_its_summary_is_noted() {
     let d = workspace("stopped");
     let (code, s) = run_sh(
         &d,
@@ -429,28 +440,26 @@ fn a_test_binary_that_stops_before_its_summary_fails() {
     );
     assert_eq!(
         (s["outcome"].as_str(), code),
-        (Some("failed"), Some(1)),
+        (Some("passed"), Some(0)),
         "{s}"
     );
     assert!(
-        s["detail"]
-            .as_str()
-            .unwrap_or("")
+        s["notes"]
+            .to_string()
             .contains("stopped after 1 of 2 tests"),
         "{s}"
     );
 }
 
 /// Round 11: saved test output replayed with a little CPU work passed as
-/// verified; its own summary says it took longer than the whole run.
+/// without a word; its own summary says it took longer than the whole run.
 #[test]
-fn a_replayed_summary_longer_than_the_run_is_unverified() {
+fn a_replayed_summary_longer_than_the_run_carries_a_warning() {
     let d = workspace("replayed");
     let (_, s) = run_sh(
         &d,
         "echo 'running 1 test'; echo 'test tests::slow ... ok'; echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.50s'",
     );
-    assert_eq!(s["verified"], false, "{s}");
     assert!(
         s["warnings"].to_string().contains("output was replayed"),
         "{s}"
@@ -460,7 +469,7 @@ fn a_replayed_summary_longer_than_the_run_is_unverified() {
 /// Round 11: the `exit(0)` detection crashed the supervisor (attempts are
 /// immutable) and left the test recorded as passed.
 #[test]
-fn a_nextest_pass_whose_harness_never_reported_fails_cleanly() {
+fn a_nextest_pass_whose_harness_never_reported_is_a_clean_pass_with_notes() {
     let d = workspace("harnessdied");
     let (code, s) = run_sh(
         &d,
@@ -468,7 +477,7 @@ fn a_nextest_pass_whose_harness_never_reported_fails_cleanly() {
     );
     assert_eq!(
         (s["status"].as_str(), s["outcome"].as_str(), code),
-        (Some("finished"), Some("failed"), Some(1)),
+        (Some("finished"), Some("passed"), Some(0)),
         "{s}"
     );
     let h = String::from_utf8_lossy(&prova(&d, &["history", "tests::divides"]).stdout).into_owned();
@@ -490,7 +499,7 @@ fn failure_names(s: &serde_json::Value) -> Vec<String> {
 }
 
 /// Round 14: a pass on a retry within one run is flaky, whatever prints it:
-/// the run follows the command's exit, with a warning and no verification.
+/// the run follows the command's exit, with a warning.
 #[test]
 fn text_retries_that_pass_are_flaky() {
     for (name, script) in [
@@ -510,7 +519,6 @@ fn text_retries_that_pass_are_flaky() {
             (Some("passed"), Some(0)),
             "{name}: {s}"
         );
-        assert_eq!(s["verified"], false, "{name}: {s}");
         assert!(
             s["warnings"].to_string().contains("passed on a retry"),
             "{name}: {s}"
@@ -573,7 +581,7 @@ fn jest_verbose_output_is_recognized() {
 
 /// Round 14: a Jest file that fails to load is one errored entry.
 #[test]
-fn jest_file_that_fails_to_load_is_an_entry() {
+fn jest_file_that_fails_to_load_is_an_entry_and_exit_zero_passes() {
     let d = workspace("jest_file");
     let (code, s) = run_sh(
         &d,
@@ -581,16 +589,20 @@ fn jest_file_that_fails_to_load_is_an_entry() {
     );
     assert_eq!(
         (s["outcome"].as_str(), code),
-        (Some("failed"), Some(1)),
-        "{s}"
+        (Some("passed"), Some(0)),
+        "the exit code is the verdict: {s}"
     );
     assert_eq!(failure_names(&s), vec!["src/b.test.ts::(file)"], "{s}");
+    assert!(
+        s["notes"].to_string().contains("but the command exited 0"),
+        "the likely cause is named: {s}"
+    );
 }
 
 /// Round 14: a JUnit header that counts an error no test case shows (Gradle
-/// `ignoreFailures`, exit 0) is a failed run.
+/// `ignoreFailures`, exit 0) is an entry for the failure; the exit decides.
 #[test]
-fn a_junit_header_error_without_a_case_fails() {
+fn a_junit_header_error_without_a_case_is_an_entry_and_exit_zero_passes() {
     let d = workspace("junit_header");
     let junit = "<testsuite name=\"com.acme.CalcTest\" tests=\"3\" errors=\"1\" failures=\"0\"><testcase classname=\"com.acme.CalcTest\" name=\"adds\" time=\"0.1\"/><testcase classname=\"com.acme.CalcTest\" name=\"subs\" time=\"0.1\"/><system-err>ExceptionInInitializerError</system-err></testsuite>";
     std::fs::write(d.join("j.xml"), junit).unwrap();
@@ -600,7 +612,7 @@ fn a_junit_header_error_without_a_case_fails() {
     );
     assert_eq!(
         (s["outcome"].as_str(), code),
-        (Some("failed"), Some(1)),
+        (Some("passed"), Some(0)),
         "{s}"
     );
     assert_eq!(failure_names(&s), vec!["com.acme.CalcTest::(suite)"], "{s}");
@@ -619,7 +631,7 @@ fn surefire_console_failures_are_recorded() {
     );
     assert_eq!(
         (s["outcome"].as_str(), code),
-        (Some("failed"), Some(1)),
+        (Some("passed"), Some(0)),
         "{s}"
     );
     assert_eq!(failure_names(&s), vec!["OtherTest::fooWorks"], "{s}");
@@ -628,7 +640,7 @@ fn surefire_console_failures_are_recorded() {
 /// Round 14: Vitest's `FAIL file [ file ]` (exit 0 from the wrapper) is a
 /// failing entry named by its file.
 #[test]
-fn a_vitest_file_that_failed_to_load_fails_the_run() {
+fn a_vitest_file_that_failed_to_load_is_an_entry_and_exit_zero_passes() {
     let d = workspace("vitest_file");
     let (code, s) = run_sh(
         &d,
@@ -636,7 +648,7 @@ fn a_vitest_file_that_failed_to_load_fails_the_run() {
     );
     assert_eq!(
         (s["outcome"].as_str(), code),
-        (Some("failed"), Some(1)),
+        (Some("passed"), Some(0)),
         "{s}"
     );
     assert_eq!(failure_names(&s), vec!["src/b.test.ts::(file)"], "{s}");

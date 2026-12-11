@@ -376,7 +376,7 @@ impl Observer for Ladder {
         // After the file results they name (the store links the two).
         report.events.extend(supersede);
         for (_, d) in disagreed {
-            report.contradictions.push(format!(
+            report.disagreements.push(format!(
                 "{d}: the live output said it passed but the result file says it failed (the failure is recorded)"
             ));
         }
@@ -471,7 +471,7 @@ impl Observer for Ladder {
                 failed: self.live.failed_reported(),
             });
         }
-        // ADR 0017: evidence against a pass, and passes that verified little.
+        // Counts and names for the disagreements notes (ADR 0041: notes, never verdicts).
         // Keyed by name; two tests of one name (nextest's `tests::it_works`
         // in two binaries) keep their own identity, or a pass hides a
         // failure (round 15).
@@ -493,13 +493,13 @@ impl Observer for Ladder {
             + self.live.ambiguous_extra_failed();
         let failed_reported = self.live.failed_reported();
         if failed_reported > failed_seen {
-            report.contradictions.push(format!(
-                "the framework reported {failed_reported} failed test(s) but prova recorded {failed_seen}: its summary is believed over its exit code"
+            report.disagreements.push(format!(
+                "the framework reported {failed_reported} failed test(s) but prova recorded {failed_seen} individually: the exit code is the verdict"
             ));
         }
         // Jest's own totals against what was recognized: console output or
-        // an odd layout can add or lose tests (round 15). A note, since the
-        // exit code and the totals still decide.
+        // an odd layout can add or lose tests (round 15). A note: the exit
+        // code is the verdict.
         if self.live.jest_files > 0
             && self.live.summary_seen
             && (seen > self.live.total() && self.live.total() > 0 || failed_seen > failed_reported)
@@ -512,14 +512,14 @@ impl Observer for Ladder {
         // Errors no test owns (Vitest `Errors  1 error`): a pass may hide them.
         if self.live.unhandled_errors > 0 && !self.live.unhandled_block {
             report.warnings.push(format!(
-                "Vitest reported {} unhandled error(s) outside any test: this pass is unverified",
+                "Vitest reported {} unhandled error(s) outside any test: the exit code is still the verdict",
                 self.live.unhandled_errors
             ));
         }
         // A test file that fails to load fails no test: its framework counts
         // it as a failed file (Jest `Test Suites:`, Vitest `Test Files`).
         if self.live.suites_failed > 0 && failed_seen == 0 {
-            report.contradictions.push(format!(
+            report.disagreements.push(format!(
                 "the framework reported {} failed test file(s) but no failing test: a file that failed to load (an import error?)",
                 self.live.suites_failed
             ));
@@ -539,24 +539,24 @@ impl Observer for Ladder {
             ));
         }
         if let Some(what) = self.live.harness_stopped.first() {
-            report.contradictions.push(format!(
+            report.disagreements.push(format!(
                 "{what}: the test process ended (a test that exits it early?) and the tests after it never ran"
             ));
         }
         if let Some(t) = self.live.harness_died.first() {
-            report.contradictions.push(format!(
+            report.disagreements.push(format!(
                 "{} test(s) passed by exit code but their test harness never reported a result (a test that exits the process early?), e.g. {t}",
                 self.live.harness_died.len()
             ));
         }
         if let Some(line) = &self.live.build_failed_line {
             report
-                .contradictions
+                .disagreements
                 .push(format!("the build says it failed: {line:?}"));
         }
         if seen == 0 && self.expect_tests && self.live.go_no_tests_only() {
             // A `-run` that matches nothing: `ok pkg [no tests to run]`.
-            report.contradictions.push(
+            report.disagreements.push(
                 "the framework says no test ran: go test reported `[no tests to run]` in every package (a -run filter that matches nothing?)".into(),
             );
         } else if seen == 0 && self.expect_tests {
@@ -565,18 +565,18 @@ impl Observer for Ladder {
                 // printed `ok` (round 10: a `cmd/` dir failed a green run).
                 Some(line) if line.contains("[no test files]") && self.live.go_package_lines > 0 => {
                     report.warnings.push(format!(
-                        "go reported {} package(s) as ok but showed no test (no -v or -json): only the exit code backs this pass",
+                        "go reported {} package(s) as ok but showed no test (no -v or -json): the exit code is the verdict",
                         self.live.go_package_lines
                     ))
                 }
                 Some(line) => report
-                    .contradictions
+                    .disagreements
                     .push(format!("the framework says no test ran: {line:?}")),
                 None if self.live.summary_seen && self.live.total() == 0 => report
-                    .contradictions
+                    .disagreements
                     .push("the framework's summary counts 0 tests: nothing ran".into()),
                 None if self.live.total() > 0 => report.warnings.push(format!(
-                    "the framework counted {} test(s), but none was visible individually (quiet output): only its counts and the exit code back this pass",
+                    "the framework counted {} test(s), but none was visible individually (quiet output): the exit code is the verdict",
                     self.live.total()
                 )),
                 None => report
@@ -589,7 +589,7 @@ impl Observer for Ladder {
                 .all(|o| *o == prova_core::model::Outcome::Skipped)
         {
             report.warnings.push(format!(
-                "all {} observed tests were skipped: nothing was verified",
+                "all {} observed tests were skipped: no test ran",
                 outcomes.len()
             ));
         }
@@ -696,9 +696,9 @@ mod tests {
             .collect();
         assert_eq!(failed.len(), 1, "{:?}", report.events);
         assert!(
-            report.contradictions.iter().any(|c| c.contains("test_a")),
+            report.disagreements.iter().any(|c| c.contains("test_a")),
             "{:?}",
-            report.contradictions
+            report.disagreements
         );
     }
 
@@ -732,9 +732,9 @@ mod tests {
             "     Summary [   0.007s] 2 tests run: 1 passed, 1 failed, 0 skipped",
         ]);
         assert!(
-            report.contradictions.is_empty(),
+            report.disagreements.is_empty(),
             "{:?}",
-            report.contradictions
+            report.disagreements
         );
     }
 
@@ -748,7 +748,7 @@ mod tests {
             "    \u{2713} extra (4 ms)",
             "Tests: 1 passed, 1 total",
         ]);
-        let all = [report.warnings.clone(), report.contradictions.clone()].concat();
+        let all = [report.warnings.clone(), report.disagreements.clone()].concat();
         assert!(
             all.iter()
                 .any(|w| w.contains("Jest") && w.contains("recorded 2")),

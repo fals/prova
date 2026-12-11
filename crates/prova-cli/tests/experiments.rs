@@ -1241,7 +1241,30 @@ fn unmeasured_experiments_do_not_count_as_other_experiments() {
     assert!(prova(&d, &["exp", "candidate", "e0"]).status.success());
     let r = json(&prova(&d, &["exp", "run", "e0", "--json"]));
     assert_eq!(r["comparison"]["status"], "failed", "{r}");
-    new_exp(&d, &["--metric", "mem_kb", "--better", "lower"]);
+    // The primary is mem_kb: it cannot also be its own guardrail.
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "mem_kb",
+            "--better",
+            "lower",
+            "--trials",
+            "8",
+            "--max-trials",
+            "10",
+            "--warmup",
+            "0",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     std::fs::write(d.join("delay"), "0.05").unwrap();
     assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
     let r = json(&prova(&d, &["exp", "run", "e", "--json"]));

@@ -27,7 +27,7 @@ fn store(name: &str) -> Store {
 }
 
 #[test]
-fn the_unverified_run_check_uses_an_index_on_warnings() {
+fn the_no_evidence_run_check_uses_an_index_on_warnings() {
     let s = store("warnings");
     let p = plan(
         &s,

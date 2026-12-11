@@ -44,6 +44,9 @@ pub struct Recognizers {
     /// libtest results were read with no test binary named (quiet `cargo
     /// test`): their names have no place.
     libtest_unplaced: std::cell::Cell<bool>,
+    /// A libtest `running N tests` header was read: the output is libtest's
+    /// (a `cargo test` the note below is about), not a lookalike line.
+    libtest_header: bool,
     /// gotestsum `pkgname`: each package's last status line (`✓`/`✖`), the
     /// failures it listed, and how many runs `--rerun-fails` made. A
     /// package green on its last run after failures means its failed tests
@@ -213,7 +216,7 @@ pub struct Recognizers {
     /// where it originated name the entry (round 16: one fixed name for
     /// every unhandled error gave a new one an unrelated history).
     unhandled_lines: Option<Vec<String>>,
-    /// Jest files read: its totals are believed against what was recognized.
+    /// Jest files read: its totals are compared with what was recognized.
     pub jest_files: u64,
     jest: JestState,
     /// Maven's summary section being read (`Failures:`, `Errors:`,
@@ -1141,7 +1144,7 @@ impl Recognizers {
         }
         // Plain libtest: "running N tests", N results, "test result:". A
         // binary that stops in between died (round 11: `exit(0)` in a test
-        // under `--test-threads=1` gave a verified pass). nextest's own
+        // under `--test-threads=1` gave a pass the run did not earn). nextest's own
         // per-test output is handled apart.
         if self.nextest_pass_output.is_none() && self.nextest_pending.is_none() {
             let t = line.trim();
@@ -1151,6 +1154,7 @@ impl Recognizers {
                 .and_then(|n| n.parse::<u64>().ok())
                 .filter(|_| t.ends_with(" tests") || t.ends_with(" test"))
             {
+                self.libtest_header = true;
                 self.close_libtest_running(&mut out);
                 if n > 0 {
                     self.libtest_running = Some((n, 0));
@@ -3595,7 +3599,7 @@ impl Recognizers {
         self.go_flush_tails();
         self.go_note_all_skipped(&mut gts);
         self.flush_gotestsum(&mut gts);
-        if self.libtest_unplaced.get() && self.libtest_failed_unplaced() {
+        if self.libtest_header && self.libtest_unplaced.get() && self.libtest_failed_unplaced() {
             gts.push(EventKind::RunNote {
                 message: "this output names no test binary (quiet `cargo test`): prova cannot tell which crate a test is in, so tests of different crates with one name share a history here. Run `cargo test` without `--quiet` (or the nextest suite `prova adopt` proposes) to keep them apart.".into(),
             });
@@ -4151,6 +4155,10 @@ mod tests {
         let quiet_pass = "running 1 test\ntest tests::same ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
         let (_, ev) = feed_all(quiet_pass);
         assert!(!note(&ev), "no failure, no note: {ev:?}");
+        // Not cargo's output: a lookalike line with no libtest header says
+        // nothing about a crate.
+        let (_, ev) = feed_all("test some::thing ... FAILED\n");
+        assert!(!note(&ev), "no libtest header, no note: {ev:?}");
     }
 
     fn feed_all(input: &str) -> (Recognizers, Vec<EventKind>) {

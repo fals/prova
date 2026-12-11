@@ -298,9 +298,10 @@ pub enum EventKind {
         tests: u64,
         failed: u64,
     },
-    /// The run passed but verified little (ADR 0017): no test observed,
-    /// every test skipped, tests missing since the last pass, or error
-    /// output outside any test. A run with a warning is not `verified`.
+    /// Something to read in a run that passed (ADR 0041): tests missing since
+    /// the last pass, a known flaky test that passed, results that did not
+    /// come from running the tests now. The verdict is the exit code's; a
+    /// warning never changes it.
     RunWarning {
         message: String,
     },

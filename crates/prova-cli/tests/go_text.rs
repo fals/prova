@@ -317,7 +317,6 @@ fn a_gotestsum_rerun_that_passes_is_flaky_not_a_failure() {
     );
     assert_eq!(code, Some(0), "{s}");
     assert_eq!(s["outcome"], "passed", "{s}");
-    assert_eq!(s["verified"], false, "{s}");
     assert!(
         s.to_string().contains("failed, then passed on a retry"),
         "{s}"
@@ -343,7 +342,6 @@ fn a_gotestsum_json_rerun_that_passes_is_flaky() {
     );
     assert_eq!(code, Some(0), "{s}");
     assert_eq!(s["outcome"], "passed", "{s}");
-    assert_eq!(s["verified"], false, "{s}");
     assert!(
         s.to_string().contains("failed, then passed on a retry"),
         "{s}"
@@ -353,7 +351,7 @@ fn a_gotestsum_json_rerun_that_passes_is_flaky() {
 /// Makefile recipes that end in `|| true` or a coverage step: the package
 /// failure is printed, the exit code is 0.
 #[test]
-fn a_failed_go_package_fails_the_run_whatever_the_exit_code() {
+fn a_failed_go_package_under_exit_zero_is_listed_and_the_exit_decides() {
     let d = workspace("pkgfail");
     let (code, s) = run_sh(
         &d,
@@ -361,8 +359,8 @@ fn a_failed_go_package_fails_the_run_whatever_the_exit_code() {
          '# example.com/m/b [example.com/m/b.test]' './b_test.go:5:2: undefined: foo' \
          'FAIL\texample.com/m/b [build failed]' 'FAIL'; echo coverage written; exit 0",
     );
-    assert_eq!(code, Some(1), "{s}");
-    assert_eq!(s["outcome"], "failed", "{s}");
+    assert_eq!(code, Some(0), "{s}");
+    assert_eq!(s["outcome"], "passed", "the exit code is the verdict: {s}");
     assert_eq!(failing(&s), vec!["example.com/m/b::(package)"], "{s}");
     // TestMain / goleak: only passes, then the package fails.
     let (code, s) = run_sh(
@@ -370,12 +368,12 @@ fn a_failed_go_package_fails_the_run_whatever_the_exit_code() {
         "printf '%s\\n' '=== RUN   TestA' '--- PASS: TestA (0.00s)' 'PASS' 'goleak: found goroutines' \
          'FAIL\texample.com/m/c\t0.01s'; exit 0",
     );
-    assert_eq!(code, Some(1), "{s}");
+    assert_eq!(code, Some(0), "{s}");
     assert_eq!(failing(&s), vec!["example.com/m/c::(package)"], "{s}");
 }
 
 #[test]
-fn gotestsum_errors_fail_the_run_whatever_the_exit_code() {
+fn gotestsum_errors_under_exit_zero_are_listed_and_the_exit_decides() {
     let d = workspace("gts-errors");
     let (code, s) = run_sh(
         &d,
@@ -383,7 +381,7 @@ fn gotestsum_errors_fail_the_run_whatever_the_exit_code() {
          'FAIL example.com/m/b [build failed]' '' '=== Errors' 'b/b_test.go:5:2: undefined: foo' '' \
          'DONE 1 tests, 1 error in 0.4s'; exit 0",
     );
-    assert_eq!(code, Some(1), "{s}");
+    assert_eq!(code, Some(0), "{s}");
     assert_eq!(failing(&s), vec!["example.com/m/b::(package)"], "{s}");
 }
 
@@ -423,7 +421,7 @@ fn a_quarantine_never_covers_a_package_failure() {
 
 /// A `-run` typo matches nothing and `go test` still exits 0.
 #[test]
-fn go_no_tests_to_run_fails_like_pytest_no_tests_ran() {
+fn go_no_tests_to_run_passes_with_a_note() {
     let d = workspace("notests");
     let o = prova(
         &d,
@@ -436,7 +434,7 @@ fn go_no_tests_to_run_fails_like_pytest_no_tests_ran() {
             "printf '%s\\n' 'testing: warning: no tests to run' 'PASS' 'ok  \texample.com/m/p\t0.001s [no tests to run]'; exit 0",
         ],
     );
-    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     assert!(text(&o).contains("no test ran"), "{}", text(&o));
 }
 
@@ -455,7 +453,7 @@ fn go_packages_without_tests_next_to_real_ones_are_fine() {
 
 /// The count says 4 tests and the format prints every test: 2 are missing.
 #[test]
-fn a_count_above_the_printed_tests_is_unverified() {
+fn a_count_above_the_printed_tests_is_noted() {
     let d = workspace("missing");
     let (code, s) = run_sh(
         &d,
@@ -463,7 +461,6 @@ fn a_count_above_the_printed_tests_is_unverified() {
          'DONE 4 tests in 0.2s'; exit 0",
     );
     assert_eq!(code, Some(0), "{s}");
-    assert_eq!(s["verified"], false, "{s}");
     assert!(s.to_string().contains("showed only 2"), "{s}");
 }
 
@@ -646,7 +643,6 @@ fn a_go_verbose_rerun_that_passes_is_flaky_not_failed() {
     );
     assert_eq!(code, Some(0), "{s}");
     assert_eq!(s["outcome"], "passed", "{s}");
-    assert_eq!(s["verified"], false, "{s}");
 }
 
 /// Round 15: gotestsum `--format testname` prints the module's root package
@@ -748,7 +744,7 @@ fn a_parent_of_failing_subtests_has_no_framing_message() {
     assert!(!msg.contains("=== RUN") && !msg.contains("--- FAIL"), "{s}");
 }
 
-/// Round 16: a quarantined `go test -v` failure made the pass "unverified":
+/// Round 16: a quarantined `go test -v` failure made the pass warn:
 /// "1 test(s) failed, then passed on a retry: TestFlaky", with no retry.
 #[test]
 fn a_quarantined_go_failure_is_no_retry() {

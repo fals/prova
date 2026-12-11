@@ -19,12 +19,23 @@ fn workspace(name: &str) -> PathBuf {
     d
 }
 
+/// Marker the tests own for a linked worktree: `<workspace>--wt-<n>`. A
+/// checkout whose own path holds `-wt` (a worktree named `wt175`, `x-wt1`)
+/// must not move every test to one home.
+const WT: &str = "--wt-";
+
 fn home_of(dir: &Path) -> String {
-    // Worktrees of one repository share the home of the first checkout.
-    let name = dir.display().to_string();
-    let name = name.split("-wt").next().unwrap_or(&name);
-    let name = name.split("/deep").next().unwrap_or(name).to_owned();
-    format!("{name}.home")
+    // Worktrees of one repository share the home of the first checkout. Only
+    // the workspace's own name (the first part under the temp dir) is read.
+    let tmp = std::env::temp_dir();
+    let rel = dir.strip_prefix(&tmp).unwrap_or(dir);
+    let first = rel
+        .components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = first.split(WT).next().unwrap_or(&first);
+    format!("{}.home", tmp.join(name).display())
 }
 
 fn prova(dir: &Path, args: &[&str]) -> Output {
@@ -348,7 +359,7 @@ fn commit(d: &Path, note: &str) {
 }
 
 fn worktree(main: &Path, n: &str, at: &str) -> PathBuf {
-    let w = PathBuf::from(format!("{}-wt{n}", main.display()));
+    let w = PathBuf::from(format!("{}{WT}{n}", main.display()));
     let _ = std::fs::remove_dir_all(&w);
     git(
         main,
@@ -701,4 +712,108 @@ fn status_from_a_subdirectory_sees_the_runs_of_the_worktree() {
     let o = prova(&main, &["status", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 2, "{}", out(&o));
+}
+
+/// RC1 of 0.4.0: the `history:` line's "last green" named the run of another
+/// worktree. It is chosen like the last passing run (ADR 0040 section 4):
+/// a pass of this worktree, else one of an ancestor commit, else none, and
+/// the line says which.
+#[test]
+fn the_last_green_of_the_history_line_is_of_this_worktree() {
+    let main = repo("histscope");
+    let w = worktree(&main, "7", "HEAD");
+    let first = run_tests(&main, &["a"]);
+    let theirs = run_tests(&w, &["a"]);
+    assert_eq!(theirs["outcome"], "passed", "{theirs}");
+    let again = run_tests(&main, &["a"]);
+    assert_eq!(
+        again["history"]["last_passed"]["run"], first["run"],
+        "the newest pass overall is the other worktree's: {again}"
+    );
+    assert_eq!(again["history"]["last_passed"]["from"], "this worktree");
+    let text = out(&prova(&main, &["status", again["run"].as_str().unwrap()]));
+    assert!(
+        text.contains(&format!(
+            "last green: run {}",
+            first["run"].as_str().unwrap()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("another worktree"), "{text}");
+}
+
+#[test]
+fn without_a_pass_here_the_history_line_names_an_ancestors_pass_or_says_none() {
+    let main = repo("histanc");
+    let old = git(&main, &["rev-parse", "HEAD"]);
+    commit(&main, "c2");
+    let base = run_tests(&main, &["a"]);
+    // A child commit in another worktree: the main pass is its ancestor.
+    let w = worktree(&main, "8", "HEAD");
+    commit(&w, "c3");
+    let r = run_tests(&w, &["a"]);
+    // The first run of this worktree has an earlier run of the suite in
+    // another worktree: history is shared, "last green" is scoped.
+    assert_eq!(r["history"]["last_passed"]["run"], base["run"], "{r}");
+    assert_eq!(
+        r["history"]["last_passed"]["from"], "ancestor commit of another worktree",
+        "{r}"
+    );
+    let text = out(&prova(&w, &["status", r["run"].as_str().unwrap()]));
+    assert!(
+        text.contains("last green: run")
+            && text.contains("another worktree")
+            && text.contains("ancestor"),
+        "{text}"
+    );
+    let r8_id = r["run"].clone();
+    // A worktree at an older commit: the only passes are of newer code.
+    let w = worktree(&main, "9", &old);
+    let r = run_tests(&w, &["a"]);
+    assert!(r["history"]["last_passed"].is_null(), "{r}");
+    assert_eq!(r["history"]["other_worktree_pass"], r8_id, "{r}");
+    let text = out(&prova(&w, &["status", r["run"].as_str().unwrap()]));
+    assert!(
+        text.contains("no pass in this worktree")
+            && text.contains("not an ancestor of this commit"),
+        "{text}"
+    );
+    assert!(!text.contains("last green: run"), "{text}");
+}
+
+/// RC1 of 0.4.0, amended by ADR 0041: a batch whose suites passed is PASSED
+/// (the exit code is the verdict), with no "unverified" anywhere. A suite
+/// that saw no test passes with a note, which is no warning: the batch stays
+/// clean. A suite that passed with a warning is counted in the headline.
+#[test]
+fn a_batch_headline_counts_passes_with_warnings_and_never_says_unverified() {
+    let d = workspace("batchunver");
+    std::fs::write(
+        d.join("prova.toml"),
+        "[suite.q1]\nrun = \"true\"\n\n[suite.q2]\nrun = \"true\"\n\n[suite.w]\nrun = \"b=0; while [ $b -lt 60000 ]; do b=$((b+1)); done; echo 'test calc::a ... ok'; [ -f gone ] || echo 'test calc::b ... ok'\"\n",
+    )
+    .unwrap();
+    let o = prova(&d, &["run", "q1", "q2", "--until", "done"]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let l = lines(&o);
+    assert_eq!(
+        l[0],
+        format!(
+            "PASSED  batch {}  2 suites passed",
+            l[0].split_whitespace().nth(2).unwrap()
+        ),
+        "{l:?}"
+    );
+    assert!(!out(&o).contains("nverified"), "{}", out(&o));
+    prova(&d, &["run", "w"]);
+    std::fs::write(d.join("gone"), "").unwrap();
+    let o = prova(&d, &["run", "q1", "w", "--until", "done"]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    let l = lines(&o);
+    assert!(
+        l[0].starts_with("PASSED  batch b-")
+            && l[0].contains("1 passed, 1 passed with warnings")
+            && !l[0].contains("nverified"),
+        "{l:?}"
+    );
 }

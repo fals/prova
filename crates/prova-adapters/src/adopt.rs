@@ -37,71 +37,6 @@ pub struct Proposal {
     /// test's start only with its result (issue #88).
     #[serde(default)]
     pub nextest_slow_timeout: bool,
-    /// Suite name to the `pass` pattern proposed for it (ADR 0040 section
-    /// 5): an earlier run saw no test and ended on a success line.
-    #[serde(default)]
-    pub pass: std::collections::BTreeMap<String, String>,
-}
-
-/// A pattern for `line` if it reads like a command's own success line
-/// (`boot-qwen: ok`, `All checks passed`), else `None`. Proposed only for
-/// a suite whose run saw no test, and only when the last line says so.
-pub fn success_pattern(line: &str) -> Option<String> {
-    let line = prova_core::output::plain(line);
-    let line = line.trim();
-    // A single quote would break the TOML literal the pattern is written in.
-    if line.is_empty() || line.chars().count() > 120 || line.contains('\'') {
-        return None;
-    }
-    let lower = line.to_lowercase();
-    let words = words_of(&lower);
-    const GOOD: &[&str] = &[
-        "ok",
-        "pass",
-        "passed",
-        "success",
-        "successful",
-        "succeeded",
-        "done",
-        "complete",
-        "completed",
-        "finished",
-    ];
-    let good = words.iter().any(|w| GOOD.contains(w)) || line.contains('✓') || line.contains('✔');
-    // A line of nothing but a generic word prints on any run that gets that
-    // far: it says nothing of the result.
-    let generic = words.len() == 1 && GOOD.contains(&words[0]);
-    if !good || generic || has_failure_word(line) {
-        return None;
-    }
-    let mut out = String::from("^");
-    for c in line.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('$');
-    Some(out)
-}
-
-fn words_of(lower: &str) -> Vec<&str> {
-    lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-/// Whether a line carries a word of failure (`failed`, `error`, `no`...):
-/// output that has one cannot back a proposed success line (ADR 0040 §5).
-pub fn has_failure_word(line: &str) -> bool {
-    const BAD: &[&str] = &[
-        "fail", "failed", "failure", "error", "errors", "panic", "fatal", "warning", "warn", "not",
-        "no", "timeout", "abort", "aborted", "ignored", "denied", "refused", "cannot", "warnings",
-        "failures", "failing", "errored",
-    ];
-    let lower = prova_core::output::plain(line).to_lowercase();
-    words_of(&lower).iter().any(|w| BAD.contains(w))
 }
 
 /// `.config/nextest.toml` written by `prova adopt --write` when the project
@@ -581,6 +516,10 @@ fn pytest_reportlog_installed(root: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Why a suite calls the runner directly (ADR 0041 section 4). It claims
+/// nothing about the wrapper: prova does not read scripts.
+const DIRECT_WHY: &str = "a wrapper can hide the runner's exit code (a pipe, `|| true`, make `-`); this suite calls the runner directly";
+
 fn propose_with(root: &Path, nextest: Probe) -> Proposal {
     let frameworks = detect(root, nextest);
     let existing = existing_command(root);
@@ -636,7 +575,7 @@ fn propose_with(root: &Path, nextest: Probe) -> Proposal {
                     run: f.run.into(),
                     select: Some(f.select.into()),
                     why: format!(
-                        "same tests as `make test` ({}), with per-test detail; {}",
+                        "same tests as `make test` ({}), with per-test detail; {}; {DIRECT_WHY}",
                         recipe[0], f.why
                     ),
                 });
@@ -701,6 +640,17 @@ fn propose_with(root: &Path, nextest: Probe) -> Proposal {
                         None => f.why.clone(),
                     },
                 });
+                // The project's command reaches the runner through make,
+                // npm or a wrapper: the runner called directly is proposed
+                // too (ADR 0041 section 4). prova does not read the scripts.
+                if existing.is_some() {
+                    p.suites.push(SuiteProposal {
+                        name: "direct".into(),
+                        run: f.run.into(),
+                        select: Some(f.select.into()),
+                        why: DIRECT_WHY.into(),
+                    });
+                }
             }
         }
         (many, _) => {
@@ -739,14 +689,6 @@ pub fn to_toml(p: &Proposal) -> String {
         ));
         if let Some(sel) = &suite.select {
             s.push_str(&format!("select = {sel:?}\n"));
-        }
-        if let Some(pass) = p.pass.get(&suite.name) {
-            // Never live: a line that prints on every run proves nothing, so
-            // the user confirms it appears only on success first.
-            s.push_str(&format!(
-                "# an earlier run saw no test and ended on this line. Confirm that only a\n# successful run prints it, then remove the leading # to declare it:\n# pass = '{}'\n",
-                pass.replace('\'', "")
-            ));
         }
         let python = suite.run.contains("pytest")
             || (p.languages.iter().any(|l| l == "python")
@@ -1381,34 +1323,132 @@ mod tests {
     }
 }
 
+/// ADR 0041 section 4: adopt does not read scripts for swallowing. Behind
+/// any wrapper (make, npm, a script) it proposes the detected runner called
+/// directly, with one fixed line of why. The matrix: how the project reaches
+/// the runner (make recipe of any text, thin make, npm script, none) against
+/// the suites proposed. The recipe text varies over every shape the earlier
+/// reader looked at; the outcome must not depend on it.
 #[cfg(test)]
-mod pass_pattern_tests {
-    use super::success_pattern as p;
+mod direct_tests {
+    use super::*;
 
-    #[test]
-    fn a_success_line_becomes_an_anchored_escaped_pattern() {
-        assert_eq!(p("boot-qwen: ok").as_deref(), Some(r"^boot\-qwen: ok$"));
-        assert_eq!(
-            p("\u{1b}[32mAll checks passed.\u{1b}[0m").as_deref(),
-            Some(r"^All checks passed\.$")
-        );
+    const FIXED: &str = "a wrapper can hide the runner's exit code (a pipe, `|| true`, make `-`); this suite calls the runner directly";
+
+    fn dir(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("prova-direct-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for (f, c) in files {
+            std::fs::write(d.join(f), c).unwrap();
+        }
+        d
+    }
+
+    fn suite<'a>(p: &'a Proposal, name: &str) -> Option<&'a SuiteProposal> {
+        p.suites.iter().find(|s| s.name == name)
     }
 
     #[test]
-    fn a_line_that_does_not_read_as_success_is_not_proposed() {
-        for l in [
-            "",
-            "finished with 2 warnings",
-            "error: not ok",
-            "boot failed",
-            "it's ok",
-            "no tests found, done",
-            "linking",
-            "Done",
-            "ok",
-            "boot failed: no kernel",
-        ] {
-            assert_eq!(p(l), None, "{l:?}");
+    fn behind_make_the_detected_runner_is_proposed_directly_whatever_the_recipe_says() {
+        let recipes = [
+            "go vet ./...\n\tgo test ./... | tee out.txt",
+            "go test ./... || true",
+            "go test ./... || :",
+            "-go test ./...",
+            "go test ./... ; exit 0",
+            "go test ./... ; true",
+            "go test -i ./...",
+            "$(MAKE) -k sub",
+            "if go test ./...; then echo ok; fi",
+            "set -o pipefail; go test ./... | tee out.txt",
+            "go test ./... | tee out.txt; exit $${PIPESTATUS[0]}",
+            "rm -f log || true\n\tgo test ./...",
+            "go test ./...",
+        ];
+        for (i, recipe) in recipes.iter().enumerate() {
+            let mk = format!("test:\n\t{recipe}\n");
+            let p = propose(&dir(
+                &format!("make{i}"),
+                &[("go.mod", "module x"), ("Makefile", &mk)],
+            ));
+            // A one-line recipe is thin: `default` is already the runner direct.
+            let direct = suite(&p, "direct")
+                .or_else(|| suite(&p, "default").filter(|d| d.run.starts_with("go test")))
+                .unwrap_or_else(|| panic!("{recipe}: {:?}", p.suites));
+            assert!(
+                direct.run.starts_with("go test"),
+                "{recipe}: {}",
+                direct.run
+            );
+            assert!(!direct.run.contains("vet"), "{recipe}: {}", direct.run);
+            assert!(direct.why.contains(FIXED), "{recipe}: {}", direct.why);
+            assert!(direct.select.is_some(), "{recipe}");
+            // No claim about the wrapper.
+            assert!(
+                p.notes
+                    .iter()
+                    .chain(p.suites.iter().map(|s| &s.why))
+                    .all(|n| !n.contains("swallows")),
+                "{recipe}: {:?}",
+                p.notes
+            );
         }
+    }
+
+    #[test]
+    fn behind_npm_the_runner_is_proposed_directly() {
+        let p = propose(&dir(
+            "npm",
+            &[(
+                "package.json",
+                r#"{"scripts":{"test":"vitest run | tee out.log"},"devDependencies":{"vitest":"3"}}"#,
+            )],
+        ));
+        let direct = suite(&p, "direct").unwrap();
+        assert!(direct.run.contains("vitest"), "{}", direct.run);
+        assert!(!direct.run.contains("tee"), "{}", direct.run);
+        assert_eq!(direct.why, FIXED);
+    }
+
+    #[test]
+    fn a_thin_make_target_already_has_the_runner_direct_and_says_why() {
+        let p = propose(&dir(
+            "thin",
+            &[
+                ("go.mod", "module x"),
+                ("Makefile", "test:\n\tgo test ./...\n"),
+            ],
+        ));
+        assert!(suite(&p, "direct").is_none(), "{:?}", p.suites);
+        assert!(suite(&p, "default").unwrap().why.contains(FIXED));
+    }
+
+    #[test]
+    fn no_wrapper_no_direct_suite() {
+        let p = propose(&dir("none", &[("go.mod", "module x")]));
+        assert!(suite(&p, "direct").is_none(), "{:?}", p.suites);
+        let p = propose(&dir("empty", &[]));
+        assert!(p.suites.is_empty() && p.notes.iter().all(|n| !n.contains("swallow")));
+    }
+
+    #[test]
+    fn the_direct_suite_is_in_the_written_toml_and_parses() {
+        let p = propose(&dir(
+            "toml",
+            &[
+                ("go.mod", "module x"),
+                (
+                    "Makefile",
+                    "test:\n\tgo vet ./...\n\tgo test ./... | tee o\n",
+                ),
+            ],
+        ));
+        let parsed: toml::Value = toml::from_str(&to_toml(&p)).unwrap();
+        assert!(
+            parsed["suite"]["direct"]["run"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("go test"))
+        );
     }
 }

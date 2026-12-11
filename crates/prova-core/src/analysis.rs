@@ -550,7 +550,7 @@ const SAME_IDS: &str = "SELECT t2.id FROM tests t1 JOIN tests t2
 const RESULTS_NEWEST_FIRST: &str = "SELECT a.run_id, a.ts_ms, r.created_ms,
         -- a test cut off by a cancel is no result of it (ADR 0020)
         (r.status = 'finished' OR r.id IS ?2 OR a.outcome <> 'errored'),
-        -- an unverified run (stale, echoed or impossible results) is no
+        -- a run with no evidence (stale, echoed or impossible results) is no
         -- evidence about any test (round 10: it made a real bug look
         -- flaky)
         (r.id IS ?2 OR NOT EXISTS (SELECT 1 FROM events w WHERE w.run_id = r.id AND w.kind = 'run_warning'
@@ -2650,13 +2650,13 @@ mod tests {
                 ("c", serde_json::json!({}), results)
             })
             .collect();
-        let unverified = crate::model::EventKind::RunWarning {
+        let no_evidence = crate::model::EventKind::RunWarning {
             message: "printed at once; no evidence about the tests".into(),
         };
         let s = store_in_envs(
             &runs,
             |_| 5,
-            vec![(5, unverified.clone()), (17, unverified)],
+            vec![(5, no_evidence.clone()), (17, no_evidence)],
         );
         s.conn()
             .execute(
