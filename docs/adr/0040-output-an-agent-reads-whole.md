@@ -52,23 +52,42 @@ cut.
    stderr, and the run's own output comes before the block only when the
    run did not pass. `--detach` still prints the id alone, and `--json`
    one object (0019 §4).
-2. **A run blocked on a lock is waiting, not stalled.** A run is waiting
-   while some process of its group is blocked on a file lock that a
-   process outside the group holds. prova reads this from `/proc/locks`,
-   which covers `flock` and `fcntl` locks. While a run waits:
-   - its stall and kill clocks are paused;
-   - its status reads `waiting: lock held by pid N (<command>)`;
-   - `--until done` goes on waiting, within `--max-wait`.
+2. **A run blocked on a lock is waiting, not stalled.** A run waits while
+   one of its processes is blocked on a file lock held by a process that
+   is not one of its own. Its own processes are the run's observed process
+   tree, leaked children included (0004 §6). prova reads this from
+   `/proc/locks` each time it checks liveness:
+   - a blocked waiter is a `->` line under the holder's entry, which
+     covers `flock`, POSIX `fcntl` and OFD locks;
+   - a holder shown as pid `-1` (an OFD lock), as `0` (another pid
+     namespace, such as a container or the host), or as a pid that no
+     longer exists is an unknown holder: the run waits, and the status
+     does not name a pid;
+   - a holder that is one of the run's own processes does not make the run
+     wait, so a run deadlocked on itself still stalls.
+
+   While a run waits, its stall and kill clocks are paused, and its status
+   reads `waiting: lock held by pid N (<command>)`. `--until done` goes on
+   waiting, within `--max-wait`. A lock wait has its own ceiling,
+   `lock_wait_max`, which defaults to four times `kill_after`. When it runs
+   out, the run is killed and ends errored, with the reason `lock held by
+   pid N`, so every run stays bounded (0004 §5). Locks taken by polling
+   (`flock -n` in a loop, a `mkdir` lock, SQLite busy retries) are not
+   seen and still read as stalls; docs/scope.md says so.
 
    The lock is the one the user's script already takes, so nothing is
    declared and no script changes. Any other stall still ends every wait
    (0020 §3). It exits 3, the headline reads `STALLED (still running, no
-   verdict)` with the run id, and `next:` is the wait command. A run that
-   stays blocked longer than its `kill_after` is still bounded: the kill
-   clock counts only running time, but `--max-wait` counts wall time.
-   Outside Linux there is no `/proc/locks`: a lock wait is a stall there,
-   and docs/scope.md says so. A trial's `wall_ms` leaves out the time it
-   waited on a lock, and the experiment says when a trial waited.
+   verdict)` with the run id, and `next:` is the wait command. Outside
+   Linux there is no `/proc/locks`, so a lock wait is a stall there. A
+   trial's `wall_ms` and kill limit leave out the time it waited on a
+   lock, and the experiment says when a trial waited.
+
+   This changes the lifecycle and a public contract. Before the code
+   changes, `spec/run.qnt` and `spec/experiment.qnt` model `waiting`, the
+   paused clocks and the lock-wait ceiling (ground rule 2). `event.v1`
+   gains `run_waiting` and `run_resumed`, and `waiting` becomes a run
+   status in `--json`.
 3. **Several suites are one intent.** `prova run A B C [--until …]`:
    - records a batch (one id, its suites, their run ids) and runs the
      suites one after another;
@@ -77,11 +96,17 @@ cut.
    - exits with the worst code of the suites, most severe first: 4, 3, 1,
      5, 0.
 
-   `--until first-failure` stops at the first suite that fails and names
-   the suites not run. The budget is per mode as in 0019 §2, shared by
-   the batch. When it runs out, `next: prova wait <batch> --until done`
-   continues the batch: it waits for the running suite, then runs the
-   rest. That is one command, as 0019 asks.
+   - A suite that fails, stalls or errors (exit 4) ends the batch's wait
+     under `--until first-failure`. Under `--until done`, a failure moves
+     on to the next suite, while a stall or an error ends the wait.
+   - When the wait ends, the suites not yet run are named, and a suite
+     still running keeps going detached; its headline says so.
+   - The budget is per mode, as in 0019 §2, and the batch shares it.
+   - When the wait ends early, `next: prova wait <batch>` continues the
+     batch in its own `--until` mode: it waits for the running suite,
+     then runs the rest. That is one command, as 0019 asks.
+   - Batches are kept in their own table, added by a migration, and
+     their ids (`b-` and hex) cannot be mistaken for run ids.
 4. **Runs are seen from the worktree they ran in.** The scope of a run is
    `realpath(git rev-parse --show-toplevel)` of its cwd. Outside git, it
    is the realpath of the cwd. `prova status` and the choice of a suite's
