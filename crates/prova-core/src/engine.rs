@@ -259,12 +259,33 @@ fn reader(id: usize, mut stream: impl Read + Send + 'static, tx: mpsc::Sender<Ch
     });
 }
 
+/// The suite's declared verdict patterns (ADR 0040 section 5), matched on
+/// every output line as it streams: the whole output, not the kept excerpt.
+#[derive(Default)]
+struct Patterns {
+    pass: Option<regex::Regex>,
+    fail: Option<regex::Regex>,
+    /// The first line each pattern matched, clipped.
+    pass_line: Option<String>,
+    fail_line: Option<String>,
+}
+
+/// A matched line, as quoted in a verdict.
+fn quote_line(line: &str) -> String {
+    let t = line.trim();
+    match t.char_indices().nth(200) {
+        Some((i, _)) => format!("{}…", &t[..i]),
+        None => t.to_owned(),
+    }
+}
+
 struct Supervisor<'a> {
     store: &'a Store,
     run: String,
     seq: u64,
     pending: Vec<Event>,
     lifecycle: Lifecycle,
+    patterns: Patterns,
     attempts: BTreeMap<String, u32>,
     output: File,
     distiller: crate::output::Distiller,
@@ -888,6 +909,9 @@ impl Supervisor<'_> {
             .write_all(line.strip_prefix(shown.as_str()).unwrap_or(line).as_bytes());
         self.distiller.push(line);
         let trimmed = line.trim_end();
+        if self.patterns.pass.is_some() || self.patterns.fail.is_some() {
+            self.match_patterns(trimmed);
+        }
         if !trimmed.is_empty() {
             if self.tail.len() == TAIL_LINES {
                 self.tail.pop_front();
@@ -896,6 +920,34 @@ impl Supervisor<'_> {
         }
         let events = observer.on_line(trimmed, now_ms());
         self.observed(events, observer);
+    }
+
+    /// Matches a declared pattern against a line, colour removed.
+    fn match_patterns(&mut self, line: &str) {
+        let text = crate::output::plain(line);
+        // A progress line redraws itself with `\r`: each segment is what a
+        // terminal showed at some moment, and a match in any of them counts.
+        // `fail` sees every segment; `pass` only the last, what the terminal
+        // is left showing (`ok\rfailed!!!` is not a success).
+        let last = text.rsplit('\r').next().unwrap_or_default();
+        if self.patterns.pass_line.is_none()
+            && self
+                .patterns
+                .pass
+                .as_ref()
+                .is_some_and(|r| r.is_match(last))
+        {
+            self.patterns.pass_line = Some(quote_line(last));
+            let _ = self.lifecycle.pass_matched();
+        }
+        for seg in text.split('\r') {
+            if self.patterns.fail_line.is_none()
+                && self.patterns.fail.as_ref().is_some_and(|r| r.is_match(seg))
+            {
+                self.patterns.fail_line = Some(quote_line(seg));
+                let _ = self.lifecycle.fail_matched();
+            }
+        }
     }
 
     fn observed(&mut self, events: Vec<EventKind>, observer: &dyn Observer) {
@@ -920,12 +972,34 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
     let started_ms = now_ms();
     let dir = store.run_dir(run);
     crate::store::private_dir(&dir)?;
+    // Declared patterns were validated at config load; a stored spec that
+    // no longer compiles cannot judge its run, which then errors.
+    let compile = |field: &'static str, p: &Option<String>| -> Result<Option<regex::Regex>> {
+        p.as_deref()
+            .map(|p| {
+                crate::config::compile_pattern(&row.suite, field, p)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
+            })
+            .transpose()
+    };
+    let patterns = Patterns {
+        pass: compile("pass", &spec.pass)?,
+        fail: compile("fail", &spec.fail)?,
+        ..Patterns::default()
+    };
+    // The declared inputs are fixed before the run starts (spec/run.qnt).
+    let mut lifecycle = Lifecycle::new();
+    if patterns.pass.is_some() {
+        let _ = lifecycle.declare_pass();
+    }
+    let _ = lifecycle.start();
     let mut sup = Supervisor {
         store,
         run: run.to_owned(),
         seq: 0,
         pending: Vec::new(),
-        lifecycle: Lifecycle::at(Status::Running),
+        lifecycle,
+        patterns,
         attempts: BTreeMap::new(),
         output: crate::store::private_file(&dir.join("output.log"))?,
         distiller: crate::output::Distiller::default(),
@@ -1403,6 +1477,23 @@ fn observe_child(
         });
     }
     let mut warnings = report.warnings;
+    // A declared pass line is evidence a run that saw no test lacks: the
+    // exit code is no longer all that backs the pass (ADR 0040 section 5).
+    if sup.patterns.pass_line.is_some() {
+        warnings.retain(|w| w != NO_TEST_OBSERVED);
+        // A selection that showed no test is not verified by a pass line
+        // (ADR 0017): the line says the command got through, not that the
+        // selected test ran.
+        if let Some(sel) = &spec.selection
+            && sup.lifecycle.outcomes().is_empty()
+            && sup.lifecycle.open().is_empty()
+            && !from_files
+        {
+            warnings.push(format!(
+                "selection {sel:?}: no test was observed, so the pass line does not show the selection ran any test"
+            ));
+        }
+    }
     // Through a container client the test process is elsewhere: say what an
     // injected report needs there (round 16: `./dev` neither forwarded
     // PYTEST_ADDOPTS nor mounted the report's directory).
@@ -1844,6 +1935,19 @@ fn observe_child(
             sup.emit(EventKind::RunNote { message: c.clone() });
         }
     }
+    // The run's own words, where a declared pattern decided it (ADR 0040).
+    if status == Status::Finished {
+        if let Some(l) = &sup.patterns.fail_line {
+            reason.get_or_insert_with(|| format!("fail pattern matched: {l:?}"));
+        } else if spec.pass.is_some() && sup.patterns.pass_line.is_none() && exit_code == Some(0) {
+            reason.get_or_insert_with(|| {
+                format!(
+                    "pass pattern not seen: no line of the output matched {:?}",
+                    spec.pass.as_deref().unwrap_or_default()
+                )
+            });
+        }
+    }
     let _ = sup.lifecycle.exited(exit_code);
     // Tests still open at the end become errored (spec: end closes open tests).
     let closed = sup.lifecycle.end(status).unwrap_or_default();
@@ -1973,6 +2077,14 @@ fn observe_child(
             ),
         });
     }
+    // The line that backs a declared pass, quoted with the run.
+    if outcome == Outcome::Passed
+        && let Some(l) = sup.patterns.pass_line.clone()
+    {
+        sup.emit(EventKind::RunNote {
+            message: format!("pass pattern matched: {l:?}"),
+        });
+    }
     for key in closed {
         let unique = key.as_str();
         let attempt = sup.attempts.get(unique).copied().unwrap_or(1).to_string();
@@ -2038,6 +2150,11 @@ fn observe_child(
     crate::output::enforce_budget(store, crate::output::BUDGET_BYTES)?;
     crate::output::sweep(store)
 }
+
+/// The warning of a pass in which prova saw no test: only the exit code
+/// backs it (ADR 0017). The headline names it, and a declared `pass` match
+/// replaces it (ADR 0040 section 5).
+pub const NO_TEST_OBSERVED: &str = "no test was observed: this verdict rests on the exit code only";
 
 /// The reason prefix of a pytest run that ran no test (exit 4 or 5).
 pub const PYTEST_NO_TEST: &str = "pytest ran no test";
@@ -3885,6 +4002,11 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
     if row.status == Status::Finished
         && matches!(row.outcome, Some(Outcome::Failed | Outcome::Errored))
         && counts.results() == 0
+        // A declared pattern decided it (ADR 0040): the detail says why, and
+        // the environment is not the suspect.
+        && !row.reason.as_deref().is_some_and(|r| {
+            r.starts_with("fail pattern matched") || r.starts_with("pass pattern not seen")
+        })
         // Quiet output: the framework counted tests, so tests ran and the
         // failure came after them (round 16: a lint step's failure got a
         // `forget` hint).

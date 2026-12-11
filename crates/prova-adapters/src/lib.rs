@@ -581,7 +581,7 @@ impl Observer for Ladder {
                 )),
                 None => report
                     .warnings
-                    .push("no test was observed: this verdict rests on the exit code only".into()),
+                    .push(prova_core::engine::NO_TEST_OBSERVED.into()),
             }
         } else if !outcomes.is_empty()
             && outcomes

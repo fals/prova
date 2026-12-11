@@ -126,6 +126,27 @@ inject = ["pytest-reportlog"] # every test live; or "pytest-junit", "go-nocache"
                               # also: prova run --inject <recipe> -- <command>
 ```
 
+A command that is no test framework but prints its own verdict (a QEMU
+boot that ends with `boot-qwen: ok`) declares it, so prova does not rest on
+the exit code alone:
+
+```toml
+[suite.boot-qwen]
+run = "scripts/boot-qwen.sh"
+pass = "^boot-qwen: ok$"     # exit 0 and a matching line: PASSED, the line quoted
+fail = "kernel panic|BUG:"   # a matching line fails the run, even at exit 0
+```
+
+Both are Rust [`regex`](https://docs.rs/regex) patterns, matched line by
+line against the run's whole stdout and stderr (not the kept excerpt), with
+terminal colour removed. A `fail` match wins over `pass`; with `pass`
+declared, exit 0 and no match fails the run (`pass pattern not seen`, exit
+1); a non-zero exit, a failing test and the checks that catch a false pass
+still fail it. A match is evidence: the pass counts as verified, and the
+matched line is quoted with the run. Without patterns, a run that saw no
+test says in its headline that the verdict comes from the exit code only.
+A bad regex is a usage error (exit 2) that names the suite.
+
 Every test live with its duration (native level): Rust via cargo-nextest's
 libtest JSON (`prova adopt` proposes it when nextest 0.9.66+ is installed), Go via
 `go test -json`, Python via `inject = ["pytest-reportlog"]`, Vitest via

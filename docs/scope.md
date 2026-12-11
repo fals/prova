@@ -23,6 +23,9 @@ its process tree. Where it cannot know, it says so and does not guess.
 - quarantine that names known flaky tests in the open and never makes a run
   pass;
 - test sizes from what tests used, slowest tests, diffs between runs;
+- a suite declaring its own verdict for a command that prints one (`pass` and
+  `fail` patterns in `prova.toml`, matched on the run's whole output), and
+  saying in the headline when a run's verdict rests on the exit code only;
 - `prova adopt` proposing a `prova.toml` and verifying single-test selection.
 
 **Fidelity** rises with what the tools print: opaque process, result files
@@ -74,6 +77,14 @@ prova's output piped into other commands, reads of `prova.db`, and a
 ## Known limits
 
 What follows from the rules above, so it is not a surprise:
+
+- **A declared `pass` or `fail` pattern matches any line any process
+  prints**: a debug `echo`, `set -x` output, a `cat` of expected output. A
+  line split across stdout and stderr is not joined, and a `\r`-redrawn
+  line is matched by segment. Anchor the pattern and choose a line only a
+  success (or a failure) prints; prova refuses a pattern that matches an
+  empty line, and a `pass` that a generic line (`x`, `ok`, `a b`) matches (`.`, `\w`). `pass` is matched on what a terminal shows (the last `\r` segment); `fail` on every segment. A pass match does not verify a selection (`--select`) in which
+  no test was observed.
 
 - **A known flaky test makes every pass of its suite unverified**, and
   `last green` stays at the last pass without one. A quarantine names the

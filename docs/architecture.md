@@ -493,7 +493,9 @@ passed only on a retry (flaky, not green). Impossible or replayed results
 (a test longer than the whole run, durations identical to an earlier run's,
 no CPU used, result files another run may have written at the same time)
 make the pass unverified and keep the run out of history. A suite that runs
-no tests on purpose declares `expect_tests = false`.
+no tests on purpose declares `expect_tests = false`. A suite whose command prints
+its own verdict declares `pass` and `fail` patterns (ADR 0040 section 5): a
+match is evidence, and the run fails when a declared `pass` line never appears.
 
 **Events** are JSON Lines with schema [`schemas/event.v1.json`](../schemas/event.v1.json):
 `run_started`, `test_started`, `test_slow`, `test_finished`, `run_stalled`,
@@ -502,7 +504,7 @@ monotonic `seq` and `ts_ms`.
 
 **Configuration** is optional: `prova.toml` names suites (`run`, `select` with
 `{filter}`, `size`, `stall_after`, `kill_after`, `results`, `adapter`,
-`inject`, `expect_tests`), and a top-level `env = [...]` lists extra
+`inject`, `expect_tests`, `pass`, `fail`), and a top-level `env = [...]` lists extra
 environment variables whose values are recorded with each run.
 Environment read by prova: `PROVA_HOME`, `PROVA_ACTOR`. Given to the
 command: `PROVA_RUN_ID`, `PROVA_FILTER` (the selection), and
