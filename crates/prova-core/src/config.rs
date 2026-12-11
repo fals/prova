@@ -345,7 +345,31 @@ pub fn compile_pattern(
             ),
         });
     }
+    // A `pass` found anywhere in a line matches a command echo (make prints
+    // the recipe) or a shell trace (`+ MSG='...'`) as readily as the success.
+    if field == "pass" && !starts_anchored(pattern) {
+        return Err(ConfigError::Pattern {
+            suite: suite.into(),
+            field,
+            pattern: pattern.into(),
+            error: "anchor it to the start of the line the success prints (`^...`), because a command echo or a shell trace also contains the text".into(),
+        });
+    }
     Ok(re)
+}
+
+/// Whether a pattern begins with `^`, after any leading `(?flags)` groups.
+fn starts_anchored(pattern: &str) -> bool {
+    let mut rest = pattern;
+    while let Some(r) = rest.strip_prefix("(?") {
+        match r.split_once(')') {
+            Some((flags, after)) if flags.chars().all(|c| c.is_ascii_alphabetic() || c == '-') => {
+                rest = after;
+            }
+            _ => break,
+        }
+    }
+    rest.starts_with('^')
 }
 
 /// Implicit suite name for a bare command (ADR 0013): same command in the
@@ -1606,6 +1630,28 @@ mod declared_verdict_tests {
             let e = c.check_patterns().unwrap_err();
             assert!(e.is_usage() && e.to_string().contains("empty line"), "{p}");
         }
+    }
+
+    #[test]
+    fn a_pass_must_start_at_the_line_start_after_flag_groups() {
+        for ok in ["^boot ok", "(?i)^boot ok", "(?i)(?m)^boot ok", "(?-u)^x1y"] {
+            assert!(compile_pattern("s", "pass", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "ALL TESTS PASSED",
+            "x^done",
+            "(a|^b)ok",
+            "(?i)ALL PASSED",
+            "\\s*^boot ok",
+        ] {
+            let e = compile_pattern("s", "pass", bad).unwrap_err().to_string();
+            assert!(
+                e.contains("anchor it to the start of the line"),
+                "{bad}: {e}"
+            );
+        }
+        // `fail` stays unanchored.
+        assert!(compile_pattern("s", "fail", "panic").is_ok());
     }
 
     #[test]

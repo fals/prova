@@ -33,7 +33,11 @@ needs attention.
    `prova history <test>`. Do not script over `--json` either: read it
    whole. A view you need is missing? Say so (a prova bug); do not build it
    with a script. In Claude Code, `prova init` installs a `prova guard`
-   hook that blocks prova output piped into other commands, reads of
+   hook that blocks prova output piped into other commands or sent to a
+   file or `/dev/null` (`prova run unit > out.txt`, `>/dev/null 2>&1`: the
+   final block is the result, so read it whole; `prova output <run>` has the
+   log, `prova exp export <name> --output f` the evidence; `2>&1` is fine),
+   reads of
    `prova.db` and `catalog.db`, and a `prova.toml` suite's command run without
    prova (so only once `prova.toml` exists: adopt first); its message names the
    command to use. If your tool calls are shorter than 9 minutes, pass
@@ -85,6 +89,10 @@ needs attention.
    (`PASSED  run 7e3230d1  suite small  206ms  exit 0  tests: 2 passed, ...`
    then `next: done`).
 
+   When every suite passed but one without a test seen (or with a
+   warning), the batch headline says so: `PASSED (unverified)  batch b-...
+   2 passed unverified`; read the warnings below it.
+
    Many worktrees share one prova home. `prova status` lists the runs of the
    worktree you are in and says so on its first line; `prova status --repo`
    lists every worktree's; `last` (`prova status last`, `wait last`, `output last`)
@@ -134,7 +142,8 @@ needs attention.
      `prova output` for it: declare it in the suite, `pass = "<regex>"`
      (and `fail = "<regex>"` for a failure line), in `prova.toml`. The
      next run says `PASSED`, quotes the line (`note: pass pattern matched:
-     "boot-qwen: ok"`; anchor it `^...$` and pick a line only success
+     "boot-qwen: ok"`; a `pass` must start with `^` or it is refused (exit 2): a make echo or
+     `set -x` trace also contains the text; pick a line only success
      prints, since any line from any process counts), and fails with `detail: pass pattern not seen` when
      the line is missing, however long the log. `fail = ` matches fail the
      run even at exit 0 (`detail: fail pattern matched: "..."`). See
@@ -211,8 +220,11 @@ raise `lock_wait_max` in the suite and run again.
 - Commands other tools have do not exist here, and prova says the real one
   (exit 2): `prova show`, `runs`, `report` are `prova status [run]`;
   `prova list` is `prova status` (runs) or `prova exp list` (experiments);
-  `prova log` is `prova output [run]` (or `prova exp log <name>`);
-  `prova compare` is `prova diff <base> <head>`.
+  `prova log`, `logs` are `prova output <run>` (or `prova exp log <name>`);
+  `prova results` is `prova status <run>`; `prova rerun` is `prova run
+  <suite> --select <test>`; `prova test` is `prova run <suite>`;
+  `prova compare` is `prova diff <base> <head>`; `prova exp show` and
+  `prova exp compare` are `prova exp status <name>`.
   ```
   $ prova show last
   prova: error: `prova show` is not a command: a run's result is `prova status [RUN]`; its output is `prova output [RUN]`

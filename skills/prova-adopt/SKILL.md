@@ -87,7 +87,10 @@ project's test scripts, Makefile or CI config to adopt prova.
    prova keeps. Declare `pass` when exit 0 alone proves too little (a script
    that exits 0 after a failed step); declare `fail` for a known failure
    line. A `fail` match wins over `pass`, a non-zero exit still fails, and a
-   pass line never excuses a failing test. Always anchor (`^...$`) and pick
+   pass line never excuses a failing test. A `pass` must start with `^` (after any `(?i)` flags): an
+   unanchored one is refused at load (exit 2), because a command echo (make
+   prints each recipe line) or a shell trace (`+ MSG='ALL PASSED'`) also
+   contains the text and would verify a run whose script exited 1. Pick
    a line only a success prints: any line from any process counts (a debug
    `echo`, `set -x`, a `cat` of expected output), so `Done` or `ok` that
    also prints after a failed step proves nothing. A pattern that matches
@@ -97,15 +100,22 @@ project's test scripts, Makefile or CI config to adopt prova.
    (`# pass = '...'`); confirm the line appears only on success, then
    remove the `#`. It proposes nothing for a generic word (`done`, `ok`),
    a last line that does not read as success, or output with failure
-   words, and says a pattern can be declared. A bad regex is a usage error (exit 2) that
-   names the suite. Do not declare a pattern for a suite prova already sees
+   words, and says a pattern can be declared. A bad or unanchored regex is a usage error (exit 2) that
+   names the suite and the field:
+
+   ```
+   error: suite boot-qwen: invalid `pass` pattern "boot-qwen: ok": anchor it to the start of the line the success prints (`^...`), because a command echo or a shell trace also contains the text
+   ```
+
+   Do not declare a pattern for a suite prova already sees
    at a higher level: its tests are the evidence.
 
    With `pass` declared, a run that prints the line:
 
    ```
-   run efc50410  suite boot-qwen  `scripts/boot-qwen.sh`
-   PASSED  51ms  exit 0  level opaque (run outcome only)  code nogit
+   run 5ac1e689 started; waiting up to 9m00s for the result
+   PASSED  run 5ac1e689  suite boot-qwen  31ms  exit 0
+   command: `scripts/boot-qwen.sh`  level opaque (run outcome only)  code nogit
    note: pass pattern matched: "boot-qwen: ok"
    next: done
    ```
@@ -113,8 +123,14 @@ project's test scripts, Makefile or CI config to adopt prova.
    and one that does not (the log was long; prova still read all of it):
 
    ```
-   FAILED  36ms  exit 0  level opaque (run outcome only)  code nogit
+   run 7cae3e42 started; waiting up to 9m00s for the result
+   output (last 1 lines):
+     | booting
+   FAILED  run 7cae3e42  suite boot-qwen  31ms  exit 0
+   command: `scripts/boot-qwen.sh`  level opaque (run outcome only)  code nogit
    detail: pass pattern not seen: no line of the output matched "^boot-qwen: ok$"
+   history: 1 earlier finished run of this suite (full runs); last green: run 5ac1e689 at nogit; on this exact code: passed
+   next: prova output 7cae3e42 --tail 200
    ```
 
 6. `.prova/` must be in `.gitignore`: `prova init` (the command that

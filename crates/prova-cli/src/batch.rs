@@ -403,6 +403,9 @@ fn print_batch(id: &str, mode: UntilArg, rows: &[Row], stopper: Option<usize>, c
         .map(|(n, _, _)| n.as_str())
         .collect();
     let verdict = match code {
+        // A pass that needs reading is said in the headline, as a lone
+        // run's is (RC1 of 0.4.0).
+        exit::PASSED if unverified > 0 => "PASSED (unverified)".to_owned(),
         exit::PASSED => "PASSED".to_owned(),
         exit::RUNNING if ran.iter().all(|s| s.status.is_terminal()) => "RUNNING".to_owned(),
         // The headline of the suite that decided the exit code.

@@ -1188,6 +1188,13 @@ fn protocol_from(
 ) -> Result<experiment::Protocol> {
     let specs = spec_files(&a.specs, root)?;
     let guardrails = parse_guardrails(&a.guardrails)?;
+    if let Some(g) = guardrails.iter().find(|g| g.metric == a.metric) {
+        return Err(UsageError(format!(
+            "guardrail {} is the primary metric: a guardrail is another metric that must not get worse; the primary is what the experiment tries to improve",
+            g.metric
+        ))
+        .into());
+    }
     Ok(experiment::Protocol {
         metric: a.metric.clone(),
         unit: a.unit.clone(),
@@ -2443,6 +2450,32 @@ fn exp(cmd: ExpCmd) -> Result<u8> {
             verbose,
             json,
         } => {
+            // Every name must be an experiment, and each one that is not is
+            // said at once (a usage mistake, exit 2), with what a comparison
+            // id is for when that is what was typed.
+            let missing: Vec<String> = name
+                .iter()
+                .filter(|n| experiment::get(&store, n).is_err())
+                .map(|n| {
+                    let owner: Option<String> = store
+                        .conn()
+                        .query_row(
+                            "SELECT experiment FROM comparisons WHERE id = ?1",
+                            [n],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    match owner {
+                        Some(e) => {
+                            format!("{n} is a comparison id; prova exp status {e} --comparison {n}")
+                        }
+                        None => format!("no experiment named {n:?}; `prova exp list` shows them"),
+                    }
+                })
+                .collect();
+            if !missing.is_empty() {
+                return Err(UsageError(missing.join("\n")).into());
+            }
             if let [one] = name.as_slice() {
                 let r = experiment::report_at(&store, one, comparison.as_deref())?;
                 render::experiment(&r, json, verbose);
@@ -2734,8 +2767,20 @@ fn guessed_command(e: &clap::Error) -> Option<String> {
     let Some(ContextValue::String(guess)) = e.get(ContextKind::InvalidSubcommand) else {
         return None;
     };
-    // Only at the top level: `prova exp show` is not `prova show`.
-    if std::env::args().nth(1).as_deref() != Some(guess.as_str()) {
+    // `prova exp show` and `prova exp compare` are not `prova show`: they
+    // get the experiment command.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("exp")
+        && args.get(2).map(String::as_str) == Some(guess.as_str())
+    {
+        return matches!(guess.as_str(), "show" | "compare" | "info" | "results").then(|| {
+            format!(
+                "`prova exp {guess}` is not a command: an experiment's verdict, metrics and decisions are `prova exp status NAME`"
+            )
+        });
+    }
+    // Otherwise only at the top level.
+    if args.get(1).map(String::as_str) != Some(guess.as_str()) {
         return None;
     }
     let use_instead = match guess.as_str() {
@@ -2744,8 +2789,15 @@ fn guessed_command(e: &clap::Error) -> Option<String> {
         }
         "runs" => "the recent runs are `prova status`",
         "list" => "recent runs are `prova status`; experiments are `prova exp list`",
-        "log" => {
-            "a run's output is `prova output [RUN]`; an experiment's logs are `prova exp log NAME`"
+        "log" | "logs" => {
+            "a run's output is `prova output <run>`; an experiment's logs are `prova exp log NAME`"
+        }
+        "results" => "a run's result is `prova status <run>`; the recent runs are `prova status`",
+        "rerun" => {
+            "run one test again with `prova run <suite> --select <test>`; the whole suite is `prova run <suite>`"
+        }
+        "test" => {
+            "run a suite with `prova run <suite>` (several: `prova run a b c`); any command: `prova run -- <command>`"
         }
         "compare" => {
             "two runs, test by test, are `prova diff BASE HEAD`; an experiment's comparison is `prova exp status NAME`"

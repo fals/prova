@@ -147,6 +147,13 @@ fn walk(root: &Path, dir: &Path, depth: usize, f: &mut dyn FnMut(&str, &Path)) {
             if SKIP_DIRS.contains(&name.as_ref()) {
                 continue;
             }
+            // Another checkout of the repository (an agent's git worktree
+            // under the root) is not this run's tree: its files change
+            // whenever its owner works, and a committed corpus file
+            // written fresh by `git worktree add` read as a failing test.
+            if is_linked_worktree(&path) {
+                continue;
+            }
             // Build output under target/ is huge: only enter result dirs.
             if rel.starts_with("target/")
                 && depth == 1
@@ -159,6 +166,17 @@ fn walk(root: &Path, dir: &Path, depth: usize, f: &mut dyn FnMut(&str, &Path)) {
             f(&rel, &path);
         }
     }
+}
+
+/// Whether `dir` is the root of a linked git worktree: its `.git` is a file
+/// pointing into the main repository's `worktrees/` directory. (A submodule's
+/// `.git` file points into `modules/`, and is still searched.)
+fn is_linked_worktree(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(".git")).is_ok_and(|text| {
+        text.trim_start()
+            .strip_prefix("gitdir:")
+            .is_some_and(|p| p.contains("/worktrees/") || p.contains("\\worktrees\\"))
+    })
 }
 
 /// Minimal glob: `**` spans directories, `*` and `?` stay within one.

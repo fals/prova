@@ -25,8 +25,13 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     Piped,
+    /// Its stdout goes to a file or `/dev/null`: the result is never read.
+    Redirected,
     Store,
-    Suite { suite: String, key: String },
+    Suite {
+        suite: String,
+        key: String,
+    },
 }
 
 impl Block {
@@ -46,6 +51,16 @@ Read it whole: it is compact, failures first, and ends with warnings and the
   prova exp wait <name> --max-wait 1h short while running, full at the end
   prova ... --json                    structured: read it whole
 If a view you need is missing, say so (it is a prova bug); do not script around it."
+                .to_owned(),
+            Block::Redirected => "\
+Blocked by prova guard: prova's output is sent to a file or /dev/null.
+The final block is the result: read it whole. It is compact, failures first,
+and ends with `next:`; sent away, the verdict and the warnings are never read.
+  prova output <run> --tail N         the run's own log, when you want it
+  prova status <run>                  the result again, any time
+  prova exp export <name> --output f  an experiment's evidence, written to a file
+Only prova's stdout counts: `2>&1` and `2>/dev/null` are fine, and so are
+`prova completions bash > file` and `prova --help > file`."
                 .to_owned(),
             Block::Store => "\
 Blocked by prova guard: prova.db is prova's store, not an interface.
@@ -306,6 +321,15 @@ fn check_depth(cx: &Cx<'_>, command: &str, depth: usize, dir: Option<PathBuf>) -
             if stage.sinks && (prova && !prints_a_file(&words) || runs_prova(&words, depth)) {
                 return Some(Block::Piped);
             }
+            // `prova run unit > out.txt`, `>/dev/null 2>&1`: the result is
+            // sent where nobody reads it. Only stdout counts (`2>&1` and
+            // `2>/dev/null` stay), and `prova completions > file` is an
+            // install, not a result.
+            if (stage.holds_prova || prova && !prints_a_file(&words) || runs_prova(&words, depth))
+                && redirects_stdout(&stage.text)
+            {
+                return Some(Block::Redirected);
+            }
             let Some(program) = words.first() else {
                 continue;
             };
@@ -389,6 +413,18 @@ fn is_listing(words: &[String]) -> bool {
     ];
     if words.iter().any(|w| FLAGS.contains(&w.as_str())) {
         return true;
+    }
+    // `bash -n script` only parses the script: it runs nothing.
+    if is_shell(&words[0]) {
+        let k = first_operand(words).unwrap_or(words.len());
+        if words[1..k].iter().any(|w| {
+            w.starts_with('-')
+                && !w.starts_with("--")
+                && w[1..].chars().all(|c| c.is_ascii_alphabetic())
+                && w.contains('n')
+        }) {
+            return true;
+        }
     }
     // `-h` alone is help; with other words it may mean something else, and
     // `-V` is verbose for `ctest` and `mvn` (they run tests).
@@ -615,12 +651,82 @@ fn runs_prova(words: &[String], depth: usize) -> bool {
     })
 }
 
-/// prova subcommands whose output is meant for another program.
+/// prova subcommands whose output is meant for another program or is not a
+/// result: completions, the version, and help at any depth (`prova run
+/// --help`). Words after `--` belong to the command prova runs.
 fn prints_a_file(words: &[String]) -> bool {
+    let ours = words.iter().take_while(|w| *w != "--").skip(1);
     matches!(
         words.get(1).map(String::as_str),
         Some("completions" | "--version" | "-V" | "--help" | "-h" | "help")
-    )
+    ) || ours
+        .into_iter()
+        .any(|w| matches!(w.as_str(), "--help" | "-h"))
+}
+
+/// Does the stage send its stdout to a file or `/dev/null` (`>`, `>>`, `>|`,
+/// `&>`, `1>`, `>&file`)? Not `2>&1`, `2>file` or `>&2`. Quoted text is
+/// not read.
+fn redirects_stdout(text: &str) -> bool {
+    let c: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '\\' => i += 2,
+            '\'' => {
+                i += 1;
+                while i < c.len() && c[i] != '\'' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '"' => {
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            '>' => {
+                // The file descriptor: the digits before it, when they
+                // stand alone (`2>`), not the end of a word (`x2>`).
+                let mut s = i;
+                while s > 0 && c[s - 1].is_ascii_digit() {
+                    s -= 1;
+                }
+                let fd: String = if s == 0 || c[s - 1].is_whitespace() {
+                    c[s..i].iter().collect()
+                } else {
+                    String::new()
+                };
+                if fd.is_empty() && i > 0 && c[i - 1] == '&' {
+                    return true;
+                }
+                let mut k = i + 1;
+                if matches!(c.get(k), Some('>' | '|')) {
+                    k += 1;
+                }
+                if !fd.is_empty() && fd != "1" {
+                    i = k;
+                    continue;
+                }
+                // `>&2` and `1>&2` copy a descriptor; `>&file` is a file.
+                if c.get(k) == Some(&'&')
+                    && c.get(k + 1)
+                        .is_some_and(|n| n.is_ascii_digit() || *n == '-')
+                {
+                    i = k + 1;
+                    continue;
+                }
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Programs that read a database or run code that may (`sqlite3 prova.db`,
@@ -1489,7 +1595,6 @@ mod tests {
         let s = suites();
         let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
         ok("prova exp status e 2>&1");
-        ok("prova run unit >/dev/null 2>&1 || echo failed");
         ok("echo x | prova exp new e -- ./w.sh");
         ok("git commit -m 'use prova status | grep'");
         ok("git commit -F - <<'EOF'\nprova exp status e | grep x\ngo test ./...\nEOF\n");
@@ -1993,8 +2098,93 @@ mod tests {
         piped("((prova status) | grep x)");
     }
 
+    /// RC1 of 0.4.0: `prova ... > file`, `>/dev/null 2>&1` and
+    /// `prova exp wait X >/dev/null` sent the result away unread.
+    #[test]
+    fn guard_blocks_prova_output_sent_to_a_file_or_dev_null() {
+        let s = suites();
+        let redirected = |c: &str| assert_eq!(check(c, &s), Some(Block::Redirected), "{c:?}");
+        redirected("prova run unit > out.txt");
+        redirected("prova run unit >out.txt");
+        redirected("prova run unit >> out.txt");
+        // `>|` reads as a pipe to the parser: blocked either way.
+        assert!(check("prova run unit >| out.txt", &s).is_some());
+        redirected("prova run unit &> out.txt");
+        redirected("prova run unit &>> out.txt");
+        redirected("prova run unit 1> out.txt");
+        redirected("prova run unit 1>> out.txt");
+        redirected("prova run unit >/dev/null 2>&1 || echo failed");
+        redirected("prova exp wait X >/dev/null");
+        redirected("prova exp wait X --max-wait 1h > /dev/null");
+        redirected("prova status r 2>&1 > out.txt");
+        redirected("prova status r >&out.txt");
+        redirected("prova run unit --until done >/dev/null; echo $?");
+        redirected("FOO=1 prova run unit > f");
+        redirected("timeout 60 prova run unit > f");
+        redirected("cd x && prova run unit > f");
+        redirected("{ prova run unit; } > f");
+        redirected("( prova run unit ) >/dev/null");
+        redirected("bash -lc 'prova run unit > f'");
+        redirected("bash -lc 'prova run unit' > f");
+        redirected("sh -c \"prova status >/dev/null\"");
+        assert!(check("prova run unit > f | cat", &s).is_some());
+        // Only stdout counts, and only prova's own.
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        ok("prova run unit 2>&1");
+        ok("prova run unit 2>/dev/null");
+        ok("prova run unit 2> err.txt");
+        ok("prova run unit >&2");
+        ok("prova run unit 1>&2");
+        ok("prova run unit 2>&1 </dev/null");
+        ok("prova completions bash > /etc/bash_completion.d/prova");
+        ok("prova completions zsh >> ~/.zfunc/_prova");
+        ok("prova --help > help.txt");
+        ok("prova run --help >help.txt");
+        ok("prova --version > v.txt");
+        ok("echo hi > out.txt");
+        ok("echo 'prova status > f' > notes.txt");
+        ok("cargo build > build.log 2>&1");
+    }
+
+    /// Help is not a result: piping it is as fine as `prova --help | head`.
+    #[test]
+    fn guard_allows_help_to_be_filtered() {
+        let s = suites();
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        ok("prova --help | head");
+        ok("prova run --help | grep until");
+        ok("prova exp status --help | head -20");
+        ok("prova exp -h | less");
+        ok("prova help run | grep x");
+        // The words after `--` belong to the command prova runs.
+        assert_eq!(
+            check("prova run -- make --help | grep x", &s),
+            Some(Block::Piped)
+        );
+    }
+
+    /// `bash -n` only parses: it runs nothing, so it is no way around prova.
+    #[test]
+    fn guard_allows_a_shell_syntax_check_of_a_suite_script() {
+        let s = vec![("ok".to_owned(), suite_key("./ok.sh"))];
+        let ok = |c: &str| assert_eq!(check(c, &s), None, "{c:?}");
+        ok("bash -n ./ok.sh");
+        ok("sh -n ok.sh");
+        ok("bash -xn ./ok.sh");
+        assert!(check("bash ./ok.sh", &s).is_some());
+        assert!(check("bash -x ./ok.sh", &s).is_some());
+        assert!(check("./ok.sh -n", &s).is_some());
+    }
+
     #[test]
     fn every_block_names_what_to_run_instead() {
+        let m = Block::Redirected.message();
+        assert!(
+            m.contains("read it whole")
+                && m.contains("prova output <run>")
+                && m.contains("exp export <name> --output"),
+            "{m}"
+        );
         assert!(
             Block::Piped
                 .message()

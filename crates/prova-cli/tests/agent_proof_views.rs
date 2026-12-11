@@ -211,7 +211,11 @@ fn exp_status_of_several_experiments_is_one_short_block_each() {
             let l = lines(block);
             assert!(l[0].starts_with(&format!("experiment {name}")), "{out}");
             assert!(l.last().unwrap().starts_with("next:"), "{out}");
-            assert!(l.len() <= 5, "short block, headline to next:\n{block}");
+            let base = l
+                .iter()
+                .filter(|x| !x.trim_start().starts_with("caveat:"))
+                .count();
+            assert!(base <= 5, "short block, headline to next:\n{block}");
             assert!(block.contains("wall_ms"), "the primary row:\n{block}");
         }
         assert!(
@@ -349,6 +353,10 @@ fn a_guessed_command_gets_the_real_one() {
         ("list", "prova exp list"),
         ("log", "prova output"),
         ("compare", "prova diff"),
+        ("results", "prova status <run>"),
+        ("rerun", "prova run <suite> --select <test>"),
+        ("test", "prova run <suite>"),
+        ("logs", "prova output <run>"),
     ] {
         let o = prova(&d, &[guess, "last"]);
         assert_eq!(o.status.code(), Some(2), "{guess}: {}", text(&o));
@@ -359,6 +367,18 @@ fn a_guessed_command_gets_the_real_one() {
         );
         assert!(err.contains(want), "{guess}: {err}");
         assert!(o.stdout.is_empty(), "{guess}");
+    }
+    // The same guesses under `exp` name `prova exp status`.
+    for guess in ["show", "compare"] {
+        let o = prova(&d, &["exp", guess, "e"]);
+        assert_eq!(o.status.code(), Some(2), "{guess}: {}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            err.starts_with(&format!(
+                "prova: error: `prova exp {guess}` is not a command"
+            )) && err.contains("prova exp status"),
+            "{guess}: {err}"
+        );
     }
     // Any other unknown command keeps clap's message.
     let o = prova(&d, &["frobnicate"]);
@@ -392,9 +412,72 @@ fn a_ref_given_to_exp_candidate_says_how_to_measure_a_commit() {
 fn an_unknown_name_among_several_prints_nothing_and_fails() {
     let d = two_experiments("unknown");
     let o = prova(&d, &["exp", "status", "fast", "nope", "slow"]);
-    assert_eq!(o.status.code(), Some(4), "{}", text(&o));
+    // A mistake in how prova was asked (RC1 of 0.4.0): exit 2.
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
     assert!(o.stdout.is_empty(), "{}", stdout(&o));
     assert!(text(&o).contains("nope"), "{}", text(&o));
+    // Every missing name is said, not only the first.
+    let o = prova(&d, &["exp", "status", "nope", "fast", "also-nope"]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(o.stdout.is_empty(), "{}", stdout(&o));
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(err.contains("nope") && err.contains("also-nope"), "{err}");
+}
+
+/// RC1 of 0.4.0: a comparison id given where an experiment name goes says
+/// what it is and the command that takes it.
+#[test]
+fn a_comparison_id_given_as_a_name_says_how_to_use_it() {
+    let d = two_experiments("cmpid");
+    let o = prova(&d, &["exp", "status", "fast", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = v["comparison"]["id"].as_str().unwrap().to_owned();
+    for names in [vec![id.as_str()], vec!["fast", id.as_str()]] {
+        let mut args = vec!["exp", "status"];
+        args.extend(names);
+        let o = prova(&d, &args);
+        assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            err.contains(&format!(
+                "{id} is a comparison id; prova exp status fast --comparison {id}"
+            )),
+            "{err}"
+        );
+    }
+}
+
+/// RC1 of 0.4.0: a guardrail that is the primary metric is a usage error.
+#[test]
+fn a_guardrail_that_is_the_primary_metric_is_a_usage_error() {
+    let d = repo("grprimary", "0.01");
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "g",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "wall_ms",
+            "--better",
+            "lower",
+            "--guardrail",
+            "wall_ms:higher",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        err.contains("wall_ms") && err.contains("primary metric"),
+        "{err}"
+    );
+    // Nothing was recorded.
+    let o = prova(&d, &["exp", "status", "g"]);
+    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
 }
 
 /// Review of #168: the hypothesis is cut by characters, not bytes.

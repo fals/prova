@@ -616,9 +616,19 @@ fn history_line(h: &serde_json::Value) -> String {
     }
     match h["last_passed"].as_object() {
         Some(p) => parts.push(format!(
-            "last green: run {} at {}",
+            "last green: run {} at {}{}",
             p["run"].as_str().unwrap_or(""),
-            p["code"].as_str().unwrap_or("")
+            p["code"].as_str().unwrap_or(""),
+            // The pass of this worktree says nothing more; another
+            // worktree's is named as such (ADR 0040 section 4).
+            match p["from"].as_str() {
+                Some("this worktree") | None => "",
+                Some(_) => " (of another worktree, at an ancestor of this commit)",
+            }
+        )),
+        None if h["other_worktree_pass"].is_string() => parts.push(format!(
+            "no pass in this worktree, and the last green of another worktree (run {}) is not an ancestor of this commit",
+            h["other_worktree_pass"].as_str().unwrap_or("")
         )),
         // "None of them passed" about zero runs reads as a verdict (round 9).
         None if n > 0 => parts.push(match h["unverified_passes"].as_u64().unwrap_or(0) {
@@ -1503,6 +1513,36 @@ pub fn experiment_brief(r: &prova_core::experiment::Report) {
         .and_then(primary_row)
     {
         println!("{row}");
+    }
+    // What a plain ACCEPT or REJECT would hide: the caveats, and the
+    // guardrail that rejected or did not show it held, with its own line.
+    let caveats: Vec<&str> = c
+        .result
+        .as_ref()
+        .and_then(|res| res["caveats"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let reason = c
+        .result
+        .as_ref()
+        .and_then(|res| res["reason"].as_str())
+        .unwrap_or("");
+    for m in c
+        .metrics
+        .iter()
+        .filter(|m| m.role == prova_core::exp_view::Role::Guardrail)
+    {
+        let named = |text: &str| text.contains(&format!("guardrail {} ", m.metric));
+        if (named(reason) || caveats.iter().any(|c| named(c)))
+            && let Some(row) = primary_row(m)
+        {
+            println!("{row}");
+        }
+    }
+    for caveat in caveats {
+        println!("caveat: {}", clean(caveat));
     }
     println!("next: {}", exp_next(r, c, None));
 }

@@ -40,8 +40,11 @@ status` (tested only once decided), per-trial rows (`prova exp trials`), and
 the raw evidence behind every verdict (`prova exp export`).
 
 **Guard** (`prova guard`, installed by `prova init` for Claude Code): blocks
-prova's output piped into other commands, reads of `prova.db`, and a
-`prova.toml` suite's command run without prova.
+prova's output piped into other commands or sent to a file or `/dev/null`
+(`prova ... > file`, `>/dev/null 2>&1`; `2>&1` is allowed, and so are
+`prova completions > file` and `prova --help > file`), reads of `prova.db`,
+and a `prova.toml` suite's command run without prova (`bash -n script`, which
+only parses, is not a run).
 
 ## Not promised
 
@@ -78,10 +81,22 @@ prova's output piped into other commands, reads of `prova.db`, and a
 
 What follows from the rules above, so it is not a surprise:
 
+- **A result file is attributed to the run by when it changed, not by who
+  wrote it.** After the run, prova reads the JUnit and TRX files under the
+  workspace root that are new or changed since the run started. A suite in
+  a batch finds them as a lone run does. Another checkout of the repository
+  (a linked git worktree, such as an agent's under `.claude/worktrees/`) is
+  not searched: its files change when its owner works. Any other process
+  that writes a result file in the tree during the run, including a
+  background process an earlier suite left behind, is counted as this
+  run's; `results` globs add places, and prova does not tell the writers
+  apart.
+
 - **A declared `pass` or `fail` pattern matches any line any process
   prints**: a debug `echo`, `set -x` output, a `cat` of expected output. A
   line split across stdout and stderr is not joined, and a `\r`-redrawn
-  line is matched by segment. Anchor the pattern and choose a line only a
+  line is matched by segment. A `pass` must start with `^` (refused at load otherwise); a `fail`
+  may match anywhere. Choose a line only a
   success (or a failure) prints; prova refuses a pattern that matches an
   empty line, and a `pass` that a generic line (`x`, `ok`, `a b`) matches (`.`, `\w`). `pass` is matched on what a terminal shows (the last `\r` segment); `fail` on every segment. A pass match does not verify a selection (`--select`) in which
   no test was observed.

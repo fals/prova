@@ -1920,17 +1920,27 @@ fn work_comparison(
         }
         // A trial that waited on a lock held by another process: its time
         // leaves the wait out (ADR 0040 section 2), and it is said.
-        let waits: Vec<(u32, i64)> = {
+        let waits: Vec<(u32, i64, bool)> = {
             let mut stmt = store.conn().prepare(
-                "SELECT seq, lock_waited_ms FROM trials WHERE comparison = ?1 AND lock_waited_ms > 0 ORDER BY seq",
+                "SELECT seq, lock_waited_ms, warmup FROM trials WHERE comparison = ?1 AND lock_waited_ms > 0 ORDER BY seq",
             )?;
-            stmt.query_map(params![comparison], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map(params![comparison], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
-        if let Some((first, _)) = waits.first() {
+        if let Some((first, _, _)) = waits.first() {
             let total: f64 = waits.iter().map(|w| w.1 as f64).sum();
+            // A warmup trial's time is no sample: said, so the count is not
+            // read as scored trials that waited.
+            let warmups = waits.iter().filter(|w| w.2).count();
+            let of_them = if warmups > 0 {
+                format!(" ({warmups} of them warmup, which no verdict uses)")
+            } else {
+                String::new()
+            };
             caveats.push(format!(
-                "{} trial(s) waited on a file lock held by another process ({} in all): the wait is left out of their wall_ms and of the time limit; it was found by looking every 0.1 s, so each end of a wait is off by up to that; `prova exp log {exp} {first}` shows the first",
+                "{} trial(s){of_them} waited on a file lock held by another process ({} in all): the wait is left out of their wall_ms and of the time limit; it was found by looking every 0.1 s, so each end of a wait is off by up to that; `prova exp log {exp} {first}` shows the first",
                 waits.len(),
                 crate::exp_view::human(total, Some("ms"))
             ));

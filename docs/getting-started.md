@@ -145,7 +145,10 @@ declared, exit 0 and no match fails the run (`pass pattern not seen`, exit
 still fail it. A match is evidence: the pass counts as verified, and the
 matched line is quoted with the run. Without patterns, a run that saw no
 test says in its headline that the verdict comes from the exit code only.
-A bad regex is a usage error (exit 2) that names the suite.
+A `pass` must start with `^` (after any `(?i)` flags), because a command
+echo (make prints each recipe line) or a shell trace also contains the
+success text: an unanchored one is refused. A bad or unanchored regex is a
+usage error (exit 2) that names the suite and the field.
 
 Every test live with its duration (native level): Rust via cargo-nextest's
 libtest JSON (`prova adopt` proposes it when nextest 0.9.66+ is installed), Go via
@@ -323,7 +326,7 @@ oracle is rejected without being measured.
 | `.kiro/skills/`, `.junie/skills/` | Kiro, Junie: only when `.kiro/` or `.junie/` already exists |
 | a prova section in `AGENTS.md` | nearly every harness; it says where the skills are |
 | the same section in `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.rules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md` | only where the file already exists: a `CLAUDE.md` makes Claude Code skip `AGENTS.md`, Gemini CLI reads `GEMINI.md`, Zed reads only the first of these it finds |
-| a `prova guard` PreToolUse hook in `.claude/settings.json` (merged; other settings kept) | Claude Code: before each Bash call, blocks prova output piped into other commands, reads of `prova.db`, and a `prova.toml` suite's command run without prova, naming the prova command to use |
+| a `prova guard` PreToolUse hook in `.claude/settings.json` (merged; other settings kept) | Claude Code: before each Bash call, blocks prova output piped into other commands or sent to a file or `/dev/null`, reads of `prova.db`, and a `prova.toml` suite's command run without prova, naming the prova command to use |
 
 It creates none of those instruction files, so it never hides `AGENTS.md`
 from another harness, and it writes no MCP configuration (the skills drive
