@@ -361,3 +361,51 @@ fn the_test_skill_teaches_the_three_choices_of_a_first_failure() {
         "the skill quotes the real line and explains --after N"
     );
 }
+
+/// Item 10: a PASSED headline beside "N failed" read as a contradiction. The
+/// verdict and the exit code stay (ADR 0041); the headline carries a hint.
+/// Matrix, how it ended x what was reported: exit 0 with no failure reported
+/// stays a plain PASSED; exit 0 with one or several failures reported (in
+/// the output, or only in a framework summary) says how many and points at
+/// the note; any other exit is FAILED, without the hint.
+#[test]
+fn a_passed_headline_with_failures_reported_carries_a_hint() {
+    let d = workspace("headline");
+    let head = |script: &str| -> (Option<i32>, String) {
+        let o = prova(&d, &["run", "--", "sh", "-c", &format!("{WORK}{script}")]);
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let first = text
+            .lines()
+            .find(|l| l.contains("  run "))
+            .unwrap_or("")
+            .to_owned();
+        (o.status.code(), first)
+    };
+    let (code, h) = head("echo 'test a::ok ... ok'");
+    assert_eq!(code, Some(0));
+    assert!(h.starts_with("PASSED  run "), "plain: {h}");
+    let (code, h) = head("echo 'test a::b ... FAILED'; echo 'test a::c ... ok'; exit 0");
+    assert_eq!(code, Some(0), "{h}");
+    assert!(
+        h.starts_with("PASSED (exit 0; 1 failure reported: see note)  run "),
+        "{h}"
+    );
+    let (code, h) = head("echo 'test a::b ... FAILED'; echo 'test a::c ... FAILED'; exit 0");
+    assert_eq!(code, Some(0), "{h}");
+    assert!(
+        h.starts_with("PASSED (exit 0; 2 failures reported: see note)  run "),
+        "{h}"
+    );
+    // Only a framework summary says it.
+    let (code, h) = head(
+        "echo 'test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'; exit 0",
+    );
+    assert_eq!(code, Some(0), "{h}");
+    assert!(
+        h.starts_with("PASSED (exit 0; 2 failures reported: see note)  run "),
+        "{h}"
+    );
+    let (code, h) = head("echo 'test a::b ... FAILED'; exit 1");
+    assert_eq!(code, Some(1), "{h}");
+    assert!(h.starts_with("FAILED  run "), "{h}");
+}

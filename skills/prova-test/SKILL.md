@@ -152,7 +152,10 @@ needs attention.
    - `PASSED` is exit 0 and nothing else: the exit code is the verdict
      (ADR 0041); any other exit is `FAILED`, and exit 126 or 127 (the
      command could not run) is `ERRORED`. What prova reads in the output
-     never changes it. `warning:` lines under a pass (a known flaky test
+     never changes it. When failures were reported while the command exited
+     0, the headline says so: `PASSED (exit 0; 2 failures reported: see
+     note)`: the run still passed, and the `note:` gives the likely cause (a
+     pipe, `|| true`) and the fix. `warning:` lines under a pass (a known flaky test
      passed, tests missing since the last pass, a retry) are about the
      tests' history: read them before reporting "tests pass".
    - `note: no test was observed: this verdict rests on the exit code
