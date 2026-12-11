@@ -41,9 +41,14 @@ module runLifecycle {
   var waited: int
   var lockKilled: bool
 
+  // No exit code: the process was ended by a signal prova did not send, or
+  // no exit was seen (ADR 0041: a failure, like any exit but 0, 126, 127).
+  pure val NOEXIT = -1
+
   // Exit codes the process can end with, in the bounded model: success,
-  // failure, could not start (command not found).
-  pure val EXITS = Set(0, 1, 127)
+  // failure, could not start (not executable, not found), SIGPIPE (a reader
+  // closed the pipe: 128 + 13) and no exit code at all.
+  pure val EXITS = Set(0, 1, 126, 127, 141, NOEXIT)
 
   // Clock limits in ticks: stall_after, kill_after, lock_wait_max.
   pure val STALL = 2
@@ -73,7 +78,7 @@ module runLifecycle {
     inputs' = 0,
     frozenInputs' = 0,
     dropped' = 0,
-    exitCode' = 0,
+    exitCode' = NOEXIT,
     verdict' = Undecided,
     waiting' = false,
     idle' = 0,
@@ -429,6 +434,27 @@ module runLifecycle {
       .then(all { assert(verdict == Fail), assert(safety), late("a", Passed) })
 
   // A cancel keeps its error whatever the exit code was.
+  // ADR 0041: a signal prova did not send leaves no exit code; the run fails.
+  run signalWithoutAnExitCodeFailsTest =
+    init.then(start).then(testStarted("a")).then(testFinished("a", Passed))
+      .then(exited(NOEXIT)).then(end(Finished))
+      .then(all { assert(verdict == Fail), assert(safety), late("a", Passed) })
+
+  // No exit seen at all before the end of a Finished run: the same.
+  run noExitSeenFailsTest =
+    init.then(start).then(end(Finished))
+      .then(all { assert(verdict == Fail), assert(safety), late("a", Passed) })
+
+  // SIGPIPE (141) is a failure like any exit but 0, 126 and 127.
+  run sigpipeFailsTest =
+    init.then(start).then(exited(141)).then(end(Finished))
+      .then(all { assert(verdict == Fail), late("a", Passed) })
+
+  // Not executable (126) is an error, like not found.
+  run notExecutableIsAnErrorTest =
+    init.then(start).then(exited(126)).then(end(Finished))
+      .then(all { assert(verdict == Error), late("a", Passed) })
+
   run cancelIsAnErrorTest =
     init.then(start).then(exited(0)).then(end(Cancelled))
       .then(all { assert(verdict == Error), assert(safety), late("a", Passed) })

@@ -471,7 +471,7 @@ impl Observer for Ladder {
                 failed: self.live.failed_reported(),
             });
         }
-        // ADR 0017: evidence against a pass, and passes that verified little.
+        // Counts and names for the disagreements notes (ADR 0041: notes, never verdicts).
         // Keyed by name; two tests of one name (nextest's `tests::it_works`
         // in two binaries) keep their own identity, or a pass hides a
         // failure (round 15).

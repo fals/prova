@@ -99,7 +99,7 @@ sequenceDiagram
     T->>D: wait for the next significant event (30 s budget)
     alt a test failed
         D-->>T: first failure (run still going)
-        T-->>A: FAIL m::b [new failure] + message, exit 1
+        T-->>A: FAILING (run still going) m::b [new failure] + message, exit 5
     else budget ran out
         T-->>A: RUNNING + next: prova wait <run> --after <seq>, exit 5
     end
@@ -483,9 +483,9 @@ These are stable interfaces; changing them is a breaking change.
 | 0 | passed (the command exited 0) |
 | 1 | the command failed (any exit but 0, 126, 127, or a signal prova did not send) |
 | 2 | usage error |
-| 3 | stall, slow test, cancelled or killed |
+| 3 | stall, cancelled or killed |
 | 4 | prova or infrastructure error; the test command could not start (exit 126/127) |
-| 5 | still running: run the printed `next:` command (`prova wait <run> --after <seq>`, `prova wait <run> --until done`, or `prova exp wait <exp>`) |
+| 5 | still running (also after a first failure or a slow test, the run goes on): run the printed `next:` command (`prova wait <run> --after <seq>`, `prova wait <run> --until done`, or `prova exp wait <exp>`) |
 
 Experiment commands: 0 accept (or no comparison yet), 1 reject, inconclusive
 or invalid, 3 cancelled, 4 failed, 5 still running.

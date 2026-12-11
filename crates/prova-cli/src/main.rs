@@ -4631,8 +4631,11 @@ fn attached(store: &Store, id: &str, json: bool) -> Result<(u8, bool)> {
 fn exit_code(s: &Summary) -> u8 {
     match s.reason {
         WaitReason::Running => exit::RUNNING,
-        WaitReason::Stall | WaitReason::Slow => exit::STALLED_OR_KILLED,
-        WaitReason::Failure => exit::FAILED,
+        // The run is still going (ADR 0041: 5); the block shows the failure
+        // or the slow test, and `next:` is the wait command. A stall is
+        // prova's own liveness check on process activity (ADR 0040): 3.
+        WaitReason::Failure | WaitReason::Slow => exit::RUNNING,
+        WaitReason::Stall => exit::STALLED_OR_KILLED,
         WaitReason::Done => match (s.outcome, s.status) {
             (Some(Outcome::Passed), _) => exit::PASSED,
             (Some(Outcome::Failed), _) => exit::FAILED,

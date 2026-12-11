@@ -339,3 +339,141 @@ fn failures_printed_under_exit_zero_are_a_note_with_the_cause_and_the_fix() {
         "{notes}"
     );
 }
+
+/// Dimension "ended by" (ADR 0041, section 1): a wait that ends while the run
+/// still goes exits 5 (RUNNING), never 1. The block still shows FAILING and
+/// the first failure; `next:` is the wait command.
+#[test]
+fn a_first_failure_wait_exits_5_while_the_run_goes_on() {
+    let d = workspace("ff");
+    std::fs::write(
+        d.join("prova.toml"),
+        "[suite.f]\nrun = \"printf 'running 2 tests\\\\ntest a ... FAILED\\\\ntest b ... ok\\\\n'; sleep 3; exit 0\"\n[suite.g]\nrun = \"echo hi\"\n",
+    )
+    .unwrap();
+    let o = prova(&d, &["run", "f", "--until", "first-failure", "--json"]);
+    let v = json(&o);
+    assert_eq!(v["reason"], "failure", "{v}");
+    assert_eq!(v["status"], "running", "{v}");
+    assert_eq!(o.status.code(), Some(5), "{v}");
+    assert_eq!(v["failures"][0]["test"], "a", "{v}");
+    let id = v["run"].as_str().unwrap().to_owned();
+    // Human block: FAILING, and the wait command.
+    let h = prova(&d, &["run", "f", "--until", "first-failure"]);
+    let t = text(&h);
+    assert!(t.contains("FAILING (run still going)"), "{t}");
+    assert_eq!(h.status.code(), Some(5), "{t}");
+    // A batch does not take it for a final failure: it stops, with 5.
+    let b = prova(&d, &["run", "f", "g", "--until", "first-failure"]);
+    assert_eq!(b.status.code(), Some(5), "{}", text(&b));
+    let _ = prova(&d, &["cancel", &id]);
+}
+
+/// Ended by a slow wait (the runner printed a "has been running for over 60
+/// seconds" line): the run still goes on, exit 5.
+#[test]
+fn a_slow_wait_exits_5() {
+    let d = workspace("slow");
+    std::fs::write(
+        d.join("prova.toml"),
+        "[suite.s]\nrun = \"printf 'running 1 test\\\\ntest x has been running for over 60 seconds\\\\n'; sleep 3\"\n",
+    )
+    .unwrap();
+    let o = prova(&d, &["run", "s", "--until", "first-failure", "--json"]);
+    let v = json(&o);
+    assert_eq!(v["reason"], "slow", "{v}");
+    assert_eq!(o.status.code(), Some(5), "{v}");
+    let _ = prova(&d, &["cancel", v["run"].as_str().unwrap()]);
+}
+
+/// Ended by a stall: prova's own liveness check on process activity
+/// (ADR 0040) stays 3.
+#[test]
+fn a_stall_wait_stays_3() {
+    let d = workspace("stall");
+    std::fs::write(
+        d.join("prova.toml"),
+        "[suite.z]\nrun = \"sleep 30\"\nstall_after = \"1s\"\n",
+    )
+    .unwrap();
+    let o = prova(&d, &["run", "z", "--until", "done", "--json"]);
+    let v = json(&o);
+    assert_eq!(v["reason"], "stall", "{v}");
+    assert_eq!(o.status.code(), Some(3), "{v}");
+    let _ = prova(&d, &["cancel", v["run"].as_str().unwrap()]);
+}
+
+/// Exit 141 (SIGPIPE): stays a failure, and the run names the pipe reader
+/// that closed early and the fix.
+#[test]
+fn exit_141_names_the_closed_pipe_and_stays_a_failure() {
+    let d = workspace("sigpipe");
+    let o = prova(
+        &d,
+        &["run", "--json", "--", "sh", "-c", "echo hi; exit 141"],
+    );
+    let v = json(&o);
+    assert_eq!(v["outcome"], "failed", "{v}");
+    assert_eq!(o.status.code(), Some(1), "{v}");
+    let notes = v["notes"].to_string();
+    assert!(
+        notes.contains("SIGPIPE") && notes.contains("Drop the pipe"),
+        "{v}"
+    );
+    // Any other failing exit has no such note.
+    let o = prova(&d, &["run", "--json", "--", "sh", "-c", "exit 2"]);
+    assert!(!json(&o)["notes"].to_string().contains("SIGPIPE"));
+}
+
+/// 126/127 keep the verdict (errored, 4) whether or not tests were seen; the
+/// detail is worded by what was seen, never "no test ran" after a test ran.
+#[test]
+fn exit_127_after_tests_were_seen_does_not_say_no_test_ran() {
+    let d = workspace("e127");
+    let o = prova(
+        &d,
+        &[
+            "run",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo 'running 1 test'; echo 'test a ... ok'; exit 127",
+        ],
+    );
+    let v = json(&o);
+    assert_eq!(v["outcome"], "errored", "{v}");
+    assert_eq!(o.status.code(), Some(4), "{v}");
+    let detail = v["detail"].as_str().unwrap();
+    assert!(!detail.contains("no test ran"), "{detail}");
+    assert!(detail.contains("after 1 test(s) were seen"), "{detail}");
+    let o = prova(&d, &["run", "--json", "--", "sh", "-c", "exit 126"]);
+    let v = json(&o);
+    assert_eq!(o.status.code(), Some(4), "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("no test ran"), "{v}");
+}
+
+/// A host whose `sh` is bash (Arch, Fedora): the move from sh to bash shows
+/// in three things scope.md names. `BASH_ENV` is sourced by the suite's
+/// shell.
+#[test]
+fn bash_env_is_sourced_by_a_suite_shell() {
+    if real_bash().is_none() {
+        return;
+    }
+    let d = workspace("bash-env");
+    std::fs::write(d.join("env.sh"), "MARK=sourced\n").unwrap();
+    std::fs::write(
+        d.join("prova.toml"),
+        "[suite.e]\nrun = \"test \\\"$MARK\\\" = sourced\"\n",
+    )
+    .unwrap();
+    let mut c = Command::new(PROVA);
+    c.args(["run", "e", "--json"])
+        .current_dir(&d)
+        .env("PROVA_HOME", format!("{}.home", d.display()))
+        .env("BASH_ENV", d.join("env.sh"));
+    let o = c.output().unwrap();
+    let v = json(&o);
+    assert_eq!(v["outcome"], "passed", "BASH_ENV was not sourced: {v}");
+}

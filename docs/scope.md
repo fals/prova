@@ -143,6 +143,19 @@ What follows from the rules above, so it is not a surprise:
   script's own: prova cannot reach it. `prova adopt` names those lines and
   proposes a suite that avoids them; the run notes failures printed under
   exit 0. Without bash or an `sh` that takes `pipefail`, the run says so.
+- **A bash that is `sh`** (Arch, Fedora) already behaved as bash. On a host
+  whose `sh` is dash, the move to `bash -o pipefail -c` also means
+  `BASH_ENV` is sourced, exported functions are inherited, and `echo`
+  escapes differ. A suite that needs plain `sh` semantics calls `sh -c`
+  itself.
+- **Runs recorded before the exit code became the verdict keep the verdict
+  stored then.** Some were decided by output, and old Errored signal rows
+  show as stored. `prova history` mixes the two contracts for a suite that
+  predates it; prova does not rewrite stored runs. Out of scope: a
+  migration cannot recover why an old run was decided as it was.
+- **Exit 141 stays FAILED.** A reader that closed the pipe early
+  (`cargo test | head`) kills the writer; the run notes it and the fix is
+  to drop the pipe, since prova keeps the output.
 - **Experiment setup and oracle commands run as `sh -c` without pipefail.**
   Their exit decides whether a trial starts or a candidate is rejected; a
   pipe in them hides a failure. Write them without a pipe.
@@ -152,8 +165,11 @@ What follows from the rules above, so it is not a surprise:
   cause. The notes are text: a framework's wording that prova does not
   recognise gives no note, and the pass stands. Out of scope, by design: a
   verdict decided by reading text.
-- **`prova adopt` follows the chain three levels deep** (Makefile targets,
-  npm scripts, `.sh` files named by their path); a runner started by an
+- **`prova adopt` follows the chain three levels deep** (Makefile targets
+  including `$(MAKE) t` and `make -C dir t`, npm scripts, scripts named by
+  path or with a shebang; multi-line `if` blocks; `make -i`, `.IGNORE`, a
+  trailing `; true`, `|| echo`). A Makefile whose `SHELL` or `.SHELLFLAGS`
+  sets pipefail is not flagged; a runner started by an
   interpreter's own code (`python run_tests.py`, a Gradle task) is not
   opened.
 - **The same command run ad hoc and as a suite keeps two histories**

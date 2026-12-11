@@ -1915,14 +1915,19 @@ fn observe_child(
         .map(|(k, o)| (k.clone(), *o))
         .collect();
     if let Some(code @ (126 | 127)) = exit_code {
-        reason = Some(format!(
-            "the command could not start (exit {code}: {}); no test ran",
-            if code == 127 {
-                "command not found"
-            } else {
-                "not executable"
-            }
-        ));
+        // Said by what was seen: a script can run tests, then call a
+        // missing command.
+        let seen = sup.lifecycle.outcomes().len() + sup.lifecycle.open().len();
+        let what = if code == 127 {
+            "command not found"
+        } else {
+            "not executable"
+        };
+        reason = Some(if seen == 0 {
+            format!("the command could not start (exit {code}: {what}); no test ran")
+        } else {
+            format!("the command ended with exit {code} ({what}) after {seen} test(s) were seen")
+        });
     }
     // pytest exits 4 (usage error: a selection that names nothing) without
     // running a test: the reason says so (round 15). The verdict is the exit
@@ -1987,6 +1992,11 @@ fn observe_child(
             "all {tests_seen} test(s) prova saw passed, but the command exited {}: something outside the tests failed (build, setup, teardown or a later step)",
             exit_code.unwrap_or(-1)
         ));
+    }
+    if status == Status::Finished && exit_code == Some(141) {
+        verdict_notes.push(
+            "the command exited 141 (SIGPIPE): a reader of its output closed the pipe early (`| head`, `| grep -m1`), so the writer was killed. Drop the pipe: prova keeps the output (`prova output <run>`)".to_owned(),
+        );
     }
     let _ = sup.lifecycle.exited(exit_code);
     // Tests still open at the end become errored (spec: end closes open tests).

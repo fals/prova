@@ -43,7 +43,7 @@ fn first_failure_arrives_while_the_suite_is_still_running() {
     let id = detach(&d, &["--", "sh", "-c", script]);
     let w = prova(&d, &["wait", &id, "--max-wait", "20s", "--json"]);
     let s = json(&w);
-    assert_eq!(w.status.code(), Some(1));
+    assert_eq!(w.status.code(), Some(5));
     assert_eq!(s["reason"], "failure");
     assert_eq!(s["status"], "running", "reported before the run ended");
     assert_eq!(s["level"], "recognized");
@@ -91,7 +91,7 @@ size = "small"
     let w = prova(&d, &["wait", &id, "--max-wait", "20s", "--json"]);
     let s = json(&w);
     assert_eq!(s["reason"], "slow", "{s}");
-    assert_eq!(w.status.code(), Some(3));
+    assert_eq!(w.status.code(), Some(5));
     assert_eq!(s["slow"][0]["test"], "p::TestHang");
     assert_eq!(s["slow"][0]["budget_ms"], 1000, "small-size default budget");
     assert_eq!(s["status"], "running");

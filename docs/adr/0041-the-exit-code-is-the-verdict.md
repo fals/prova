@@ -41,7 +41,12 @@ guessed around in the output.
    - a command that could not run (126, 127): 4;
    - a cancel, a `kill_after` kill, a stall kill, or `lock_wait_max`: 3 or
      4, as before;
-   - a run still going when the wait ends: 5.
+   - a run still going when the wait ends: 5. That includes a wait that
+     returns early because of what is happening in a run that has not
+     ended: `--until first-failure` after a first failure (the block shows
+     FAILING and the failure, `next:` is the wait command), and a slow test
+     the runner reported. Only a stall, which is prova's own liveness check
+     on process activity (ADR 0040), exits 3.
 
    Nothing prova reads changes a verdict. That covers output, a framework
    summary, result files, a selection that matched nothing, and processes
@@ -64,8 +69,14 @@ guessed around in the output.
    given after `--`, with `bash -o pipefail -c` when bash is on `PATH`.
    Otherwise it runs it with `sh -c` after `set -o pipefail` when that
    shell supports it, and without pipefail when it does not, saying so in a
-   note. This only covers pipes in the command string itself. A pipe inside
-   a script or a Makefile recipe is the script's own (step 4).
+   note. This applies to a command string that prova hands to a shell (a
+   suite's `run`). A command given as argv after `--`
+   (`prova run -- sh -c 'a | b'`) is run as given, with no shell of
+   prova's, so no pipefail is added; a pipe inside it, inside a script or
+   inside a Makefile recipe is the command's own (step 4). A bash that
+   stands in for `sh` is the same shell: `BASH_ENV` is sourced, exported
+   functions are inherited and `echo` escapes follow bash, which a plain
+   `sh` does not do.
 4. **The adopt skill fixes the command, not the output.** `prova adopt`
    and the prova-adopt skill check the chain from `prova.toml` down to the
    test runner for anything that swallows its exit code: a pipe without
@@ -99,8 +110,13 @@ verdict does not.
 | exit 0 | PASSED, 0 | no test seen; failures reported while exiting 0 (with the likely swallowing and its fix); selection matched nothing; processes left running |
 | exit 1..125, or a signal prova did not send | FAILED, 1 | tests seen all passed while the command failed |
 | exit 126 or 127 | ERRORED, 4 | why it could not run |
+| exit 126 or 127 after tests were seen | ERRORED, 4 | the detail says how many tests were seen, not "no test ran" |
+| exit 141 (SIGPIPE) | FAILED, 1 | a reader of the output closed the pipe early (`\| head`); drop the pipe, prova keeps the output |
 | ended by prova (cancel, kill_after, stall kill, lock_wait_max) | as before: 3 or 4 | what was running |
 | still running when the wait ends | RUNNING, 5 | progress |
+| wait ended by a first failure, run still going | RUNNING, 5 | FAILING and the first failure; `next:` is the wait |
+| wait ended by a slow test, run still going | RUNNING, 5 | the slow test |
+| wait ended by a stall | STALLED, 3 | idle time; prova's own check |
 
 Pipefail injection, for a pipe in the command string:
 

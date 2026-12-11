@@ -135,13 +135,6 @@ pub struct SuiteConfig {
     /// `false` for a command that legitimately runs no tests (a lint step):
     /// "no test ran" is then neither a failure nor a warning (ADR 0017).
     pub expect_tests: Option<bool>,
-    /// Removed by ADR 0041 (the exit code is the verdict). Read only to say
-    /// so: an old `pass` is a usage error naming the key.
-    #[serde(default)]
-    pass: Option<toml::Value>,
-    /// Removed by ADR 0041, like `pass`.
-    #[serde(default)]
-    fail: Option<toml::Value>,
 }
 
 /// How to start the process under test.
@@ -287,9 +280,13 @@ pub fn load(root: &Path) -> Result<Config, ConfigError> {
         return Ok(Config::default());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| ConfigError::Read(path.clone(), e))?;
-    let cfg: Config = toml::from_str(&text).map_err(|e| ConfigError::Parse(path, e))?;
-    cfg.check_removed_keys()?;
-    Ok(cfg)
+    // The keys ADR 0041 removed are looked for in the raw table first, so the
+    // error names the key (and the struct's own "expected one of" never
+    // lists them).
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| ConfigError::Parse(path.clone(), e))?;
+    check_removed_keys(&table)?;
+    toml::from_str(&text).map_err(|e| ConfigError::Parse(path, e))
 }
 
 /// The suites' commands of `prova.toml`, read without validating it, for
@@ -861,23 +858,26 @@ fn fill_filter(template: &str) -> String {
     out
 }
 
-impl Config {
-    /// A key ADR 0041 removed is the user's mistake, found at load and
-    /// naming the suite (exit 2), not silently ignored.
-    fn check_removed_keys(&self) -> Result<(), ConfigError> {
-        for (name, s) in &self.suite {
-            for (key, v) in [("pass", &s.pass), ("fail", &s.fail)] {
-                if v.is_some() {
-                    return Err(ConfigError::RemovedKey {
-                        suite: name.clone(),
-                        key,
-                    });
-                }
+/// A key ADR 0041 removed is the user's mistake, found at load and naming
+/// the suite (exit 2), not silently ignored.
+fn check_removed_keys(table: &toml::Table) -> Result<(), ConfigError> {
+    let Some(suites) = table.get("suite").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (name, s) in suites {
+        for key in ["pass", "fail"] {
+            if s.get(key).is_some() {
+                return Err(ConfigError::RemovedKey {
+                    suite: name.clone(),
+                    key,
+                });
             }
         }
-        Ok(())
     }
+    Ok(())
+}
 
+impl Config {
     pub fn suite(&self, name: &str) -> Result<&SuiteConfig, ConfigError> {
         self.suite.get(name).ok_or_else(|| {
             let known: Vec<&str> = self.suite.keys().map(String::as_str).collect();
@@ -1582,8 +1582,9 @@ mod removed_keys_tests {
     #[test]
     fn an_old_pass_or_fail_key_is_a_usage_error_naming_it() {
         for key in ["pass = '^boot: ok$'", "fail = 'panic'"] {
-            let c: Config = toml::from_str(&format!("[suite.boot]\nrun = \"x\"\n{key}\n")).unwrap();
-            let e = c.check_removed_keys().unwrap_err();
+            let t: toml::Table =
+                toml::from_str(&format!("[suite.boot]\nrun = \"x\"\n{key}\n")).unwrap();
+            let e = check_removed_keys(&t).unwrap_err();
             assert!(e.is_usage(), "exit 2");
             let text = e.to_string();
             let name = key.split(' ').next().unwrap();
@@ -1594,7 +1595,18 @@ mod removed_keys_tests {
                 "{text}"
             );
         }
-        let ok: Config = toml::from_str("[suite.boot]\nrun = \"x\"\n").unwrap();
-        ok.check_removed_keys().unwrap();
+        let ok: toml::Table = toml::from_str("[suite.boot]\nrun = \"x\"\n").unwrap();
+        check_removed_keys(&ok).unwrap();
+    }
+
+    /// An unknown key's error lists the keys that exist, not the removed
+    /// `pass` and `fail`.
+    #[test]
+    fn the_expected_keys_message_does_not_list_the_removed_ones() {
+        let e = toml::from_str::<Config>("[suite.x]\nrun = \"x\"\nfoo = 1\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("expected one of") && e.contains("`run`"), "{e}");
+        assert!(!e.contains("`pass`") && !e.contains("`fail`"), "{e}");
     }
 }

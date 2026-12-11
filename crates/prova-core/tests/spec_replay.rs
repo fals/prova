@@ -33,6 +33,19 @@ fn int(v: &Value) -> u64 {
     v["#bigint"].as_str().expect("bigint").parse().expect("int")
 }
 
+/// Signed: the spec's `NOEXIT` is -1.
+fn sint(v: &Value) -> i64 {
+    v["#bigint"].as_str().expect("bigint").parse().expect("int")
+}
+
+/// The spec's exit code as the lifecycle's: -1 is no exit code.
+fn spec_exit(state: &Value) -> Option<i32> {
+    match sint(&state["exitCode"]) {
+        -1 => None,
+        c => Some(c as i32),
+    }
+}
+
 fn spec_open(state: &Value) -> BTreeSet<String> {
     state["open"]["#set"]
         .as_array()
@@ -68,19 +81,17 @@ fn replay(path: &PathBuf) -> usize {
             "testFinished" => l.test_finished(&t(), outcome(pick(s, "o"))),
             "testRepeated" => l.test_repeated(&t(), outcome(pick(s, "o"))),
             "superseded" => l.supersede(&t(), pick(s, "b").as_str().expect("b")),
-            "exited" => l.exited(Some(int(pick(s, "code")) as i32)),
+            "exited" => l.exited(match sint(pick(s, "code")) {
+                -1 => None,
+                c => Some(c as i32),
+            }),
             "tick" => l.tick(1),
             "lockBlocked" => l.lock_blocked(pick(s, "foreign").as_bool().expect("foreign")),
             "lockReleased" => l.lock_released(),
             "lockWaitExceeded" => l.lock_wait_exceeded().map(|_| ()),
-            "end" => {
-                // The spec's exit code defaults to 0 before an `exited` step.
-                if l.exit_code().is_none() {
-                    l.exited(Some(int(&states[i - 1]["exitCode"]) as i32))
-                        .unwrap();
-                }
-                l.end(status(pick(s, "s"))).map(|_| ())
-            }
+            // No `exited` step before it: the run has no exit code, as in the
+            // spec (a failure when Finished).
+            "end" => l.end(status(pick(s, "s"))).map(|_| ()),
             "cancelCreated" => l.end(Status::Cancelled).map(|_| ()),
             "late" => match l.test_finished(&t(), outcome(pick(s, "o"))) {
                 Err(_) => Ok(()),
@@ -94,6 +105,7 @@ fn replay(path: &PathBuf) -> usize {
         assert_eq!(l.open(), &spec_open(s), "{ctx}: open tests");
         assert_eq!(l.outcomes(), &spec_outcomes(s), "{ctx}: outcomes");
         assert_eq!(l.dropped(), int(&s["dropped"]), "{ctx}: dropped");
+        assert_eq!(l.exit_code(), spec_exit(s), "{ctx}: exit code");
         let c = l.clocks();
         assert_eq!(
             c.waiting(),
