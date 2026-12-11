@@ -1,0 +1,19 @@
+
+running 2 tests
+test tests::divides ... ok
+test tests::divides_by_zero_is_five ... FAILED
+
+failures:
+
+---- tests::divides_by_zero_is_five stdout ----
+
+thread 'tests::divides_by_zero_is_five' (1737330) panicked at src/lib.rs:1:37:
+attempt to divide by zero
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::divides_by_zero_is_five
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

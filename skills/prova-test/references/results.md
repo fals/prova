@@ -100,7 +100,10 @@ Contents: [Failure history](#failure-history) ·
 ## Passes with warnings and notes
 
 `PASSED` is exit 0 and nothing else (ADR 0041): the exit code is the
-verdict, and nothing prova reads in the output changes it. A pass can still
+verdict, and nothing prova reads in the output changes it. When failures
+were reported while the command exited 0, the headline carries a hint,
+`PASSED (exit 0; 2 failures reported: see note)`: still a pass, with the
+`note:` below saying why. A pass can still
 carry two kinds of lines under it.
 
 `note:` lines say what prova could not see or what looks wrong, and never

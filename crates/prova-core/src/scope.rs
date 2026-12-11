@@ -67,6 +67,8 @@ pub enum Pick {
     /// No pass in scope: the newest pass of another worktree whose commit is
     /// an ancestor of this run's `HEAD`.
     Ancestor(String),
+    /// Like `Ancestor`, at exactly this run's commit.
+    SameCommit(String),
     /// Nothing comparable.
     None,
 }
@@ -74,7 +76,7 @@ pub enum Pick {
 impl Pick {
     pub fn id(&self) -> Option<&str> {
         match self {
-            Pick::Scope(id) | Pick::Ancestor(id) => Some(id),
+            Pick::Scope(id) | Pick::Ancestor(id) | Pick::SameCommit(id) => Some(id),
             Pick::None => None,
         }
     }
@@ -128,7 +130,12 @@ pub fn choose(
                 .entry(h.clone())
                 .or_insert_with(|| is_ancestor(Path::new(&cwd), &h, &head));
             if ancestor {
-                return Ok((Pick::Ancestor(c.id.clone()), Some(c)));
+                let pick = if h == head {
+                    Pick::SameCommit(c.id.clone())
+                } else {
+                    Pick::Ancestor(c.id.clone())
+                };
+                return Ok((pick, Some(c)));
             }
         }
     }

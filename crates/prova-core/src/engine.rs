@@ -1014,7 +1014,13 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
     let framework_filter = spec
         .selection
         .as_deref()
-        .map(|f| crate::config::framework_filter(&spec.command.raw(), f))
+        .map(|f| {
+            crate::config::framework_filter_in(
+                &spec.command.raw(),
+                f,
+                Some(std::path::Path::new(&row.cwd)),
+            )
+        })
         .unwrap_or_default();
     // The node id pytest takes as its own argument, if a file resolves.
     let node = spec
@@ -1081,7 +1087,11 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
     // A parameterized case's selection that the framework can only take as
     // its whole method: all its cases run (round 15: no word of it).
     if let Some(sel) = spec.selection.as_deref() {
-        let filter = crate::config::framework_filter(&spec.command.raw(), sel);
+        let filter = crate::config::framework_filter_in(
+            &spec.command.raw(),
+            sel,
+            Some(std::path::Path::new(&row.cwd)),
+        );
         if (sel.ends_with(']') || sel.ends_with(')')) && sel.contains('(') && !filter.contains('(')
         {
             sup.emit(EventKind::RunNote {
@@ -1617,7 +1627,8 @@ fn observe_child(
                 || (runner == crate::config::Runner::Other && dotted_name(sel) && !js_file);
             let trx = dotnet && !by_method.is_empty();
             let checked = if trx { &by_method } else { &results };
-            let mut ran = selection_ran(sel, checked, runner);
+            let cwd = store.run(run)?.cwd;
+            let mut ran = selection_ran(sel, checked, runner, Some(std::path::Path::new(&cwd)));
             // A script that runs .NET beside another framework hides the
             // runner: a dotted selection that no test of the TRX file has
             // may be that framework's (a Java class, a pytest module or
@@ -1639,7 +1650,8 @@ fn observe_child(
                     .map(|(k, o)| (key_display(k).replace('$', "."), *o))
                     .collect();
                 if !placed.is_empty()
-                    && selection_ran(sel, &placed, crate::config::Runner::Pytest) == Some(true)
+                    && selection_ran(sel, &placed, crate::config::Runner::Pytest, None)
+                        == Some(true)
                 {
                     ran = Some(true);
                 }
@@ -2104,7 +2116,22 @@ fn observe_child(
         // A retried test's panic on its first try is its own (round 16:
         // a nextest retry that passed was "an error outside any failing
         // test").
-        let own_crashes: Vec<String> = rerun_all.clone();
+        // So is the panic of a test that failed and stayed failed (a failure
+        // an exit 0 hid): it is that test's own output, not an error
+        // outside any test (#176).
+        let mut own_crashes: Vec<String> = rerun_all.clone();
+        {
+            let mut stmt = store.conn().prepare(
+                "SELECT DISTINCT t.display FROM attempts a JOIN tests t ON t.id = a.test_id
+                  WHERE a.run_id = ?1 AND a.outcome IN ('failed','errored')",
+            )?;
+            for d in stmt.query_map(rusqlite::params![run], |r| r.get::<_, String>(0))? {
+                let d = d?;
+                if !own_crashes.contains(&d) {
+                    own_crashes.push(d);
+                }
+            }
+        }
         if let Some((line, text)) = unexplained_crash(
             store,
             run,
@@ -2507,6 +2534,9 @@ fn reference_note(store: &Store, row: &RunRow) -> Result<Option<String>> {
         )),
         // Said only when the suite has passes somewhere else: with none at
         // all, there is nothing to compare with in any worktree.
+        Pick::SameCommit(id) => Some(format!(
+            "compared with run {id}, the last pass of another worktree at the same commit: this worktree has no pass of its own yet"
+        )),
         Pick::None => {
             let (scope, _, _) = crate::scope::of_run(store, &row.id)?;
             if reference_cands(store, &row.id, &row.suite, true, &scope, false)?.is_empty() {
@@ -2873,12 +2903,13 @@ fn selection_ran(
     sel: &str,
     results: &[(String, Outcome)],
     runner: crate::config::Runner,
+    cwd: Option<&std::path::Path>,
 ) -> Option<bool> {
     use crate::config::Runner;
     let ran = |o: &Outcome| *o != Outcome::Skipped;
     // A Go package (`example.com/m/pkg`, `./pkg`, or the end of its path):
     // one of its tests must have run.
-    if runner == Runner::Go && crate::config::go_package_selection(sel) {
+    if runner == Runner::Go && crate::config::go_package_selection(sel, cwd) {
         let pkg = sel.trim_start_matches("./");
         return Some(results.iter().any(|(d, o)| {
             ran(o)
@@ -4435,6 +4466,7 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
     let from = match &pick {
         crate::scope::Pick::Scope(_) => Some("this worktree"),
         crate::scope::Pick::Ancestor(_) => Some("ancestor commit of another worktree"),
+        crate::scope::Pick::SameCommit(_) => Some("same commit of another worktree"),
         crate::scope::Pick::None => None,
     };
     // The newest pass of another worktree, when this one has none
@@ -4750,7 +4782,7 @@ mod selection_tests {
     fn ran_with(runner: Runner, sel: &str, results: &[(&str, Outcome)]) -> Option<bool> {
         let r: Vec<(String, Outcome)> =
             results.iter().map(|(d, o)| ((*d).to_owned(), *o)).collect();
-        selection_ran(sel, &r, runner)
+        selection_ran(sel, &r, runner, None)
     }
 
     /// Round 17: pytest prints a node id (`tests/test_calc.py::test_ok`);

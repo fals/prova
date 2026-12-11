@@ -94,6 +94,48 @@ fn wait(dir: &Path, id: &str, until: &str, max: &str) -> Output {
     )
 }
 
+/// Polls short waits until the run reports `waiting`, at most 20 s. Returns
+/// that snapshot. A bounded wait on the event, not a guess at how long the
+/// supervisor takes.
+fn wait_until_waiting(dir: &Path, id: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let s = json(&wait(dir, id, "stall", "1s"));
+        if !s["waiting"].is_null() {
+            return s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no `waiting` within 20 s: {s}"
+        );
+    }
+}
+
+/// A batch run's output once the locked suite shows as `WAITING`: while the
+/// batch is still running and says nothing of a wait, polls it with short
+/// waits, at most 20 s. Same race as `wait_until_waiting` (#178).
+fn batch_until_waiting(dir: &Path, first: Output) -> Output {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut o = first;
+    loop {
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        if o.status.code() != Some(5) || text.contains("WAITING") {
+            return o;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no WAITING within 20 s: {text}"
+        );
+        let batch = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().find(|w| w.starts_with("b-")))
+            .unwrap_or_else(|| panic!("no batch id: {text}"))
+            .to_owned();
+        o = prova(dir, &["wait", &batch, "--max-wait", "1s"]);
+    }
+}
+
 fn start(dir: &Path) -> String {
     let o = prova(dir, &["run", "locked", "--detach", "--json"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -105,13 +147,17 @@ fn lockwait_a_run_blocked_on_a_foreign_lock_waits_and_finishes_when_it_is_releas
     let d = workspace("wait", &suite(""));
     let holder = hold(&d.join("lock"));
     let id = start(&d);
-    // Past the 2 s stall budget, twice over: not stalled, still running.
-    let w = wait(&d, &id, "stall", "4s");
-    let s = json(&w);
-    assert_eq!(w.status.code(), Some(5), "still running, not a stall: {s}");
-    assert_eq!(s["reason"], "running");
+    // Wait for the supervisor to see the lock (it reads /proc/locks on its own
+    // tick; under load that is late), bounded, then go past the 2 s stall
+    // budget: not stalled, still running. Issue #178: a single snapshot after
+    // a fixed 4 s missed the waiting state on a loaded machine.
+    let s = wait_until_waiting(&d, &id);
     assert_eq!(s["waiting"]["holder_pid"], holder.pid());
-    let cmd = s["waiting"]["holder_command"].as_str().unwrap();
+    let w = wait(&d, &id, "stall", "3s");
+    let s2 = json(&w);
+    assert_eq!(w.status.code(), Some(5), "still running, not a stall: {s2}");
+    assert_eq!(s2["reason"], "running");
+    let cmd = s2["waiting"]["holder_command"].as_str().unwrap();
     assert!(cmd.starts_with("flock -x "), "{cmd}");
     // Status says so, in words an agent can act on.
     let st = prova(&d, &["status", &id]);
@@ -471,6 +517,7 @@ fn lockwait_a_batch_treats_a_waiting_suite_as_still_running_and_goes_on_when_rel
             "4s",
         ],
     );
+    let o = batch_until_waiting(&d, o);
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
     // Past the 1 s stall budget: not a stall (exit 3), the suite is still running.
     assert_eq!(o.status.code(), Some(5), "{text}");
@@ -511,6 +558,7 @@ fn lockwait_a_batch_headline_does_not_count_a_running_or_waiting_suite_as_not_pa
         &d,
         &["run", "ok", "locked", "--until", "done", "--max-wait", "3s"],
     );
+    let o = batch_until_waiting(&d, o);
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(o.status.code(), Some(5), "{text}");
     let head = text.lines().next().unwrap();

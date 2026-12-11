@@ -410,8 +410,12 @@ Example:
         #[arg(long)]
         json: bool,
     },
-    /// Install prova skills for agents and add a short section to AGENTS.md.
+    /// Install the Agent Skills in .agents/skills and .claude/skills, and add a short section to AGENTS.md
     #[command(after_help = "\
+Installs the Agent Skills (prova-test, prova-adopt, ...) into .agents/skills and
+.claude/skills (and .kiro/.junie when the project uses them), a short section into
+AGENTS.md, and the `prova guard` hook into .claude/settings.json.
+
 Example:
   prova init       in the repository root; safe to run again")]
     Init {
@@ -1543,7 +1547,11 @@ fn guard() -> Result<u8> {
     let root = config::find_root(&cwd);
     // The suites' commands as written, not as validated: a prova.toml prova
     // would refuse must not switch the guard off.
-    let suites: Vec<(String, guard::Key)> = config::suite_commands_unchecked(&root)
+    let (commands, warning) = config::suite_commands_unchecked(&root);
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    let suites: Vec<(String, guard::Key)> = commands
         .into_iter()
         .map(|(name, run)| (name, guard::suite_key(&run)))
         .collect();

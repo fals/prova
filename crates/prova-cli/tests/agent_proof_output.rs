@@ -817,3 +817,28 @@ fn a_batch_headline_counts_passes_with_warnings_and_never_says_unverified() {
         "{l:?}"
     );
 }
+
+/// Issue #176: a pass of another worktree at the very same commit was called
+/// "an ancestor". Matrix: the other worktree's pass is at the same commit,
+/// at an ancestor, or at no ancestor; the line says "the same commit" for
+/// the first only.
+#[test]
+fn a_pass_at_the_same_commit_is_the_same_commit_not_an_ancestor() {
+    let main = repo("histsame");
+    let base = run_tests(&main, &["a"]);
+    assert_eq!(base["outcome"], "passed", "{base}");
+    let w = worktree(&main, "10", "HEAD");
+    let r = run_tests(&w, &["a"]);
+    assert_eq!(r["history"]["last_passed"]["run"], base["run"], "{r}");
+    assert_eq!(
+        r["history"]["last_passed"]["from"], "same commit of another worktree",
+        "{r}"
+    );
+    let text = out(&prova(&w, &["status", r["run"].as_str().unwrap()]));
+    assert!(
+        text.contains("at the same commit") && !text.contains("ancestor"),
+        "{text}"
+    );
+    let text = out(&prova(&w, &["status", r["run"].as_str().unwrap()]));
+    assert!(!text.contains("an ancestor"), "{text}");
+}

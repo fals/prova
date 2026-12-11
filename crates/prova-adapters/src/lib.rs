@@ -397,6 +397,10 @@ impl Observer for Ladder {
             });
         } else if self.live.go_package_lines > 0
             && self.live.go_run_lines == 0
+            // `ok pkg [no tests to run]` everywhere is a `-run` that matched
+            // nothing, which the run already says; it is not quiet output
+            // that hid passes (with or without -v).
+            && !self.live.go_no_tests_only()
             && !self
                 .live
                 .seen
