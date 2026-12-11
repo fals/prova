@@ -33,6 +33,19 @@ fn int(v: &Value) -> u64 {
     v["#bigint"].as_str().expect("bigint").parse().expect("int")
 }
 
+/// Signed: the spec's `NOEXIT` is -1.
+fn sint(v: &Value) -> i64 {
+    v["#bigint"].as_str().expect("bigint").parse().expect("int")
+}
+
+/// The spec's exit code as the lifecycle's: -1 is no exit code.
+fn spec_exit(state: &Value) -> Option<i32> {
+    match sint(&state["exitCode"]) {
+        -1 => None,
+        c => Some(c as i32),
+    }
+}
+
 fn spec_open(state: &Value) -> BTreeSet<String> {
     state["open"]["#set"]
         .as_array()
@@ -68,23 +81,17 @@ fn replay(path: &PathBuf) -> usize {
             "testFinished" => l.test_finished(&t(), outcome(pick(s, "o"))),
             "testRepeated" => l.test_repeated(&t(), outcome(pick(s, "o"))),
             "superseded" => l.supersede(&t(), pick(s, "b").as_str().expect("b")),
-            "exited" => l.exited(Some(int(pick(s, "code")) as i32)),
-            "contradicted" => l.contradict(),
-            "declarePass" => l.declare_pass(),
-            "passMatched" => l.pass_matched(),
-            "failMatched" => l.fail_matched(),
+            "exited" => l.exited(match sint(pick(s, "code")) {
+                -1 => None,
+                c => Some(c as i32),
+            }),
             "tick" => l.tick(1),
             "lockBlocked" => l.lock_blocked(pick(s, "foreign").as_bool().expect("foreign")),
             "lockReleased" => l.lock_released(),
             "lockWaitExceeded" => l.lock_wait_exceeded().map(|_| ()),
-            "end" => {
-                // The spec's exit code defaults to 0 before an `exited` step.
-                if l.exit_code().is_none() {
-                    l.exited(Some(int(&states[i - 1]["exitCode"]) as i32))
-                        .unwrap();
-                }
-                l.end(status(pick(s, "s"))).map(|_| ())
-            }
+            // No `exited` step before it: the run has no exit code, as in the
+            // spec (a failure when Finished).
+            "end" => l.end(status(pick(s, "s"))).map(|_| ()),
             "cancelCreated" => l.end(Status::Cancelled).map(|_| ()),
             "late" => match l.test_finished(&t(), outcome(pick(s, "o"))) {
                 Err(_) => Ok(()),
@@ -98,22 +105,7 @@ fn replay(path: &PathBuf) -> usize {
         assert_eq!(l.open(), &spec_open(s), "{ctx}: open tests");
         assert_eq!(l.outcomes(), &spec_outcomes(s), "{ctx}: outcomes");
         assert_eq!(l.dropped(), int(&s["dropped"]), "{ctx}: dropped");
-        let d = l.declared();
-        assert_eq!(
-            d.pass_declared,
-            s["passDeclared"].as_bool().unwrap(),
-            "{ctx}: passDeclared"
-        );
-        assert_eq!(
-            d.pass_seen,
-            s["passSeen"].as_bool().unwrap(),
-            "{ctx}: passSeen"
-        );
-        assert_eq!(
-            d.fail_seen,
-            s["failSeen"].as_bool().unwrap(),
-            "{ctx}: failSeen"
-        );
+        assert_eq!(l.exit_code(), spec_exit(s), "{ctx}: exit code");
         let c = l.clocks();
         assert_eq!(
             c.waiting(),
@@ -171,4 +163,26 @@ fn engine_conforms_to_run_spec() {
     assert!(!files.is_empty(), "no traces found");
     let steps: usize = files.iter().map(replay).sum();
     assert!(steps > files.len(), "traces have no steps");
+}
+
+/// The committed traces must reach every (Finished, exit) pair of the spec's
+/// `EXITS`, or a wrong `decide` in the engine could pass replay unseen.
+/// Fresh CI traces are random and are not held to this.
+#[test]
+fn committed_traces_cover_every_finished_exit_pair() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/traces");
+    let mut seen = BTreeSet::new();
+    for f in trace_files(dir) {
+        let t: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let last = t["states"].as_array().unwrap().last().unwrap();
+        if tag(&last["status"]) == "Finished" {
+            seen.insert(sint(&last["exitCode"]));
+        }
+    }
+    let want: BTreeSet<i64> = [0, 1, 126, 127, 141, -1].into_iter().collect();
+    let missing: Vec<_> = want.difference(&seen).collect();
+    assert!(
+        missing.is_empty(),
+        "no committed trace ends Finished with exit {missing:?}; regenerate (scripts/spec-traces.sh) and keep a covering set"
+    );
 }

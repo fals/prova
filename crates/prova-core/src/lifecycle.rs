@@ -28,15 +28,7 @@ pub struct Lifecycle {
     /// Exit code of the process; `None` until it exits, or when a signal
     /// ended it.
     exit_code: Option<i32>,
-    /// The framework's own report contradicts a pass (ADR 0017).
-    contradiction: bool,
     verdict: Option<Outcome>,
-    /// The suite declared a `pass` pattern (ADR 0040 section 5).
-    pass_declared: bool,
-    /// A line of the output matched the declared `pass` pattern.
-    pass_seen: bool,
-    /// A line of the output matched the declared `fail` pattern.
-    fail_seen: bool,
     /// Names re-keyed under another test's (spec/run.qnt `superseded`):
     /// they never start or finish again.
     superseded: BTreeSet<String>,
@@ -144,49 +136,22 @@ impl Clocks {
     }
 }
 
-/// What the suite's declared patterns saw (ADR 0040 section 5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Declared {
-    /// A `pass` pattern was declared.
-    pub pass_declared: bool,
-    /// A line matched the `pass` pattern.
-    pub pass_seen: bool,
-    /// A line matched the `fail` pattern.
-    pub fail_seen: bool,
-}
-
-/// The run's verdict (ADR 0017, `decide` in `spec/run.qnt`): a pass must be
-/// earned. `Passed`, `Failed` (a test failed, or the evidence contradicts a
-/// pass, or a non-zero exit) or `Errored` (the run did not finish normally,
-/// the command could not start, or a signal ended it). A `fail` match fails
-/// the run and wins over a `pass` match; a declared `pass` never matched
-/// fails an exit 0; a `pass` match never excuses a failure (ADR 0040 §5).
-pub fn decide(
-    status: Status,
-    exit_code: Option<i32>,
-    outcomes: &BTreeMap<String, Outcome>,
-    contradiction: bool,
-    declared: Declared,
-) -> Outcome {
+/// The run's verdict (ADR 0041, `decide` in `spec/run.qnt`): the exit code
+/// is the verdict. A finished run is `Passed` on exit 0, `Errored` when the
+/// command could not run (126, 127), and `Failed` on any other exit or a
+/// signal prova did not send. A run prova ended (cancel, kill, stall
+/// kill, lock wait) is `Errored`. Test outcomes, output and result files are
+/// no argument: they are detail, and notes in the run's block.
+pub fn decide(status: Status, exit_code: Option<i32>) -> Outcome {
     if status != Status::Finished {
         return Outcome::Errored;
     }
     match exit_code {
-        Some(126 | 127) | None => return Outcome::Errored,
-        _ => {}
+        Some(0) => Outcome::Passed,
+        Some(126 | 127) => Outcome::Errored,
+        // Any other exit, and a signal prova did not send.
+        Some(_) | None => Outcome::Failed,
     }
-    if outcomes
-        .values()
-        .any(|o| matches!(o, Outcome::Failed | Outcome::Errored))
-        || contradiction
-        || declared.fail_seen
-    {
-        return Outcome::Failed;
-    }
-    if exit_code != Some(0) || (declared.pass_declared && !declared.pass_seen) {
-        return Outcome::Failed;
-    }
-    Outcome::Passed
 }
 
 impl Default for Lifecycle {
@@ -203,11 +168,7 @@ impl Lifecycle {
             outcomes: BTreeMap::new(),
             dropped: 0,
             exit_code: None,
-            contradiction: false,
             verdict: None,
-            pass_declared: false,
-            pass_seen: false,
-            fail_seen: false,
             superseded: BTreeSet::new(),
             clocks: Clocks::new(u64::MAX, u64::MAX, u64::MAX),
         }
@@ -289,9 +250,6 @@ impl Lifecycle {
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
-    pub fn contradicted(&self) -> bool {
-        self.contradiction
-    }
     /// The verdict, once the run ended.
     pub fn verdict(&self) -> Option<Outcome> {
         self.verdict
@@ -304,52 +262,6 @@ impl Lifecycle {
         }
         self.exit_code = code;
         Ok(())
-    }
-
-    /// The framework's own report contradicts a pass.
-    pub fn contradict(&mut self) -> Result<(), LifecycleError> {
-        if self.status != Status::Running {
-            return Err(LifecycleError::WrongState(self.status));
-        }
-        self.contradiction = true;
-        Ok(())
-    }
-
-    /// The suite declared a `pass` pattern: an input, fixed before the run
-    /// starts (spec/run.qnt `declarePass`).
-    pub fn declare_pass(&mut self) -> Result<(), LifecycleError> {
-        if self.status != Status::Created {
-            return Err(LifecycleError::WrongState(self.status));
-        }
-        self.pass_declared = true;
-        Ok(())
-    }
-
-    /// A line matched the declared `pass` pattern (`passMatched`).
-    pub fn pass_matched(&mut self) -> Result<(), LifecycleError> {
-        if self.status != Status::Running || !self.pass_declared {
-            return Err(LifecycleError::WrongState(self.status));
-        }
-        self.pass_seen = true;
-        Ok(())
-    }
-
-    /// A line matched the declared `fail` pattern (`failMatched`).
-    pub fn fail_matched(&mut self) -> Result<(), LifecycleError> {
-        if self.status != Status::Running {
-            return Err(LifecycleError::WrongState(self.status));
-        }
-        self.fail_seen = true;
-        Ok(())
-    }
-
-    /// What the declared patterns saw.
-    pub fn declared(&self) -> Declared {
-        Declared {
-            pass_declared: self.pass_declared,
-            pass_seen: self.pass_seen,
-            fail_seen: self.fail_seen,
-        }
     }
 
     pub fn start(&mut self) -> Result<(), LifecycleError> {
@@ -451,13 +363,7 @@ impl Lifecycle {
             self.outcomes.insert(t.clone(), Outcome::Errored);
         }
         self.status = status;
-        self.verdict = Some(decide(
-            status,
-            self.exit_code,
-            &self.outcomes,
-            self.contradiction,
-            self.declared(),
-        ));
+        self.verdict = Some(decide(status, self.exit_code));
         Ok(closed)
     }
 }
@@ -485,98 +391,56 @@ mod tests {
         assert_eq!(l.verdict(), Some(Outcome::Failed));
     }
 
+    /// ADR 0041, `outcomeFollowsExit`: exit code x test evidence. The verdict
+    /// is a function of the exit code; no test outcome, open test or other
+    /// evidence changes it. Table-driven over every combination.
     #[test]
-    fn a_pass_must_be_earned() {
-        let run = |exit: Option<i32>, tests: &[(&str, Outcome)], unfinished: bool, contra: bool| {
-            let mut l = Lifecycle::new();
-            l.start().unwrap();
-            for (t, o) in tests {
-                l.test_finished(t, *o).unwrap();
+    fn the_verdict_follows_the_exit_code_whatever_the_tests_did() {
+        type Evidence<'a> = (&'a str, &'a [(&'a str, Outcome)], bool);
+        let evidence: [Evidence; 5] = [
+            ("no test", &[], false),
+            ("all passed", &[("a", Outcome::Passed)], false),
+            ("one failed", &[("a", Outcome::Failed)], false),
+            ("one errored", &[("a", Outcome::Errored)], false),
+            ("one never finished", &[("a", Outcome::Passed)], true),
+        ];
+        let exits: [(Option<i32>, Outcome); 9] = [
+            (Some(0), Outcome::Passed),
+            (Some(1), Outcome::Failed),
+            (Some(2), Outcome::Failed),
+            (Some(101), Outcome::Failed),
+            (Some(125), Outcome::Failed),
+            (Some(126), Outcome::Errored),
+            (Some(127), Outcome::Errored),
+            (Some(130), Outcome::Failed),
+            (None, Outcome::Failed), // a signal prova did not send
+        ];
+        for (name, tests, unfinished) in evidence {
+            for (exit, want) in exits {
+                let mut l = Lifecycle::new();
+                l.start().unwrap();
+                for (t, o) in tests {
+                    l.test_finished(t, *o).unwrap();
+                }
+                if unfinished {
+                    l.test_started("hung").unwrap();
+                }
+                l.exited(exit).unwrap();
+                l.end(Status::Finished).unwrap();
+                assert_eq!(l.verdict(), Some(want), "{name}, exit {exit:?}");
             }
-            if unfinished {
-                l.test_started("hung").unwrap();
+            // prova's own endings are errors whatever the exit code was.
+            for ended in [Status::Cancelled, Status::Aborted] {
+                let mut l = Lifecycle::new();
+                l.start().unwrap();
+                for (t, o) in tests {
+                    l.test_finished(t, *o).unwrap();
+                }
+                l.exited(Some(0)).unwrap();
+                l.end(ended).unwrap();
+                assert_eq!(l.verdict(), Some(Outcome::Errored), "{name}, {ended:?}");
             }
-            if contra {
-                l.contradict().unwrap();
-            }
-            l.exited(exit).unwrap();
-            l.end(Status::Finished).unwrap();
-            l.verdict().unwrap()
-        };
-        let ok = [("a", Outcome::Passed)];
-        assert_eq!(run(Some(0), &ok, false, false), Outcome::Passed);
-        assert_eq!(
-            run(Some(0), &ok, true, false),
-            Outcome::Failed,
-            "unfinished test"
-        );
-        assert_eq!(
-            run(Some(0), &ok, false, true),
-            Outcome::Failed,
-            "framework says otherwise"
-        );
-        assert_eq!(
-            run(Some(0), &[("a", Outcome::Errored)], false, false),
-            Outcome::Failed
-        );
-        assert_eq!(
-            run(Some(127), &[], false, false),
-            Outcome::Errored,
-            "could not start"
-        );
-        assert_eq!(run(None, &ok, false, false), Outcome::Errored, "signal");
-        assert_eq!(run(Some(1), &ok, false, false), Outcome::Failed);
-    }
-
-    /// ADR 0040 section 5: declared patterns, as in `spec/run.qnt`.
-    #[test]
-    fn declared_patterns_decide_an_exit_zero() {
-        let run = |declare: bool, pass: bool, fail: bool, exit: i32, failed_test: bool| {
-            let mut l = Lifecycle::new();
-            if declare {
-                l.declare_pass().unwrap();
-            }
-            l.start().unwrap();
-            if pass {
-                l.pass_matched().unwrap();
-            }
-            if fail {
-                l.fail_matched().unwrap();
-            }
-            if failed_test {
-                l.test_finished("a", Outcome::Failed).unwrap();
-            }
-            l.exited(Some(exit)).unwrap();
-            l.end(Status::Finished).unwrap();
-            l.verdict().unwrap()
-        };
-        assert_eq!(run(true, true, false, 0, false), Outcome::Passed);
-        assert_eq!(
-            run(true, false, false, 0, false),
-            Outcome::Failed,
-            "not seen"
-        );
-        assert_eq!(
-            run(true, true, true, 0, false),
-            Outcome::Failed,
-            "fail wins"
-        );
-        assert_eq!(run(false, false, true, 0, false), Outcome::Failed);
-        assert_eq!(run(true, true, false, 1, false), Outcome::Failed, "exit");
-        assert_eq!(run(true, true, false, 0, true), Outcome::Failed, "test");
-        assert_eq!(run(false, false, false, 0, false), Outcome::Passed);
-        assert_eq!(run(true, true, false, 127, false), Outcome::Errored);
-    }
-
-    #[test]
-    fn patterns_are_declared_before_the_start_and_matched_only_while_running() {
-        let mut l = Lifecycle::new();
-        assert!(l.pass_matched().is_err(), "nothing declared, not running");
-        l.start().unwrap();
-        assert!(l.declare_pass().is_err(), "an input, fixed at start");
-        assert!(l.pass_matched().is_err(), "no pass pattern declared");
-        l.end(Status::Finished).unwrap();
-        assert!(l.fail_matched().is_err(), "the run ended");
+        }
     }
 
     #[test]

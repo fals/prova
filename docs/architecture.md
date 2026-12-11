@@ -99,7 +99,7 @@ sequenceDiagram
     T->>D: wait for the next significant event (30 s budget)
     alt a test failed
         D-->>T: first failure (run still going)
-        T-->>A: FAIL m::b [new failure] + message, exit 1
+        T-->>A: FAILING (run still going) m::b [new failure] + message, exit 5
     else budget ran out
         T-->>A: RUNNING + next: prova wait <run> --after <seq>, exit 5
     end
@@ -108,7 +108,7 @@ sequenceDiagram
     A->>T: prova run small --select m::b --until first-failure
     Note over S,D: when the run ends
     S->>D: distill output into SQLite (excerpt, failing tests' output), delete the spool
-    S->>D: decide the verdict from all evidence (contradictions fail, warnings make a pass unverified)
+    S->>D: decide the verdict from the exit code alone (notes and warnings say what the output showed)
 ```
 
 One command per intent ([ADR 0019](adr/0019-one-command-per-intent.md)):
@@ -126,8 +126,11 @@ One command per intent ([ADR 0019](adr/0019-one-command-per-intent.md)):
 
 At the end, the output is distilled into SQLite and the spool file deleted
 ([ADR 0016](adr/0016-distilled-output-no-log-files.md)), and the verdict is
-decided from all the evidence: a contradiction fails the run, a warning
-makes a pass unverified ([ADR 0017](adr/0017-no-false-passes.md)).
+decided from the command's exit code alone: 0 passes, any other exit (or a
+signal prova did not send) fails, 126 and 127 are errors
+([ADR 0041](adr/0041-the-exit-code-is-the-verdict.md), which supersedes
+[0017](adr/0017-no-false-passes.md)). What was read in the output becomes
+notes and warnings in the final block.
 
 ## Seeing tests: the fidelity ladder
 
@@ -265,7 +268,7 @@ like secrets are left out. Each failure in a summary carries context:
 `prova slowest` (p50 and p95 per test, worst first) read the same data; history
 also shows the test's size and why. A run that leaves a known-flaky test out
 (an exclude filter, or a selection that leaves it out of its own suite)
-warns that it did not run and is unverified.
+warns that it did not run; the exit is unchanged.
 
 `prova quarantine add <test> --reason ...` marks a known-flaky test
 ([ADR 0027](adr/0027-quarantine-and-slow-tests.md),
@@ -273,7 +276,7 @@ warns that it did not run and is unverified.
 the history (never in the project), expiring after 14 days by default (90 at
 most). The test still runs and keeps its history; every summary lists it with
 its result, reason and expiry, and its failure is marked `(quarantined)`. A
-quarantine never turns a failed run green or makes a pass look verified:
+quarantine never turns a failed run green:
 when every failing test is quarantined the run says so and still fails. A finished run also names, on one line, its slowest tests
 of 1 s or more.
 
@@ -477,12 +480,12 @@ These are stable interfaces; changing them is a breaking change.
 
 | Code | Meaning |
 |---|---|
-| 0 | passed (or the command succeeded); check `verified` |
-| 1 | test failure, or evidence against a pass |
+| 0 | passed (the command exited 0) |
+| 1 | the command failed (any exit but 0, 126, 127, or a signal prova did not send) |
 | 2 | usage error |
-| 3 | stall, slow test, cancelled or killed |
+| 3 | stall, cancelled or killed |
 | 4 | prova or infrastructure error; the test command could not start (exit 126/127) |
-| 5 | still running: run the printed `next:` command (`prova wait <run> --after <seq>`, `prova wait <run> --until done`, or `prova exp wait <exp>`) |
+| 5 | still running (also after a first failure or a slow test, the run goes on): run the printed `next:` command (`prova wait <run> --after <seq>`, `prova wait <run> --until done`, or `prova exp wait <exp>`) |
 
 Experiment commands: 0 accept (or no comparison yet), 1 reject, inconclusive
 or invalid, 3 cancelled, 4 failed, 5 still running.
@@ -494,22 +497,25 @@ taken out with `prova forget`, count nowhere. Labels are listed under
 [Memory](#memory-history-and-flaky-tests). Rust test binaries are named by
 target, whichever runner reports them (cargo, nextest).
 
-**No false passes.** A pass must be earned. The run fails, whatever the exit
-code, when a test errored or never finished, when the framework's own summary
-counts more failures than prova recorded, when the framework says no test ran
-(or a selection matched none), when the suite ran tests in its last passing
-run and observed none now, when a test process ended early or a libtest
-binary stopped before its summary, or when the build says it failed. A pass
-that proved little stays a pass with `verified: false` and `warnings`: no
-test observed, every test skipped, tests from the last passing run missing, a
-test that last passed now skipped, a crash in the output, or a test that
-passed only on a retry (flaky, not green). Impossible or replayed results
-(a test longer than the whole run, durations identical to an earlier run's,
-no CPU used, result files another run may have written at the same time)
-make the pass unverified and keep the run out of history. A suite that runs
-no tests on purpose declares `expect_tests = false`. A suite whose command prints
-its own verdict declares `pass` and `fail` patterns (ADR 0040 section 5): a
-match is evidence, and the run fails when a declared `pass` line never appears.
+**The exit code is the verdict** ([ADR 0041](adr/0041-the-exit-code-is-the-verdict.md)).
+Exit 0 is `PASSED`; any other exit, or a signal prova did not send, is
+`FAILED`; 126 and 127 are `ERRORED`; prova's own endings (cancel,
+`kill_after`, a stall kill, `lock_wait_max`) keep their outcomes. Nothing
+read in the output changes a verdict. Per-test results, the first failure
+live, history, flakes and result files stay: they are detail. When the
+output disagrees with the exit, the final block carries a `note:` and the
+verdict stays: no test seen, failures reported while the command exited 0
+(with the likely cause: a pipe without pipefail, `|| true`, make's `-`),
+a selection that matched nothing, a process left running, every test seen
+passed while the command failed. `warning:` lines are about history (a
+known flaky test passed, tests missing since the last pass, a retry).
+Results that are no evidence about the tests (replayed output, no CPU used,
+result files another run may have written) keep the run out of history. A
+suite command runs with `pipefail` (`bash -o pipefail -c`, else `sh` with
+`set -o pipefail`, else plain `sh` with a note), and `prova adopt` names
+what swallows the exit in the scripts around the runner. A suite that runs
+no tests on purpose declares `expect_tests = false`, which silences the
+`no test was observed` note.
 
 **Events** are JSON Lines with schema [`schemas/event.v1.json`](../schemas/event.v1.json):
 `run_started`, `test_started`, `test_slow`, `test_finished`, `run_stalled`,
@@ -537,7 +543,7 @@ Each rule is stated once in a spec and checked again at runtime.
 | No verdict before the minimum trials on both arms | `spec/experiment.qnt` | `Comparison::decide` | — |
 | Protocol frozen at the first trial | `spec/experiment.qnt` | `experiment::set_protocol` | trigger `experiments_protocol_frozen` |
 | Trials from different machines give no verdict | `spec/experiment.qnt` | `Comparison::decide` | — |
-| A pass is earned: exit 0, no failed or errored test, no contradiction | `spec/run.qnt` `passIsEarned` | `Lifecycle::end` | — |
+| The outcome follows the exit code alone | `spec/run.qnt` `outcomeFollowsExit` | `Lifecycle::decide` | `spec_replay` |
 | The verdict exists exactly when the run ended | `spec/run.qnt` `verdictAtEnd` | `Lifecycle::end` | — |
 | A test starts again only after its last attempt failed | `spec/run.qnt` `retriesFollowFailures` | `Lifecycle` | — |
 | A command that could not start (126, 127) is an error, not a test failure | `spec/run.qnt` `couldNotStartIsAnError` | `Lifecycle` | — |

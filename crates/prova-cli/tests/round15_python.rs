@@ -129,7 +129,7 @@ fn adopt_keeps_the_wrapper_of_earlier_runs() {
 /// Round 15: pytest's exit 4 (a bad selection) was "FAILED exit 4" and
 /// `prova run` exited 1, a test failure.
 #[test]
-fn pytest_exit_4_with_no_test_is_not_a_test_failure() {
+fn pytest_exit_4_with_no_test_fails_and_says_why() {
     let d = workspace("exit4");
     let o = prova(
         &d,
@@ -143,8 +143,10 @@ fn pytest_exit_4_with_no_test_is_not_a_test_failure() {
         ],
     );
     let v = json(&o);
-    assert_eq!(o.status.code(), Some(4), "{v}");
-    assert_eq!(v["outcome"], "errored", "{v}");
+    // ADR 0041: exit 4 is a non-zero exit, so a failure; the output only
+    // explains it.
+    assert_eq!(o.status.code(), Some(1), "{v}");
+    assert_eq!(v["outcome"], "failed", "{v}");
     assert!(
         v["detail"].as_str().unwrap().contains("pytest ran no test"),
         "{v}"
@@ -299,7 +301,7 @@ fn the_header_of_an_argv_run_shows_its_quoted_word() {
 /// 1, no test ran) was "failed: no test failed". The runner itself was
 /// missing: errored, like a command that could not start.
 #[test]
-fn a_missing_test_runner_is_errored_not_failed() {
+fn a_missing_test_runner_under_exit_one_fails_and_names_the_cause() {
     let d = workspace("no-runner");
     for text in [
         "/usr/bin/python3: No module named pytest",
@@ -316,13 +318,11 @@ fn a_missing_test_runner_is_errored_not_failed() {
                 &format!("echo '{text}' >&2; exit 1"),
             ],
         );
-        assert_eq!(
-            o.status.code(),
-            Some(4),
-            "infrastructure, not a test failure"
-        );
+        // ADR 0041: exit 1 is a failure whatever the output says; the
+        // missing runner is named in the detail.
+        assert_eq!(o.status.code(), Some(1), "an exit 1 is a failure");
         let v = json(&o);
-        assert_eq!(v["outcome"], "errored", "{v}");
+        assert_eq!(v["outcome"], "failed", "{v}");
         assert!(
             v["detail"]
                 .as_str()

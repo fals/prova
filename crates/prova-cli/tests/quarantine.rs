@@ -149,7 +149,7 @@ fn flaky_history(d: &Path) {
 }
 
 /// ADR 0034: a quarantined test that passes is still a known flaky test
-/// passing, which proves little: the pass is unverified, as without the
+/// passing, which proves little: the pass carries the warning, as without the
 /// quarantine; the quarantine is listed.
 #[test]
 fn a_quarantined_test_that_passes_is_still_a_weak_pass() {
@@ -158,7 +158,7 @@ fn a_quarantined_test_that_passes_is_still_a_weak_pass() {
     prova(&d, &["quarantine", "add", "calc::x", "--reason", "clock"]);
     let out = text(&run(&d, "make", "pass"));
     assert!(
-        out.contains("PASSED (unverified") && out.contains("known flaky"),
+        out.contains("PASSED  ") && out.contains("known flaky"),
         "{out}"
     );
     assert!(
@@ -209,13 +209,13 @@ fn quarantine_list_remove_and_unknown_tests() {
         !l.contains("calc::x") && l.contains("no quarantined"),
         "{l}"
     );
-    // Back to counting: a known flaky pass is unverified again.
+    // Back to counting: a known flaky pass warns again.
     let out = text(&run(&d, "make", "pass"));
     assert!(out.contains("known flaky"), "{out}");
 }
 
 /// Round 13, ADR 0037: excluding the flaky test in the command of its suite
-/// gave a clean verified pass. ADR 0034: a quarantine does not excuse it; the
+/// gave a clean pass. ADR 0034: a quarantine does not excuse it; the
 /// warning stays. Another suite never knew the test: nothing to warn about.
 #[test]
 fn leaving_a_known_flaky_test_out_of_its_suite_is_warned_about() {
@@ -226,14 +226,13 @@ fn leaving_a_known_flaky_test_out_of_its_suite_is_warned_about() {
     put(&d, format!("[suite.make]\nrun = {:?}\n", without_x()));
     let out = text(&run(&d, "make", "pass"));
     assert!(
-        out.contains("PASSED (unverified")
-            && out.contains("1 known flaky test(s) did not run: calc::x"),
+        out.contains("PASSED  ") && out.contains("1 known flaky test(s) did not run: calc::x"),
         "{out}"
     );
     prova(&d, &["quarantine", "add", "calc::x", "--reason", "clock"]);
     let out = text(&run(&d, "make", "pass"));
     assert!(
-        out.contains("PASSED (unverified") && out.contains("did not run: calc::x"),
+        out.contains("PASSED  ") && out.contains("did not run: calc::x"),
         "{out}"
     );
     assert!(
@@ -358,7 +357,7 @@ fn repeat_tallies_say_what_was_not_seen() {
     );
     let out = text(&prova(&d, &["run", "idle", "--repeat", "2"]));
     assert!(
-        out.contains("2 of 2 pass(es) verified little")
+        out.contains("skipped in every run, so never ran: calc::y")
             && !out.contains("every test passed every time"),
         "{out}"
     );
@@ -565,7 +564,7 @@ fn a_quarantined_test_hidden_by_quiet_output_is_not_seen_not_missing() {
     put(&d, format!("[suite.make]\nrun = {body:?}\n"));
     let first = run(&d, "make", "pass");
     assert_eq!(first.status.code(), Some(0), "{}", text(&first));
-    assert!(!text(&first).contains("unverified"), "{}", text(&first));
+    assert!(!text(&first).contains("nverified"), "{}", text(&first));
     let o = prova(&d, &["quarantine", "add", "calc::x", "--reason", "clock"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let out = text(&run(&d, "make", "quiet"));

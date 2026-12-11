@@ -390,9 +390,10 @@ fn a_known_flaky_pass_is_named_and_not_called_fixed() {
     let failed: serde_json::Value = serde_json::from_str(&failed).unwrap();
     let out = run(&d, "make", "pass");
     assert!(
-        out.contains("PASSED (unverified: see warnings)")
+        out.contains("PASSED  ")
+            && !out.contains("nverified")
             && out.contains(
-                "warning: 1 known flaky test(s) passed this time, which proves little (not verified): calc::x"
+                "warning: 1 known flaky test(s) passed this time, which proves little: calc::x"
             ),
         "{out}"
     );
@@ -701,7 +702,7 @@ fn the_suspects_follow_the_last_runs_order_and_include_its_skipped_tests() {
 /// Round 9: `#[ignore]` on a test that passed in the last passing run gave
 /// a clean pass; a skipped test did not run.
 #[test]
-fn a_test_skipped_since_the_last_pass_makes_the_pass_unverified() {
+fn a_test_skipped_since_the_last_pass_warns_on_the_pass() {
     let d = workspace("ignored");
     std::fs::write(
         d.join("prova.toml"),
@@ -712,14 +713,14 @@ fn a_test_skipped_since_the_last_pass_makes_the_pass_unverified() {
     std::fs::write(d.join("ign"), "").unwrap();
     let out = text(&prova(&d, &["run", "t"]));
     assert!(
-        out.contains("PASSED (unverified") && out.contains("calc::b"),
+        out.contains("PASSED  ") && !out.contains("nverified") && out.contains("calc::b"),
         "{out}"
     );
 }
 
 /// A deleted or renamed test is reported once, not on every run after:
 /// the run that reported it becomes the reference (production check:
-/// a renamed test made every later run unverified).
+/// a renamed test made every later run warn).
 #[test]
 fn a_removed_test_is_reported_once() {
     let d = workspace("removed");
@@ -732,17 +733,20 @@ fn a_removed_test_is_reported_once() {
     std::fs::write(d.join("gone"), "").unwrap();
     let out = text(&prova(&d, &["run", "t"]));
     assert!(
-        out.contains("PASSED (unverified") && out.contains("calc::b"),
+        out.contains("PASSED  ") && out.contains("warning: ") && out.contains("calc::b"),
         "{out}"
     );
     let out = text(&prova(&d, &["run", "t"]));
-    assert!(out.contains("PASSED  "), "{out}");
+    assert!(
+        out.contains("PASSED  ") && !out.contains("warning: "),
+        "{out}"
+    );
 }
 
 /// Round 9: output that only looks like results (a Makefile that echoes
 /// `test x ... ok`) passed, though the test is known to take far longer.
 #[test]
-fn results_faster_than_the_test_ever_ran_are_unverified() {
+fn results_faster_than_the_test_ever_ran_carry_a_warning() {
     let d = workspace("echoed");
     // The test reports its own 2 s; faked, the line comes at once.
     std::fs::write(d.join("r.sh"), "[ -f fake ] || { b=0; while [ $b -lt 60000 ]; do b=$((b+1)); done; sleep 2; }\necho '{\"type\":\"test\",\"event\":\"ok\",\"name\":\"calc::slow\",\"exec_time\":2.0}'\n").unwrap();
@@ -753,8 +757,7 @@ fn results_faster_than_the_test_ever_ran_are_unverified() {
     std::fs::write(d.join("fake"), "").unwrap();
     let out = text(&prova(&d, &["run", "t"]));
     assert!(
-        out.contains("PASSED (unverified")
-            && out.contains("did not come from running the tests now"),
+        out.contains("PASSED  ") && out.contains("did not come from running the tests now"),
         "{out}"
     );
 }
@@ -776,32 +779,33 @@ fn a_flaky_test_failing_three_times_in_a_row_is_failing_now() {
     );
 }
 
-/// Round 9: `prova status` showed an unverified pass as plain "passed".
+/// ADR 0041: a pass is a pass in the list too (the exit code is the
+/// verdict); no mark says "unverified".
 #[test]
-fn status_marks_an_unverified_pass() {
+fn status_lists_a_pass_as_passed() {
     let d = workspace("statusq");
     prova(&d, &["run", "--", "true"]);
     let s = text(&prova(&d, &["status"]));
-    assert!(s.contains("passed?"), "{s}");
+    assert!(s.contains("passed") && !s.contains("passed?"), "{s}");
 }
 
-/// Round 10: an unverified pass (stale or echoed results) counted in the
+/// Round 10: a pass without evidence (stale or echoed results) counted in the
 /// test's history and made a real, deterministic failure "FLAKY".
 // Needs the children's CPU time, which macOS does not give (getting started).
 #[cfg(target_os = "linux")]
 #[test]
-fn an_unverified_pass_is_no_evidence_about_a_test() {
+fn a_pass_without_evidence_is_no_evidence_about_a_test() {
     let d = workspace("thinpass");
     suites(&d);
     run(&d, "make", "fail");
     run(&d, "make", "fail");
-    // A pass printed without any work: unverified.
+    // A pass printed without any work: a warning.
     std::fs::write(
         d.join("prova.toml"),
         "[suite.make]\nrun = \"echo 'test calc::x ... ok'\"\n",
     )
     .unwrap();
-    assert!(text(&prova(&d, &["run", "make"])).contains("unverified"));
+    assert!(text(&prova(&d, &["run", "make"])).contains("no CPU time"));
     suites(&d);
     let out = run(&d, "make", "fail");
     assert!(
@@ -829,7 +833,7 @@ fn a_short_streak_of_a_frequent_flake_is_still_flaky() {
 /// Round 10: `@Disabled` on a test that passed before gave a clean pass in
 /// an ad-hoc run (the same command had an earlier pass to compare with).
 #[test]
-fn a_test_skipped_now_that_passed_in_the_same_command_is_unverified() {
+fn a_test_skipped_now_that_passed_in_the_same_command_warns() {
     let d = workspace("skipadhoc");
     // The same command twice: an ad hoc command is its own suite.
     let cmd = format!(
@@ -840,7 +844,7 @@ fn a_test_skipped_now_that_passed_in_the_same_command_is_unverified() {
     let o = prova(&d, &["run", "--", "sh", "-c", &cmd]);
     let out = text(&o);
     assert!(
-        out.contains("unverified") && out.contains("calc::d"),
+        out.contains("did not run (missing or skipped)") && out.contains("calc::d"),
         "{out}"
     );
 }
@@ -964,13 +968,15 @@ fn a_runs_labels_are_as_of_that_run() {
     let then = text(&prova(&d, &["status", &second]));
     assert!(then.contains("FAIL calc::x [failed 1x before]"), "{then}");
     assert!(!then.contains("FLAKY"), "{then}");
-    // The latest pass is of a now-flaky test: unverified in the list too.
+    // The latest pass is of a now-flaky test: still a pass in the list.
     run(&d, "make", "pass");
     let list = text(&prova(&d, &["status"]));
     assert!(
         // The first line says whose runs these are (ADR 0040 section 4);
         // the newest run follows it.
-        list.lines().nth(1).is_some_and(|l| l.contains("passed?")),
+        list.lines()
+            .nth(1)
+            .is_some_and(|l| l.contains("passed") && !l.contains("passed?")),
         "{list}"
     );
 }
@@ -1042,7 +1048,7 @@ fn a_parent_run_for_its_selected_subtest_is_not_evidence() {
     assert!(out.contains("FAIL TestX [failed 1x before]"), "{out}");
 }
 
-/// Round 13: `next: done` under an unverified pass, and a `next:` that
+/// Round 13: `next: done` under a pass with warnings, and a `next:` that
 /// suggested `--select` to a suite without a `select` template (it failed
 /// with a usage error).
 #[test]
@@ -1053,7 +1059,7 @@ fn next_lines_are_honest_and_runnable() {
     run(&d, "make", "fail");
     let out = run(&d, "make", "pass");
     assert!(
-        out.contains("next: done, but this pass is unverified"),
+        out.contains("next: done; the exit code passed it, read the warnings above"),
         "{out}"
     );
     let out = run(&d, "make", "fail");
@@ -1084,10 +1090,10 @@ fn passes_with_a_flaky_test_are_cheap_to_check_and_named_as_passes() {
     );
     assert!(
         !status.contains("none of them passed;")
-            && status.contains("none of them passed verified (16 passed with warnings"),
+            && status.contains("no last green: 16 passed with warnings"),
         "{status}"
     );
-    assert!(list.contains("passed?"), "{list}");
+    assert!(!list.contains("passed?"), "{list}");
 }
 
 /// Round 14: a test that flipped on one code in two environments was
@@ -1273,7 +1279,7 @@ fn a_named_selection_must_run_the_test_it_names() {
     .unwrap();
     let o = prova(&d, &["run", "py", "--select", "tests.test_q::test_flaky"]);
     let out = text(&o);
-    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(
         out.contains(
             "that test did not run; the filter matched other tests (tests.test_q::test_flaky_slow)"
@@ -1370,7 +1376,7 @@ fn a_pass_is_not_called_a_flaky_pass_from_another_suites_history() {
     let d = flaky_in_make_only("flakypassx");
     let out = run(&d, "default", "pass");
     assert!(
-        !out.contains("known flaky") && !out.contains("unverified"),
+        !out.contains("known flaky") && !out.contains("nverified"),
         "{out}"
     );
 }
@@ -1423,7 +1429,7 @@ fn history_of_an_ad_hoc_suite_shows_its_command() {
     );
 }
 
-/// Release candidate: `--repeat` said "3 of 4 pass(es) verified little
+/// Release candidate: `--repeat` said "3 of 4 pass(es) carried warnings
 /// (known flaky passed)" when the test only became known flaky by the second
 /// run: that run's pass was no pass of an already known flaky test.
 #[test]
@@ -1436,7 +1442,7 @@ fn repeat_counts_only_passes_after_the_test_was_known_flaky() {
     let all = format!("{}{}", text(&o), String::from_utf8_lossy(&o.stderr));
     assert!(all.contains("FLAKY calc::x: failed 1 of 4"), "{all}");
     assert!(
-        all.contains("2 of 4 pass(es) verified little"),
+        all.contains("2 of 4 pass(es) carried warnings"),
         "only runs 3 and 4 passed a test already known flaky: {all}"
     );
 }

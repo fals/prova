@@ -740,12 +740,16 @@ impl Store {
         Ok(())
     }
 
-    /// Which of these runs passed with warnings (unverified, ADR 0017).
-    pub fn unverified(&self, runs: &[String]) -> Result<std::collections::BTreeSet<String>> {
+    /// Which of these runs warned that its results are no evidence about the
+    /// tests (stale, replayed or printed output: `engine::NO_EVIDENCE`).
+    /// History leaves them out; the run's verdict is the exit code's all the
+    /// same (ADR 0041).
+    pub fn no_evidence(&self, runs: &[String]) -> Result<std::collections::BTreeSet<String>> {
         let mut out = std::collections::BTreeSet::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT 1 FROM events WHERE run_id = ?1 AND kind = 'run_warning' LIMIT 1")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM events WHERE run_id = ?1 AND kind = 'run_warning'
+               AND payload LIKE '%; no evidence about the tests%' LIMIT 1",
+        )?;
         for r in runs {
             if stmt.exists(rusqlite::params![r])? {
                 out.insert(r.clone());

@@ -186,30 +186,30 @@ fn run_writing(d: &Path, xml: &str) -> serde_json::Value {
 }
 
 /// A report cut mid-attribute and a header counting more tests than the
-/// file holds are evidence missing: the exit-0 pass is unverified.
+/// file holds are evidence missing: the exit-0 pass stands, with a warning.
 #[test]
-fn an_incomplete_junit_report_makes_the_pass_unverified() {
+fn an_incomplete_junit_report_warns_on_the_pass() {
     let d = workspace("truncated");
     let s = run_writing(
         &d,
         "<testsuite name=\"s\" tests=\"3\"><testcase classname=\"s\" name=\"a\"/><testcase classname=\"s\" name=\"b\"/><testcase classname=\"s\" na",
     );
-    assert_eq!(s["verified"], false, "{s}");
-    assert!(s["warnings"].to_string().contains("incomplete"), "{s}");
+    assert_eq!(s["outcome"], "passed", "the exit code is the verdict: {s}");
+    assert!(s["notes"].to_string().contains("incomplete"), "{s}");
 
     let d = workspace("truncated-first");
     let s = run_writing(
         &d,
         "<testsuite name=\"s\" tests=\"3\"><testcase classname=\"s\" na",
     );
-    assert_eq!(s["verified"], false, "{s}");
-    assert!(s["warnings"].to_string().contains("incomplete"), "{s}");
+    assert_eq!(s["outcome"], "passed", "the exit code is the verdict: {s}");
+    assert!(s["notes"].to_string().contains("incomplete"), "{s}");
 
     let d = workspace("short-header");
     let s = run_writing(
         &d,
         "<testsuite name=\"s\" tests=\"5\"><testcase classname=\"s\" name=\"a\"/><testcase classname=\"s\" name=\"b\"/></testsuite>",
     );
-    assert_eq!(s["verified"], false, "{s}");
-    assert!(s["warnings"].to_string().contains("counts 5 tests"), "{s}");
+    assert_eq!(s["outcome"], "passed", "the exit code is the verdict: {s}");
+    assert!(s["notes"].to_string().contains("counts 5 tests"), "{s}");
 }

@@ -68,70 +68,64 @@ project's test scripts, Makefile or CI config to adopt prova.
    See the `prova-<language>` skill for the exact flag.
 
    When no recipe fits and the command is not a test framework at all (a
-   QEMU boot, a smoke script, a build that prints its own verdict), the
-   suite can declare its verdict instead; see the next step.
+   QEMU boot, a smoke script, a build that prints its own verdict), make
+   its exit code say the verdict; see the next step.
 
-5. A suite whose run sees no test (`PASSED (unverified: verdict from exit
-   code only, no test seen)`) can say what passing looks like. When the
-   command prints its own success line, declare it in `prova.toml`:
+5. The exit code is the verdict (ADR 0041): a run passes when the command
+   exits 0 and fails on any other exit, and nothing prova reads in the
+   output changes that. So the whole chain from `prova.toml` to the runner
+   must keep the runner's exit. `prova adopt` walks it (the Makefile
+   recipe, the npm scripts, and the scripts and targets they call) and
+   names every line that throws the exit away:
+
+   - a pipe without `pipefail` (`go test ./... | tee out.txt`: the exit is
+     `tee`'s);
+   - `|| true`, `|| :`, `|| exit 0`, `; exit 0`;
+   - a make recipe line that starts with `-`, `make -k`, `make -i`, and
+     `.IGNORE`;
+   - not read: shell control flow (`if`, `case`, functions), which cannot be
+     checked exhaustively; read the script yourself.
+
+   Real output, for a Makefile `test:` recipe of `go test ./... | tee test.out`:
+
+   ```
+   # note: `make test` swallows the exit code of the tests: a pipe without `pipefail` (the exit is the last command's, not the runner's) in Makefile `test`: `go test ./... | tee test.out`. prova takes the exit code as the verdict, so this can hide a failing exit
+   # note: suite `default` calls the runner directly and keeps its exit code; suite `make` (or the project's own command) swallows it, so a failure there passes
+   ```
+
+   When no suite already calls the runner directly, adopt proposes one
+   named `direct` (the line without the pipe, the `-`, the `|| true`):
+   run that suite, or fix the line. This is a suggestion only: never edit
+   the user's Makefile or scripts to do it, and say which line it is.
+
+   prova runs a suite's own command string with `pipefail` (`bash -o
+   pipefail -c`, or `sh` with `set -o pipefail` when that shell takes it),
+   so a pipe written in `prova.toml` is honest; a pipe inside a script or
+   a recipe is not reached, which is why adopt looks there. Without bash
+   or a pipefail shell the run says `pipes in this command can hide a
+   failing exit: install bash or remove the pipe`.
+
+   A script that prints its own verdict (a QEMU boot, a smoke script) and
+   exits 0 after a failed step: make the suite command check the line, so
+   the exit says it:
 
    ```toml
    [suite.boot-qwen]
-   run = "scripts/boot-qwen.sh"
-   pass = "^boot-qwen: ok$"          # the run passes only if a line matches
-   fail = "kernel panic|BUG:"        # any match fails the run, even at exit 0
+   run = "scripts/boot-qwen.sh | grep -q '^boot-qwen: ok$'"
    ```
 
-   Both are Rust `regex` patterns, matched line by line against the run's
-   whole output (stdout and stderr, colour removed), not only the part
-   prova keeps. Declare `pass` when exit 0 alone proves too little (a script
-   that exits 0 after a failed step); declare `fail` for a known failure
-   line. A `fail` match wins over `pass`, a non-zero exit still fails, and a
-   pass line never excuses a failing test. A `pass` must start with `^` (after any `(?i)` flags): an
-   unanchored one is refused at load (exit 2), because a command echo (make
-   prints each recipe line) or a shell trace (`+ MSG='ALL PASSED'`) also
-   contains the text and would verify a run whose script exited 1. Pick
-   a line only a success prints: any line from any process counts (a debug
-   `echo`, `set -x`, a `cat` of expected output), so `Done` or `ok` that
-   also prints after a failed step proves nothing. A pattern that matches
-   an empty line (`""`, `.*`) is refused. `prova adopt` never writes `pass`
-   live: when an earlier run of the command (`prova run -- <command>`)
-   saw no test and ended on a success line, it proposes it commented out
-   (`# pass = '...'`); confirm the line appears only on success, then
-   remove the `#`. It proposes nothing for a generic word (`done`, `ok`),
-   a last line that does not read as success, or output with failure
-   words, and says a pattern can be declared. A bad or unanchored regex is a usage error (exit 2) that
-   names the suite and the field:
+   `grep -q` exits 1 when no line matches, and `pipefail` keeps a failing
+   script's own exit. Old `pass = ` and `fail = ` keys are gone: a
+   `prova.toml` that still has them is a usage error (exit 2) that names
+   the key. Pick a line only a success prints: any line from any process
+   counts (a debug `echo`, `set -x`).
 
-   ```
-   error: suite boot-qwen: invalid `pass` pattern "boot-qwen: ok": anchor it to the start of the line the success prints (`^...`), because a command echo or a shell trace also contains the text
-   ```
-
-   Do not declare a pattern for a suite prova already sees
-   at a higher level: its tests are the evidence.
-
-   With `pass` declared, a run that prints the line:
-
-   ```
-   run 5ac1e689 started; waiting up to 9m00s for the result
-   PASSED  run 5ac1e689  suite boot-qwen  31ms  exit 0
-   command: `scripts/boot-qwen.sh`  level opaque (run outcome only)  code nogit
-   note: pass pattern matched: "boot-qwen: ok"
-   next: done
-   ```
-
-   and one that does not (the log was long; prova still read all of it):
-
-   ```
-   run 7cae3e42 started; waiting up to 9m00s for the result
-   output (last 1 lines):
-     | booting
-   FAILED  run 7cae3e42  suite boot-qwen  31ms  exit 0
-   command: `scripts/boot-qwen.sh`  level opaque (run outcome only)  code nogit
-   detail: pass pattern not seen: no line of the output matched "^boot-qwen: ok$"
-   history: 1 earlier finished run of this suite (full runs); last green: run 5ac1e689 at nogit; on this exact code: passed
-   next: prova output 7cae3e42 --tail 200
-   ```
+   What prova does read in the output is detail and notes: per-test
+   results, the first failure live, `note:` lines such as `no test was
+   seen` or `failures were reported while the command exited 0` (with the
+   likely cause: a pipe without pipefail, `|| true`, make's `-`). A note
+   never changes the verdict; act on it by fixing the chain above. Do not
+   declare anything for a suite prova already sees at a higher level.
 
 6. `.prova/` must be in `.gitignore`: `prova init` (the command that
    installs these skills) adds it; otherwise add the line. `prova.toml`

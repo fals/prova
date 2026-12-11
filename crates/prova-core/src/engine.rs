@@ -93,9 +93,9 @@ pub struct ExitReport {
     /// Failing tests' own output (stack traces, captured output), kept
     /// compressed with the run (ADR 0016).
     pub test_outputs: Vec<(TestKey, String)>,
-    /// Evidence against a pass (ADR 0017): the run fails, with these reasons.
-    pub contradictions: Vec<String>,
-    /// A pass that verified little (ADR 0017): shown with the pass.
+    /// What the output says beyond the exit code (a summary that disagrees, a selection that matched nothing): notes in the run block, never a verdict (ADR 0041).
+    pub disagreements: Vec<String>,
+    /// Things the observers could not see, and an injected report that never appeared.
     pub warnings: Vec<String>,
     /// Tests reported passed whose pass is known to be false (their harness
     /// never reported): recorded as errored, so history does not count them.
@@ -259,33 +259,12 @@ fn reader(id: usize, mut stream: impl Read + Send + 'static, tx: mpsc::Sender<Ch
     });
 }
 
-/// The suite's declared verdict patterns (ADR 0040 section 5), matched on
-/// every output line as it streams: the whole output, not the kept excerpt.
-#[derive(Default)]
-struct Patterns {
-    pass: Option<regex::Regex>,
-    fail: Option<regex::Regex>,
-    /// The first line each pattern matched, clipped.
-    pass_line: Option<String>,
-    fail_line: Option<String>,
-}
-
-/// A matched line, as quoted in a verdict.
-fn quote_line(line: &str) -> String {
-    let t = line.trim();
-    match t.char_indices().nth(200) {
-        Some((i, _)) => format!("{}…", &t[..i]),
-        None => t.to_owned(),
-    }
-}
-
 struct Supervisor<'a> {
     store: &'a Store,
     run: String,
     seq: u64,
     pending: Vec<Event>,
     lifecycle: Lifecycle,
-    patterns: Patterns,
     attempts: BTreeMap<String, u32>,
     output: File,
     distiller: crate::output::Distiller,
@@ -909,9 +888,6 @@ impl Supervisor<'_> {
             .write_all(line.strip_prefix(shown.as_str()).unwrap_or(line).as_bytes());
         self.distiller.push(line);
         let trimmed = line.trim_end();
-        if self.patterns.pass.is_some() || self.patterns.fail.is_some() {
-            self.match_patterns(trimmed);
-        }
         if !trimmed.is_empty() {
             if self.tail.len() == TAIL_LINES {
                 self.tail.pop_front();
@@ -920,34 +896,6 @@ impl Supervisor<'_> {
         }
         let events = observer.on_line(trimmed, now_ms());
         self.observed(events, observer);
-    }
-
-    /// Matches a declared pattern against a line, colour removed.
-    fn match_patterns(&mut self, line: &str) {
-        let text = crate::output::plain(line);
-        // A progress line redraws itself with `\r`: each segment is what a
-        // terminal showed at some moment, and a match in any of them counts.
-        // `fail` sees every segment; `pass` only the last, what the terminal
-        // is left showing (`ok\rfailed!!!` is not a success).
-        let last = text.rsplit('\r').next().unwrap_or_default();
-        if self.patterns.pass_line.is_none()
-            && self
-                .patterns
-                .pass
-                .as_ref()
-                .is_some_and(|r| r.is_match(last))
-        {
-            self.patterns.pass_line = Some(quote_line(last));
-            let _ = self.lifecycle.pass_matched();
-        }
-        for seg in text.split('\r') {
-            if self.patterns.fail_line.is_none()
-                && self.patterns.fail.as_ref().is_some_and(|r| r.is_match(seg))
-            {
-                self.patterns.fail_line = Some(quote_line(seg));
-                let _ = self.lifecycle.fail_matched();
-            }
-        }
     }
 
     fn observed(&mut self, events: Vec<EventKind>, observer: &dyn Observer) {
@@ -972,26 +920,7 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
     let started_ms = now_ms();
     let dir = store.run_dir(run);
     crate::store::private_dir(&dir)?;
-    // Declared patterns were validated at config load; a stored spec that
-    // no longer compiles cannot judge its run, which then errors.
-    let compile = |field: &'static str, p: &Option<String>| -> Result<Option<regex::Regex>> {
-        p.as_deref()
-            .map(|p| {
-                crate::config::compile_pattern(&row.suite, field, p)
-                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
-            })
-            .transpose()
-    };
-    let patterns = Patterns {
-        pass: compile("pass", &spec.pass)?,
-        fail: compile("fail", &spec.fail)?,
-        ..Patterns::default()
-    };
-    // The declared inputs are fixed before the run starts (spec/run.qnt).
     let mut lifecycle = Lifecycle::new();
-    if patterns.pass.is_some() {
-        let _ = lifecycle.declare_pass();
-    }
     let _ = lifecycle.start();
     let mut sup = Supervisor {
         store,
@@ -999,7 +928,6 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
         seq: 0,
         pending: Vec::new(),
         lifecycle,
-        patterns,
         attempts: BTreeMap::new(),
         output: crate::store::private_file(&dir.join("output.log"))?,
         distiller: crate::output::Distiller::default(),
@@ -1042,6 +970,7 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
     };
     store.set_level(run, sup.level)?;
 
+    let mut shell_note: Option<&'static str> = None;
     let mut cmd = match &spec.command {
         CommandSpec::Argv(argv) => {
             let mut c = Command::new(&argv[0]);
@@ -1049,8 +978,12 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
             c
         }
         CommandSpec::Shell(s) => {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(s);
+            // ADR 0041 section 3: a pipe in the command string keeps its
+            // failing exit (`pipefail`), whichever shell the host has.
+            let plan = crate::shell::plan(s);
+            shell_note = plan.note;
+            let mut c = Command::new(plan.program);
+            c.args(&plan.args);
             c
         }
     };
@@ -1116,6 +1049,11 @@ pub fn supervise(store: &Store, run: &str, observer: &mut dyn Observer) -> Resul
     sup.pgid = pgid;
     sup.cpu_start = process::children_ticks();
     sup.emit(EventKind::RunStarted { pid: pgid });
+    if let Some(message) = shell_note {
+        sup.emit(EventKind::RunNote {
+            message: message.to_owned(),
+        });
+    }
     sup.note_container();
     // A parameterized case's selection that the framework can only take as
     // its whole method: all its cases run (round 15: no word of it).
@@ -1528,11 +1466,12 @@ fn observe_child(
                 .then(|| "terminated by signal".to_owned()),
         ),
     };
-    // ADR 0038 section 2: the command exited 0 while its output was still
-    // open: a process it started holds it and could still print results,
-    // so the pass is unverified. A leaked process that detached from the
-    // output (a build server) leaves it closed and the pass stands. One
-    // that left the process group (`setsid`) is not listed, nor killed.
+    // ADR 0038 section 2, amended by 0041: the command exited 0 while its
+    // output was still open: a process it started holds it and could still
+    // print results. That is a note; the exit code stays the verdict. A
+    // leaked process that detached from the output (a build server) leaves
+    // it closed. One that left the process group (`setsid`) is not listed,
+    // nor killed.
     if status == Status::Finished && exit_code == Some(0) && output_still_open {
         let message = if leaked.is_empty() {
             "a process prova could not find (it left the run's process group) still holds the output after the command exited 0: results it would have printed were never seen".to_owned()
@@ -1542,15 +1481,17 @@ fn observe_child(
                 leaked.len()
             )
         };
-        sup.emit(EventKind::RunWarning { message });
+        sup.emit(EventKind::RunNote { message });
     }
-    // ADR 0017: the verdict is decided from all the evidence.
+    // ADR 0041: the exit code is the verdict. What the output says beyond it
+    // (a framework summary that disagrees, a selection that matched nothing)
+    // is a note in the run's block, never a verdict.
     let not_passed = report.not_passed;
-    let mut contradictions = report.contradictions;
+    let mut disagreements = report.disagreements;
     // A test whose harness never reported, in a run that ended on its own:
-    // the run fails (a contradiction), and none of its results is evidence
-    // (attempts are immutable, so the run is marked, not rewritten). A run
-    // that was killed or cancelled cut the output itself (round 11).
+    // none of its results is evidence (attempts are immutable, so the run is
+    // marked, not rewritten). A run that was killed or cancelled cut the
+    // output itself (round 11).
     if status == Status::Finished {
         if !not_passed.is_empty() {
             sup.emit(EventKind::RunWarning {
@@ -1565,28 +1506,17 @@ fn observe_child(
         // prova stopped it: a harness that never finished, or a test
         // binary cut off before its summary, is the cancel, not a test
         // that exits early (round 12).
-        contradictions.retain(|c| {
+        disagreements.retain(|c| {
             !c.contains("never reported a result") && !c.contains("the tests after it never ran")
         });
     }
-    let mut warnings = report.warnings;
-    // A declared pass line is evidence a run that saw no test lacks: the
-    // exit code is no longer all that backs the pass (ADR 0040 section 5).
-    if sup.patterns.pass_line.is_some() {
-        warnings.retain(|w| w != NO_TEST_OBSERVED);
-        // A selection that showed no test is not verified by a pass line
-        // (ADR 0017): the line says the command got through, not that the
-        // selected test ran.
-        if let Some(sel) = &spec.selection
-            && sup.lifecycle.outcomes().is_empty()
-            && sup.lifecycle.open().is_empty()
-            && !from_files
-        {
-            warnings.push(format!(
-                "selection {sel:?}: no test was observed, so the pass line does not show the selection ran any test"
-            ));
-        }
-    }
+    // What the observers could not see (no test seen, counts without tests)
+    // is a note; a missing injected report, and results that are no evidence
+    // about the tests (replayed output), stay warnings.
+    let (mut warnings, observer_notes): (Vec<String>, Vec<String>) = report
+        .warnings
+        .into_iter()
+        .partition(|w| w.contains("report was never written") || w.contains(NO_EVIDENCE));
     // Through a container client the test process is elsewhere: say what an
     // injected report needs there (round 16: `./dev` neither forwarded
     // PYTEST_ADDOPTS nor mounted the report's directory).
@@ -1623,8 +1553,8 @@ fn observe_child(
             && (observed == 0 || ran == 0)
             && sup.level > Level::Opaque
         {
-            contradictions.push(format!(
-                "selection {sel:?} matched no test: nothing was verified"
+            disagreements.push(format!(
+                "selection {sel:?} matched no test: no test ran (the exit code is still the verdict)"
             ));
         } else if let Some(sel) = &spec.selection
             && sup.level > Level::Opaque
@@ -1687,8 +1617,8 @@ fn observe_child(
                     .collect();
                 others.sort();
                 others.truncate(5);
-                contradictions.push(format!(
-                    "selection {sel:?}: that test did not run; the filter matched other tests ({}): nothing selected was verified",
+                disagreements.push(format!(
+                    "selection {sel:?}: that test did not run; the filter matched other tests ({}) (the exit code is still the verdict)",
                     others.join(", ")
                 ));
             }
@@ -1728,7 +1658,7 @@ fn observe_child(
                             )
                         })
                         .unwrap_or_default();
-                    contradictions.push(format!(
+                    disagreements.push(format!(
                         "the suite's last passing run {prev} ran {total} test(s); this run observed none{cause}"
                     ));
                 } else if !missing.is_empty() {
@@ -1756,7 +1686,7 @@ fn observe_child(
                     "the framework counted {now} test(s), the last passing run {prev} counted {before}: {} did not run (a failing crate or step can stop the command before the others)",
                     before - now
                 );
-                // A pass that ran fewer tests is unverified; a failure shows
+                // A pass that ran fewer tests is a warning; a failure shows
                 // notes, not warnings.
                 if exit_code == Some(0) {
                     warnings.push(message);
@@ -1835,7 +1765,7 @@ fn observe_child(
             }
             if !was_passing.is_empty() {
                 warnings.push(format!(
-                    "{} test(s) that passed before were skipped now, so they verified nothing: {}",
+                    "{} test(s) that passed before were skipped now, so they ran nothing now: {}",
                     was_passing.len(),
                     was_passing
                         .iter()
@@ -1985,19 +1915,23 @@ fn observe_child(
         .map(|(k, o)| (k.clone(), *o))
         .collect();
     if let Some(code @ (126 | 127)) = exit_code {
-        reason = Some(format!(
-            "the command could not start (exit {code}: {}); no test ran",
-            if code == 127 {
-                "command not found"
-            } else {
-                "not executable"
-            }
-        ));
+        // Said by what was seen: a script can run tests, then call a
+        // missing command.
+        let seen = sup.lifecycle.outcomes().len() + sup.lifecycle.open().len();
+        let what = if code == 127 {
+            "command not found"
+        } else {
+            "not executable"
+        };
+        reason = Some(if seen == 0 {
+            format!("the command could not start (exit {code}: {what}); no test ran")
+        } else {
+            format!("the command ended with exit {code} ({what}) after {seen} test(s) were seen")
+        });
     }
     // pytest exits 4 (usage error: a selection that names nothing) without
-    // running a test: that is no test failing (round 15), like a command
-    // that could not start. Exit 5 (nothing collected) stays a failure: a
-    // suite that ran no test verified nothing (ADR 0017).
+    // running a test: the reason says so (round 15). The verdict is the exit
+    // code's (ADR 0041): a failure, as for any other non-zero exit.
     if let Some(code @ 4) = exit_code
         && status == Status::Finished
         && observed == 0
@@ -2008,7 +1942,7 @@ fn observe_child(
         ));
     }
     // The runner itself is missing (`python3 -m pytest` without pytest,
-    // exit 1): no test ran, and none failed (ADR 0017, like exit 127).
+    // exit 1): no test ran, and the reason says so; the exit decides.
     if let Some(code) = exit_code
         && code != 0
         && reason.is_none()
@@ -2021,36 +1955,67 @@ fn observe_child(
             tool.chars().take(60).collect::<String>()
         ));
     }
-    if !contradictions.is_empty() {
-        let _ = sup.lifecycle.contradict();
-        reason.get_or_insert_with(|| contradictions.join("; "));
-        for c in &contradictions {
-            sup.emit(EventKind::RunNote { message: c.clone() });
-        }
+    for c in &disagreements {
+        sup.emit(EventKind::RunNote { message: c.clone() });
     }
-    // The run's own words, where a declared pattern decided it (ADR 0040).
-    if status == Status::Finished {
-        if let Some(l) = &sup.patterns.fail_line {
-            reason.get_or_insert_with(|| format!("fail pattern matched: {l:?}"));
-        } else if spec.pass.is_some() && sup.patterns.pass_line.is_none() && exit_code == Some(0) {
-            reason.get_or_insert_with(|| {
-                format!(
-                    "pass pattern not seen: no line of the output matched {:?}",
-                    spec.pass.as_deref().unwrap_or_default()
-                )
-            });
-        }
+    // Failures the output reported while the command exited 0 (ADR 0041
+    // section 2): a note naming the likely cause and the fix. What the
+    // lifecycle saw failing, or the framework counted, whichever is more.
+    let failures_reported = {
+        let seen = sup
+            .lifecycle
+            .outcomes()
+            .iter()
+            .filter(|(k, o)| !sup.superseded.contains(*k) && o.is_failure())
+            .count() as u64;
+        seen.max(sup.framework_failed.unwrap_or(0))
+    };
+    let tests_seen = sup
+        .lifecycle
+        .outcomes()
+        .keys()
+        .filter(|k| !sup.superseded.contains(*k))
+        .count()
+        + sup.lifecycle.open().len();
+    let mut verdict_notes: Vec<String> = Vec::new();
+    if status == Status::Finished && exit_code == Some(0) && failures_reported > 0 {
+        verdict_notes.push(format!(
+            "{failures_reported} failing test(s) were reported in the output, but the command exited 0, so the run passed: something around the test runner swallowed its exit code (a pipe without pipefail inside a script, `|| true`, make's `-` prefix, `; exit 0`). Call the runner directly in prova.toml, or run `prova adopt`"
+        ));
+    }
+    if status == Status::Finished
+        && matches!(exit_code, Some(c) if c != 0 && c != 126 && c != 127)
+        && tests_seen > 0
+        && failures_reported == 0
+    {
+        verdict_notes.push(format!(
+            "all {tests_seen} test(s) prova saw passed, but the command exited {}: something outside the tests failed (build, setup, teardown or a later step)",
+            exit_code.unwrap_or(-1)
+        ));
+    }
+    if status == Status::Finished && exit_code == Some(141) {
+        verdict_notes.push(
+            "the command exited 141 (SIGPIPE): a reader of its output closed the pipe early (`| head`, `| grep -m1`), so the writer was killed. Drop the pipe: prova keeps the output (`prova output <run>`)".to_owned(),
+        );
     }
     let _ = sup.lifecycle.exited(exit_code);
     // Tests still open at the end become errored (spec: end closes open tests).
     let closed = sup.lifecycle.end(status).unwrap_or_default();
-    let mut outcome = sup.lifecycle.verdict().unwrap_or(Outcome::Errored);
-    if outcome == Outcome::Failed
-        && reason
-            .as_deref()
-            .is_some_and(|r| r.starts_with(PYTEST_NO_TEST) || r.starts_with(RUNNER_MISSING))
-    {
-        outcome = Outcome::Errored;
+    // ADR 0041: the verdict is the exit code's, nothing else.
+    let outcome = sup.lifecycle.verdict().unwrap_or(Outcome::Errored);
+    for n in observer_notes.iter().filter(|_| outcome == Outcome::Passed) {
+        sup.emit(EventKind::RunNote { message: n.clone() });
+    }
+    for n in &verdict_notes {
+        sup.emit(EventKind::RunNote { message: n.clone() });
+    }
+    if outcome == Outcome::Passed && !closed.is_empty() {
+        sup.emit(EventKind::RunNote {
+            message: format!(
+                "{} test(s) did not finish before the run ended; the command exited 0, so the run passed",
+                closed.len()
+            ),
+        });
     }
     if outcome == Outcome::Passed {
         sup.flush()?;
@@ -2168,14 +2133,6 @@ fn observe_child(
                 "no test failed; the command exited {}",
                 exit_code.unwrap_or(-1)
             ),
-        });
-    }
-    // The line that backs a declared pass, quoted with the run.
-    if outcome == Outcome::Passed
-        && let Some(l) = sup.patterns.pass_line.clone()
-    {
-        sup.emit(EventKind::RunNote {
-            message: format!("pass pattern matched: {l:?}"),
         });
     }
     for key in closed {
@@ -3022,7 +2979,7 @@ fn surefire_report_off(command: &str) -> Option<String> {
     command
         .contains("disableXmlReport=true")
         .then(|| {
-            "Surefire's XML report is off (-DdisableXmlReport=true): prova sees no per-test result, so this pass cannot be verified; remove -DdisableXmlReport=true (or set it to false) to turn the report on".to_owned()
+            "Surefire's XML report is off (-DdisableXmlReport=true): prova sees no per-test result, so only the exit code backs this run; remove -DdisableXmlReport=true (or set it to false) to turn the report on".to_owned()
         })
 }
 
@@ -3320,12 +3277,11 @@ pub struct Summary {
     /// What prova could not see, and how to fix it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// Why a pass verified little (ADR 0017); empty when it is trustworthy.
+    /// What a pass leaves for the agent to read: a flaky test that passed on
+    /// a retry, tests missing since the last pass. The verdict is the exit
+    /// code's (ADR 0041); a warning never changes it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// Set once the run ended: `true` only for a pass with no warning.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub verified: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub output_tail: Vec<String>,
     pub code: String,
@@ -3622,26 +3578,6 @@ pub fn output_tail(store: &Store, run: &str, n: usize) -> Vec<String> {
     lines[lines.len().saturating_sub(n)..].to_vec()
 }
 
-/// Runs whose pass verified little: a warning (ADR 0017), or a known flaky
-/// test that passed. The run list marks them `passed?`.
-pub fn unverified_runs(
-    store: &Store,
-    runs: &[RunRow],
-) -> Result<std::collections::BTreeSet<String>> {
-    let ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
-    let mut out = store.unverified(&ids)?;
-    for r in runs {
-        if r.status == Status::Finished
-            && r.outcome == Some(Outcome::Passed)
-            && !out.contains(&r.id)
-            && !flaky_passed_in(store, r)?.is_empty()
-        {
-            out.insert(r.id.clone());
-        }
-    }
-    Ok(out)
-}
-
 /// Known flaky tests (as of the run, in its suite) that passed in a finished
 /// run, quarantined ones included (ADR 0034): such a pass proves little (round 7). Read from the
 /// store alone; it once took a full summary of the run, whose history took
@@ -3890,7 +3826,7 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
         .and_then(|s| s.selection);
     // Only a run that finished can suggest flakiness: a cancelled or aborted
     // run's unfinished tests say nothing about the code (ADR 0018).
-    // Only a verified pass is evidence the suite can pass on this code
+    // Only a pass with evidence says the suite can pass on this code
     // (round 11: an echoed pass made a real failure "likely flaky").
     // Like with like (ADR 0035 section 2): a pass that set quarantined
     // failures aside (exit code not 0) did not pass on this code, and a
@@ -3898,7 +3834,7 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
     let passes_on_same_code: Vec<String> = if row.status == Status::Finished {
         let prev = store.suite_history(&row.suite, selection.as_deref(), row.created_ms, 200)?;
         let ids: Vec<String> = prev.iter().map(|r| r.id.clone()).collect();
-        let thin = store.unverified(&ids)?;
+        let thin = store.no_evidence(&ids)?;
         prev.iter()
             .filter(|r| {
                 r.code == row.code
@@ -4343,11 +4279,6 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
         },
         leaked,
         notes,
-        // A pass that rests on a known flaky test passing proves little
-        // (round 12: `verified: true` next to `flaky_passed`).
-        verified: row.status.is_terminal().then(|| {
-            row.outcome == Some(Outcome::Passed) && warnings.is_empty() && flaky_passed.is_empty()
-        }),
         warnings,
         flaky_passed,
         quarantined,
@@ -4373,16 +4304,16 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
     let Some(last) = prev.first() else {
         return Ok(None);
     };
-    // "Last green" is a verified pass only (round 10: echoed and stale
+    // "Last green" is a pass with evidence only (round 10: echoed and stale
     // passes were named).
     let ids: Vec<String> = prev.iter().map(|r| r.id.clone()).collect();
-    let thin = store.unverified(&ids)?;
+    let thin = store.no_evidence(&ids)?;
     // A pass that relied on a known flaky test is no "last green" either
-    // (round 13: it named a run whose own output said "unverified").
+    // (round 13: it named a run whose own output carried a warning).
     // At most this many recent passes are checked for one: each check
     // reads a test's flake history.
     const CHECKED_PASSES: usize = 20;
-    // Which verified passes are candidates for "last green", by worktree
+    // Which passes are candidates for "last green", by worktree
     // (ADR 0040 section 4: history stays shared, this choice does not): a
     // pass of this worktree, else one of an ancestor commit, else none.
     let (scope, _, _) = crate::scope::of_run(store, &row.id)?;
@@ -4439,7 +4370,7 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
         crate::scope::Pick::Ancestor(_) => Some("ancestor commit of another worktree"),
         crate::scope::Pick::None => None,
     };
-    // The newest verified pass of another worktree, when this one has none
+    // The newest pass of another worktree, when this one has none
     // and none of them is an ancestor: said, not compared.
     let other_worktree_pass = if last_passed.is_none() {
         find("", false)?.into_iter().next().map(|c| c.id)
@@ -4450,7 +4381,7 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
     // A pass that relied on a known flaky test is a pass with a warning,
     // never "none of them passed" (round 14).
     let thin: std::collections::BTreeSet<String> = thin.union(&flaky_passes).cloned().collect();
-    let unverified_passes = prev
+    let passes_with_warnings = prev
         .iter()
         .filter(|r| {
             r.status == Status::Finished
@@ -4475,8 +4406,8 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
         .iter()
         .filter(|r| r.code == row.code)
         .map(|r| match r.status {
-            // An unverified pass is not a plain "passed" (round 11: "none of
-            // them passed; on this exact code: passed").
+            // A pass with a warning is not a plain "passed" (round 11: "none
+            // of them passed; on this exact code: passed").
             Status::Finished if r.outcome == Some(Outcome::Passed) && thin.contains(&r.id) => {
                 "passed?".to_owned()
             }
@@ -4517,7 +4448,7 @@ fn suite_history(store: &Store, row: &RunRow) -> Result<Option<serde_json::Value
             },
             "code": last.code,
         },
-        "unverified_passes": unverified_passes,
+        "passes_with_warnings": passes_with_warnings,
         // Passes recorded before ADR 0034 with a quarantined failure set
         // aside: no "last green", but passes all the same (round 16).
         "set_aside_passes": prev

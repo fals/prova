@@ -126,29 +126,28 @@ inject = ["pytest-reportlog"] # every test live; or "pytest-junit", "go-nocache"
                               # also: prova run --inject <recipe> -- <command>
 ```
 
-A command that is no test framework but prints its own verdict (a QEMU
-boot that ends with `boot-qwen: ok`) declares it, so prova does not rest on
-the exit code alone:
+The exit code is the verdict ([ADR 0041](adr/0041-the-exit-code-is-the-verdict.md)):
+exit 0 passes, any other exit fails, and 126 or 127 (the command could not
+run) is an error. What prova reads in the output (per-test results, the
+first failure live, history) never changes it; when the output disagrees
+with the exit, the run says so in a `note:`. A command that is no test
+framework but prints its own verdict (a QEMU boot that ends with
+`boot-qwen: ok`) makes its exit code say it:
 
 ```toml
 [suite.boot-qwen]
-run = "scripts/boot-qwen.sh"
-pass = "^boot-qwen: ok$"     # exit 0 and a matching line: PASSED, the line quoted
-fail = "kernel panic|BUG:"   # a matching line fails the run, even at exit 0
+run = "scripts/boot-qwen.sh | grep -q '^boot-qwen: ok$'"
 ```
 
-Both are Rust [`regex`](https://docs.rs/regex) patterns, matched line by
-line against the run's whole stdout and stderr (not the kept excerpt), with
-terminal colour removed. A `fail` match wins over `pass`; with `pass`
-declared, exit 0 and no match fails the run (`pass pattern not seen`, exit
-1); a non-zero exit, a failing test and the checks that catch a false pass
-still fail it. A match is evidence: the pass counts as verified, and the
-matched line is quoted with the run. Without patterns, a run that saw no
-test says in its headline that the verdict comes from the exit code only.
-A `pass` must start with `^` (after any `(?i)` flags), because a command
-echo (make prints each recipe line) or a shell trace also contains the
-success text: an unanchored one is refused. A bad or unanchored regex is a
-usage error (exit 2) that names the suite and the field.
+A suite command runs with `pipefail` (`bash -o pipefail -c`, or `sh` with
+`set -o pipefail` when bash is missing and `sh` takes it), so `grep -q`
+exits 1 when no line matches and a failing script keeps its own exit. With
+neither, the run notes that pipes can hide a failing exit. A pipe inside a
+script or a Makefile recipe is the script's own: `prova adopt` finds every
+place in that chain that swallows the runner's exit (a pipe without
+pipefail, `|| true`, make's `-`, `; exit 0`, `make -k`, `make -i`, `.IGNORE`) and proposes a suite that calls the runner directly. The old
+`pass` and `fail` keys are gone: a `prova.toml` that still has them is a
+usage error (exit 2) that names the key.
 
 Every test live with its duration (native level): Rust via cargo-nextest's
 libtest JSON (`prova adopt` proposes it when nextest 0.9.66+ is installed), Go via
@@ -158,8 +157,8 @@ in the suite command (the reporter runs in Vitest's main process, so starts and
 early failures arrive at Vitest's own reporting cadence, at times a few seconds
 late).
 
-Exit codes: 0 passed, 1 test failure, 2 usage, 3 stall/slow/killed,
-4 prova or infrastructure error, 5 still running.
+Exit codes: 0 passed, 1 test failure, 2 usage, 3 stall/killed,
+4 prova or infrastructure error, 5 still running (also while a first failure or slow test is shown).
 
 ## Test sizes: why they matter
 

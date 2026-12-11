@@ -40,21 +40,8 @@ fn headline(s: &Summary) -> String {
         WaitReason::Slow => "SLOW TEST (run still going)".into(),
         WaitReason::Failure => "FAILING (run still going)".into(),
         WaitReason::Done => match (s.status, s.outcome) {
-            // No test was seen and nothing declared the verdict: the exit
-            // code alone is the evidence, and the headline says so
-            // (ADR 0040 section 5).
-            (Status::Finished, Some(Outcome::Passed))
-                if s.warnings
-                    .iter()
-                    .any(|w| w == prova_core::engine::NO_TEST_OBSERVED) =>
-            {
-                "PASSED (unverified: verdict from exit code only, no test seen)".into()
-            }
-            (Status::Finished, Some(Outcome::Passed))
-                if !s.warnings.is_empty() || !s.flaky_passed.is_empty() =>
-            {
-                "PASSED (unverified: see warnings)".into()
-            }
+            // The exit code is the verdict (ADR 0041): a pass is PASSED, and
+            // what else was seen is a note or a warning below the headline.
             // "PASSED ... exit 100" read as a contradiction (round 14).
             (Status::Finished, Some(Outcome::Passed)) if s.exit_code.is_some_and(|c| c != 0) => {
                 // Only runs recorded before ADR 0034 (a quarantine never
@@ -278,7 +265,7 @@ pub fn print_block(s: &Summary, until: Option<prova_core::engine::Until>, with_n
     }
     if !s.flaky_passed.is_empty() {
         println!(
-            "warning: {} known flaky test(s) passed this time, which proves little (not verified): {}",
+            "warning: {} known flaky test(s) passed this time, which proves little: {}",
             s.flaky_passed.len(),
             s.flaky_passed
                 .iter()
@@ -631,7 +618,7 @@ fn history_line(h: &serde_json::Value) -> String {
             h["other_worktree_pass"].as_str().unwrap_or("")
         )),
         // "None of them passed" about zero runs reads as a verdict (round 9).
-        None if n > 0 => parts.push(match h["unverified_passes"].as_u64().unwrap_or(0) {
+        None if n > 0 => parts.push(match h["passes_with_warnings"].as_u64().unwrap_or(0) {
                 0 if h["set_aside_passes"].as_array().is_some_and(|a| !a.is_empty()) => {
                     let a = h["set_aside_passes"].as_array().map(Vec::as_slice).unwrap_or_default();
                     format!(
@@ -642,7 +629,7 @@ fn history_line(h: &serde_json::Value) -> String {
                 }
                 0 => "none of them passed".into(),
                 // (round 12: "none of them passed; on this exact code: passed?")
-                u => format!("none of them passed verified ({u} passed with warnings: `prova status <run>` says why)"),
+                u => format!("no last green: {u} passed with warnings (stale results or a known flaky test: `prova status <run>` says why)"),
         }),
         None => {}
     }
@@ -660,9 +647,9 @@ fn history_line(h: &serde_json::Value) -> String {
             "on this exact code: {}",
             o.iter()
                 .filter_map(|v| v.as_str())
-                // `passed?` is the compact JSON form of an unverified pass.
+                // `passed?` is the compact JSON form of a pass with a warning.
                 .map(|v| if v == "passed?" {
-                    "passed (unverified)"
+                    "passed (with a warning)"
                 } else {
                     v
                 })
@@ -718,8 +705,8 @@ fn next(s: &Summary, until: Option<prova_core::engine::Until>) -> String {
             if s.outcome == Some(Outcome::Passed)
                 && (!s.warnings.is_empty() || !s.flaky_passed.is_empty()) =>
         {
-            // Not "done": the pass is unverified (round 13).
-            "done, but this pass is unverified: act on the warnings above".into()
+            // Passed, with something to read (round 13).
+            "done; the exit code passed it, read the warnings above".into()
         }
         WaitReason::Done if s.outcome == Some(Outcome::Passed) => "done".into(),
         WaitReason::Done if all_known_flaky(s) => {
@@ -928,7 +915,7 @@ pub fn progress(s: &Summary, reported: &mut std::collections::BTreeSet<String>) 
     }
 }
 
-pub fn runs(rows: &[RunRow], unverified: &std::collections::BTreeSet<String>, json: bool) {
+pub fn runs(rows: &[RunRow], json: bool) {
     if json {
         println!("{}", serde_json::to_string(rows).unwrap_or_default());
         return;
@@ -941,9 +928,7 @@ pub fn runs(rows: &[RunRow], unverified: &std::collections::BTreeSet<String>, js
     }
     let mut marks = std::collections::BTreeSet::new();
     for r in rows {
-        // A thin pass is not a plain "passed" in the list either (round 9).
         let outcome = match r.outcome {
-            Some(Outcome::Passed) if unverified.contains(&r.id) => "passed?",
             // Passed although the command failed: recorded before ADR 0034,
             // when quarantined failures were set aside (round 14).
             Some(Outcome::Passed) if r.exit_code.is_some_and(|c| c != 0) => "passed*",
@@ -984,14 +969,7 @@ pub fn runs(rows: &[RunRow], unverified: &std::collections::BTreeSet<String>, js
     }
     // The marks are explained where they appear (round 14).
     for m in marks {
-        println!(
-            "{m}: {}",
-            if m == "passed?" {
-                "passed with warnings, verified little (`prova status <run>` says why)"
-            } else {
-                "passed with quarantined tests failing, set aside (`prova status <run>`)"
-            }
-        );
+        println!("{m}: passed with quarantined tests failing, set aside (`prova status <run>`)");
     }
 }
 
@@ -1988,7 +1966,6 @@ mod live_tests {
             leaked: vec![],
             notes: vec![],
             warnings: vec![],
-            verified: None,
             output_tail: vec![],
             code: String::new(),
             fingerprint: None,

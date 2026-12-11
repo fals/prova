@@ -24,13 +24,10 @@ pub enum ConfigError {
         field: &'static str,
         value: String,
     },
-    #[error("suite {suite}: invalid `{field}` pattern {pattern:?}: {error}")]
-    Pattern {
-        suite: String,
-        field: &'static str,
-        pattern: String,
-        error: String,
-    },
+    #[error(
+        "suite {suite}: `{key}` was removed by ADR 0041: the command's exit code is the verdict, so no output pattern decides it. Delete `{key}`; if the command hides a failing exit (a pipe, `|| true`), call the test runner directly (`prova adopt` proposes it)"
+    )]
+    RemovedKey { suite: String, key: &'static str },
     #[error("no suite named {0:?} in prova.toml (known: {1})")]
     UnknownSuite(String, String),
     #[error("suite {0} has no `select` template; cannot run a single test{1}")]
@@ -138,13 +135,6 @@ pub struct SuiteConfig {
     /// `false` for a command that legitimately runs no tests (a lint step):
     /// "no test ran" is then neither a failure nor a warning (ADR 0017).
     pub expect_tests: Option<bool>,
-    /// Regex (Rust `regex`) matched line by line against the run's whole
-    /// output: the suite's own success line. Declared, a run passes only
-    /// when a line matches (ADR 0040 section 5).
-    pub pass: Option<String>,
-    /// Regex that fails the run when a line matches, whatever the exit
-    /// code; wins over `pass`.
-    pub fail: Option<String>,
 }
 
 /// How to start the process under test.
@@ -240,12 +230,6 @@ pub struct RunSpec {
     /// `Some(false)`: no test is expected (ADR 0017).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_tests: Option<bool>,
-    /// The suite's declared success line (ADR 0040 section 5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pass: Option<String>,
-    /// The suite's declared failure line; wins over `pass`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fail: Option<String>,
 }
 
 impl RunSpec {
@@ -296,80 +280,63 @@ pub fn load(root: &Path) -> Result<Config, ConfigError> {
         return Ok(Config::default());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| ConfigError::Read(path.clone(), e))?;
-    let cfg: Config = toml::from_str(&text).map_err(|e| ConfigError::Parse(path, e))?;
-    cfg.check_patterns()?;
-    Ok(cfg)
+    // The keys ADR 0041 removed are looked for in the raw table first, so the
+    // error names the key (and the struct's own "expected one of" never
+    // lists them).
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|e| ConfigError::Parse(path.clone(), e))?;
+    check_removed_keys(&table)?;
+    toml::from_str(&text).map_err(|e| ConfigError::Parse(path, e))
 }
 
-/// Compiles a declared pattern; `field` is `pass` or `fail`.
-pub fn compile_pattern(
-    suite: &str,
-    field: &'static str,
-    pattern: &str,
-) -> Result<regex::Regex, ConfigError> {
-    let re = regex::Regex::new(pattern).map_err(|e| ConfigError::Pattern {
-        suite: suite.into(),
-        field,
-        pattern: pattern.into(),
-        error: e
-            .to_string()
-            .lines()
-            .last()
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-    })?;
-    // A pattern that matches an empty line matches every line: a `pass` of
-    // it would verify any exit 0, a `fail` of it would fail every run.
-    if re.is_match("") {
-        return Err(ConfigError::Pattern {
-            suite: suite.into(),
-            field,
-            pattern: pattern.into(),
-            error: "it matches an empty line, so it matches every line: anchor it to text only the verdict line has".into(),
-        });
+/// The suites' commands of `prova.toml`, read without validating it, for
+/// `prova guard`: a config prova would refuse (an unknown key, a removed
+/// `pass`, a bad duration, even broken TOML) must not turn the guard off, or
+/// the one file that names the suites would be the way around it. A table
+/// that parses gives each `[suite.NAME]`'s `run`; text that does not is
+/// scanned line by line for the same two things.
+pub fn suite_commands_unchecked(root: &Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(root.join("prova.toml")) else {
+        return Vec::new();
+    };
+    if let Ok(table) = text.parse::<toml::Table>() {
+        return table
+            .get("suite")
+            .and_then(toml::Value::as_table)
+            .map(|suites| {
+                suites
+                    .iter()
+                    .filter_map(|(name, v)| {
+                        let run = v.get("run")?.as_str()?;
+                        Some((name.clone(), run.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     }
-    // A `pass` that a generic line matches (`.`, `\\w`, `\\b`) verifies any
-    // run that prints something. A broad `fail` errs safe, so it is allowed.
-    if field == "pass"
-        && let Some(probe) = ["x", "1", "a b", "ok", "done", "hello", "-"]
-            .into_iter()
-            .find(|p| re.is_match(p))
-    {
-        return Err(ConfigError::Pattern {
-            suite: suite.into(),
-            field,
-            pattern: pattern.into(),
-            error: format!(
-                "it matches a generic line such as {probe:?}: pick a line only a success prints"
-            ),
-        });
-    }
-    // A `pass` found anywhere in a line matches a command echo (make prints
-    // the recipe) or a shell trace (`+ MSG='...'`) as readily as the success.
-    if field == "pass" && !starts_anchored(pattern) {
-        return Err(ConfigError::Pattern {
-            suite: suite.into(),
-            field,
-            pattern: pattern.into(),
-            error: "anchor it to the start of the line the success prints (`^...`), because a command echo or a shell trace also contains the text".into(),
-        });
-    }
-    Ok(re)
-}
-
-/// Whether a pattern begins with `^`, after any leading `(?flags)` groups.
-fn starts_anchored(pattern: &str) -> bool {
-    let mut rest = pattern;
-    while let Some(r) = rest.strip_prefix("(?") {
-        match r.split_once(')') {
-            Some((flags, after)) if flags.chars().all(|c| c.is_ascii_alphabetic() || c == '-') => {
-                rest = after;
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(name) = t.strip_prefix("[suite.").and_then(|r| r.strip_suffix(']')) {
+            current = Some(name.trim_matches('"').to_owned());
+        } else if t.starts_with('[') {
+            current = None;
+        } else if let (Some(name), Some(rest)) = (&current, t.strip_prefix("run")) {
+            let rest = rest.trim_start();
+            if let Some(value) = rest.strip_prefix('=') {
+                let v = value.trim();
+                let v = v
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')));
+                if let Some(v) = v {
+                    out.push((name.clone(), v.replace("\\\"", "\"")));
+                }
             }
-            _ => break,
         }
     }
-    rest.starts_with('^')
+    out
 }
 
 /// Implicit suite name for a bare command (ADR 0013): same command in the
@@ -891,20 +858,26 @@ fn fill_filter(template: &str) -> String {
     out
 }
 
-impl Config {
-    /// A bad declared pattern is the user's mistake, found at load and
-    /// naming the suite (exit 2), not a run that cannot judge itself.
-    fn check_patterns(&self) -> Result<(), ConfigError> {
-        for (name, s) in &self.suite {
-            for (field, p) in [("pass", &s.pass), ("fail", &s.fail)] {
-                if let Some(p) = p {
-                    compile_pattern(name, field, p)?;
-                }
+/// A key ADR 0041 removed is the user's mistake, found at load and naming
+/// the suite (exit 2), not silently ignored.
+fn check_removed_keys(table: &toml::Table) -> Result<(), ConfigError> {
+    let Some(suites) = table.get("suite").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (name, s) in suites {
+        for key in ["pass", "fail"] {
+            if s.get(key).is_some() {
+                return Err(ConfigError::RemovedKey {
+                    suite: name.clone(),
+                    key,
+                });
             }
         }
-        Ok(())
     }
+    Ok(())
+}
 
+impl Config {
     pub fn suite(&self, name: &str) -> Result<&SuiteConfig, ConfigError> {
         self.suite.get(name).ok_or_else(|| {
             let known: Vec<&str> = self.suite.keys().map(String::as_str).collect();
@@ -982,12 +955,10 @@ impl Config {
             adapter: s.adapter.clone(),
             // A recipe for a tool the select command does not run is not
             // injected there (round 16: gotestsum's stream for a plain `go
-            // test -json` select made every selected pass "unverified").
+            // test -json` select made every selected pass a warning).
             inject,
             keep_output: false,
             expect_tests: s.expect_tests,
-            pass: s.pass.clone(),
-            fail: s.fail.clone(),
         })
     }
 }
@@ -1603,66 +1574,39 @@ mod tests {
 }
 
 #[cfg(test)]
-mod declared_verdict_tests {
+mod removed_keys_tests {
     use super::*;
 
+    /// ADR 0041: `pass` and `fail` are gone. An old config says so (exit 2),
+    /// naming the suite and the key, instead of ignoring it.
     #[test]
-    fn declared_patterns_reach_the_run_spec() {
-        let c: Config = toml::from_str(
-            "[suite.boot]\nrun = \"x\"\npass = '^boot: ok$'\nfail = 'panic'\n[suite.plain]\nrun = \"y\"\n",
-        )
-        .unwrap();
-        c.check_patterns().unwrap();
-        let s = c.run_spec("boot", None).unwrap();
-        assert_eq!(
-            (s.pass.as_deref(), s.fail.as_deref()),
-            (Some("^boot: ok$"), Some("panic"))
-        );
-        let plain = serde_json::to_value(c.run_spec("plain", None).unwrap()).unwrap();
-        assert!(plain.get("pass").is_none() && plain.get("fail").is_none());
-    }
-
-    #[test]
-    fn a_pattern_matching_the_empty_line_is_refused() {
-        for p in ["", ".*", "x*", "(a|)"] {
-            let c: Config =
-                toml::from_str(&format!("[suite.s]\nrun = \"x\"\npass = '{p}'\n")).unwrap();
-            let e = c.check_patterns().unwrap_err();
-            assert!(e.is_usage() && e.to_string().contains("empty line"), "{p}");
-        }
-    }
-
-    #[test]
-    fn a_pass_must_start_at_the_line_start_after_flag_groups() {
-        for ok in ["^boot ok", "(?i)^boot ok", "(?i)(?m)^boot ok", "(?-u)^x1y"] {
-            assert!(compile_pattern("s", "pass", ok).is_ok(), "{ok}");
-        }
-        for bad in [
-            "ALL TESTS PASSED",
-            "x^done",
-            "(a|^b)ok",
-            "(?i)ALL PASSED",
-            "\\s*^boot ok",
-        ] {
-            let e = compile_pattern("s", "pass", bad).unwrap_err().to_string();
+    fn an_old_pass_or_fail_key_is_a_usage_error_naming_it() {
+        for key in ["pass = '^boot: ok$'", "fail = 'panic'"] {
+            let t: toml::Table =
+                toml::from_str(&format!("[suite.boot]\nrun = \"x\"\n{key}\n")).unwrap();
+            let e = check_removed_keys(&t).unwrap_err();
+            assert!(e.is_usage(), "exit 2");
+            let text = e.to_string();
+            let name = key.split(' ').next().unwrap();
             assert!(
-                e.contains("anchor it to the start of the line"),
-                "{bad}: {e}"
+                text.contains("suite boot")
+                    && text.contains(&format!("`{name}`"))
+                    && text.contains("ADR 0041"),
+                "{text}"
             );
         }
-        // `fail` stays unanchored.
-        assert!(compile_pattern("s", "fail", "panic").is_ok());
+        let ok: toml::Table = toml::from_str("[suite.boot]\nrun = \"x\"\n").unwrap();
+        check_removed_keys(&ok).unwrap();
     }
 
+    /// An unknown key's error lists the keys that exist, not the removed
+    /// `pass` and `fail`.
     #[test]
-    fn a_bad_pattern_names_the_suite_and_the_field() {
-        let c: Config = toml::from_str("[suite.boot]\nrun = \"x\"\nfail = '('\n").unwrap();
-        let e = c.check_patterns().unwrap_err();
-        assert!(e.is_usage());
-        let text = e.to_string();
-        assert!(
-            text.contains("suite boot") && text.contains("`fail`"),
-            "{text}"
-        );
+    fn the_expected_keys_message_does_not_list_the_removed_ones() {
+        let e = toml::from_str::<Config>("[suite.x]\nrun = \"x\"\nfoo = 1\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("expected one of") && e.contains("`run`"), "{e}");
+        assert!(!e.contains("`pass`") && !e.contains("`fail`"), "{e}");
     }
 }

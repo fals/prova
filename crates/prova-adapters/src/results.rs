@@ -169,14 +169,19 @@ fn walk(root: &Path, dir: &Path, depth: usize, f: &mut dyn FnMut(&str, &Path)) {
 }
 
 /// Whether `dir` is the root of a linked git worktree: its `.git` is a file
-/// pointing into the main repository's `worktrees/` directory. (A submodule's
-/// `.git` file points into `modules/`, and is still searched.)
+/// pointing at a git directory that has a `commondir` file (git writes one
+/// only for a linked worktree). A submodule's git directory has none, wherever
+/// it lives (`.git/modules/x`, or `.git/worktrees/w/modules/x` for a
+/// submodule inside a linked worktree), so it is still searched.
 fn is_linked_worktree(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join(".git")).is_ok_and(|text| {
-        text.trim_start()
-            .strip_prefix("gitdir:")
-            .is_some_and(|p| p.contains("/worktrees/") || p.contains("\\worktrees\\"))
-    })
+    let Ok(text) = std::fs::read_to_string(dir.join(".git")) else {
+        return false;
+    };
+    let Some(target) = text.trim_start().strip_prefix("gitdir:") else {
+        return false;
+    };
+    let gitdir = dir.join(target.trim());
+    gitdir.join("commondir").is_file()
 }
 
 /// Minimal glob: `**` spans directories, `*` and `?` stay within one.

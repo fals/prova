@@ -11,7 +11,7 @@ its process tree. Where it cannot know, it says so and does not guess.
 `prova.toml`:
 
 - the run's outcome and exit code (0 passed, 1 test failure, 2 usage,
-  3 stall/slow/killed, 4 infrastructure, 5 still running), never green when
+  3 stall/killed, 4 infrastructure, 5 still running), never green when
   the command or a test failed;
 - the first failure while the suite still runs, slow and stalled tests, all
   within a bounded wait that ends with the one command to run next;
@@ -133,10 +133,50 @@ What follows from the rules above, so it is not a surprise:
   floored at 0.5% of the median, so a metric that does not vary is not
   "noisier" by a rounding digit. It says the numbers; the verdict stands, and
   `prova exp revalidate` measures again.
-- **A known flaky test makes every pass of its suite unverified**, and
-  `last green` stays at the last pass without one. A quarantine names the
-  test in every run but does not change this. Fix or remove the flaky test,
-  or rerun the rest with `--select`.
+- **A known flaky test makes every pass of its suite carry a warning**, and
+  `last green` stays at the last pass without one. The exit is unchanged
+  (ADR 0041). A quarantine names the test in every run but does not change
+  this. Fix or remove the flaky test, or rerun the rest with `--select`.
+- **pipefail covers a suite's own command string only** (ADR 0041). An argv
+  command (`prova run -- sh -c 'a | b'`) is run as given, without a shell
+  of prova's, and a pipe inside a script or a Makefile recipe is the
+  script's own: prova cannot reach it. `prova adopt` names those lines and
+  proposes a suite that avoids them; the run notes failures printed under
+  exit 0. Without bash or an `sh` that takes `pipefail`, the run says so.
+- **A bash that is `sh`** (Arch, Fedora) already behaved as bash. On a host
+  whose `sh` is dash, the move to `bash -o pipefail -c` also means
+  `BASH_ENV` is sourced, exported functions are inherited, and `echo`
+  escapes differ. A suite that needs plain `sh` semantics calls `sh -c`
+  itself.
+- **Runs recorded before the exit code became the verdict keep the verdict
+  stored then.** Some were decided by output, and old Errored signal rows
+  show as stored. `prova history` mixes the two contracts for a suite that
+  predates it; prova does not rewrite stored runs. Out of scope: a
+  migration cannot recover why an old run was decided as it was.
+- **Exit 141 stays FAILED.** A reader that closed the pipe early
+  (`cargo test | head`) kills the writer; the run notes it and the fix is
+  to drop the pipe, since prova keeps the output.
+- **Experiment setup and oracle commands run as `sh -c` without pipefail.**
+  Their exit decides whether a trial starts or a candidate is rejected; a
+  pipe in them hides a failure. Write them without a pipe.
+- **The exit code is the verdict, so a swallowed exit is a pass.** A script
+  that ends in `exit 0` after a failed step, `|| true`, make's `-` prefix,
+  `make -k` passes with a note naming the likely cause. The notes are text: a framework's wording that prova does not
+  recognise gives no note, and the pass stands. Out of scope, by design: a
+  verdict decided by reading text.
+- **Shell control flow is not read.** `if pytest; then ...; fi` may or may
+  not swallow the exit (`else exit 1` keeps it), and `case`, functions and
+  `trap` are as open. A rule that reads them cannot be made exhaustive, so
+  adopt flags only one-line shapes that are unambiguous. A swallowed exit
+  behind control flow still passes, with the note about failures printed
+  under exit 0.
+- **`prova adopt` follows the chain three levels deep** (Makefile targets
+  including `$(MAKE) t` and `make -C dir t`, npm scripts, scripts named by
+  path or with a shebang; `make -i`, `.IGNORE` (also `.IGNORE: target`), a
+  trailing `; true`, `|| echo`). A Makefile whose `SHELL` or `.SHELLFLAGS`
+  sets pipefail is not flagged; a runner started by an
+  interpreter's own code (`python run_tests.py`, a Gradle task) is not
+  opened.
 - **The same command run ad hoc and as a suite keeps two histories**
   (`cmd:<hash>` and the suite's name). Use the suite once `prova adopt` has
   written it.
