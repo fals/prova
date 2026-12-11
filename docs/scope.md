@@ -86,6 +86,38 @@ What follows from the rules above, so it is not a surprise:
   empty line, and a `pass` that a generic line (`x`, `ok`, `a b`) matches (`.`, `\w`). `pass` is matched on what a terminal shows (the last `\r` segment); `fail` on every segment. A pass match does not verify a selection (`--select`) in which
   no test was observed.
 
+- **A lock wait is seen only where the kernel lists it.** A run blocked on a
+  file lock held by a process outside the run reads `waiting: lock held by
+  pid N`, with its stall and kill clocks paused, bounded by `lock_wait_max`
+  (four times `kill_after`; ADR 0040 section 2). prova reads `/proc/locks`,
+  so this is Linux only: elsewhere a lock wait is a stall. It sees `flock`,
+  POSIX (`fcntl`) and OFD locks; a lock taken by polling (`flock -n` in a
+  loop, a `mkdir` lock, a SQLite busy retry) is not a blocked waiter and
+  reads as a stall. A waiter holding an OFD lock request is not matched to
+  the run (the kernel lists no pid for it), so it stalls. A holder in
+  another pid namespace (a container, the host), an OFD lock holder, or a
+  holder that has exited is an unknown holder: the run waits and no pid is
+  named. A holder inside the run's own tree is a deadlock, and stalls. The
+  poll is every 0.5 s (and every 0.1 s once the run waits), so a `stall_after` under about a second can fire before the
+  first look. An experiment trial leaves the time it spent blocked on a lock
+  out of its `wall_ms` and its kill limit, looking every 0.1 s, so each end of
+  a wait is off by up to that; the comparison says a trial waited, and the
+  trial's log (`prova exp log <exp> <trial>`) says for how long and on whom.
+  A wait ends a trial by `lock_wait_max` too: four times its `--kill-after`.
+- **`lock_wait_max` is long by default**: four times `kill_after`, which is
+  4 hours with its default of 1 hour. One helper of a run blocked on a lock
+  hides a stall of the rest of the run for that long (the run is waiting as
+  long as any of its processes is blocked on a foreign lock); set `kill_after`
+  or `lock_wait_max` in the suite for a shorter bound. A run deadlocked on
+  itself through a holder that has exited while a child it started still
+  holds the lock reads as an unknown holder and waits until that ceiling.
+- **A noisy baseline is said, not corrected.** A decided comparison carries
+  a caveat when its baseline arm's median or spread differs from earlier
+  comparisons of the same baseline commit and metric, or, with none, when one
+  arm's spread is five times the other's (ADR 0040 section 8). The spread is
+  floored at 0.5% of the median, so a metric that does not vary is not
+  "noisier" by a rounding digit. It says the numbers; the verdict stands, and
+  `prova exp revalidate` measures again.
 - **A known flaky test makes every pass of its suite unverified**, and
   `last green` stays at the last pass without one. A quarantine names the
   test in every run but does not change this. Fix or remove the flaky test,

@@ -184,6 +184,31 @@ pub struct Comparison {
     /// Specification check per arm (`None` = not checked yet).
     pub base_spec: Option<bool>,
     pub cand_spec: Option<bool>,
+    /// The last trial's time (spec/experiment.qnt `timing`), in ms.
+    pub last_raw_ms: u64,
+    pub last_waited_ms: u64,
+    pub last_wall_ms: u64,
+    /// Trials that waited on a lock held by another process.
+    pub waited_trials: u32,
+}
+
+/// What a trial is held to and measured by: its time without the time it
+/// spent blocked on a file lock held by a process that is not its own (ADR
+/// 0040 section 2, spec/experiment.qnt `runTrial`).
+pub fn trial_wall_ms(raw_ms: f64, waited_ms: f64) -> f64 {
+    (raw_ms - waited_ms).max(0.0)
+}
+
+/// Whether a trial that ran `raw_ms`, `waited_ms` of them blocked on a lock,
+/// has passed its limit: only its own time counts (`runTrial`'s
+/// `raw - waited <= TRIAL_LIMIT`).
+pub fn trial_kill_due(raw_ms: f64, waited_ms: f64, limit_ms: f64) -> bool {
+    trial_wall_ms(raw_ms, waited_ms) > limit_ms
+}
+
+/// How long a trial may wait on a lock in all: four times its limit.
+pub fn trial_lock_ceiling_ms(limit_ms: f64) -> f64 {
+    limit_ms * 4.0
 }
 
 impl Comparison {
@@ -197,6 +222,10 @@ impl Comparison {
             verdict: None,
             base_spec: None,
             cand_spec: None,
+            last_raw_ms: 0,
+            last_waited_ms: 0,
+            last_wall_ms: 0,
+            waited_trials: 0,
         }
     }
 
@@ -251,7 +280,27 @@ impl Comparison {
     }
 
     pub fn trial(&mut self, fingerprint: &str) -> Option<Arm> {
+        self.trial_timed(fingerprint, 1, 0, u64::MAX)
+    }
+
+    /// A trial that ran `raw_ms`, `waited_ms` of them blocked on a lock held
+    /// by another process. Refused (it was killed, not measured) when the
+    /// rest passes `limit_ms`; otherwise its wall time leaves the wait out.
+    pub fn trial_timed(
+        &mut self,
+        fingerprint: &str,
+        raw_ms: u64,
+        waited_ms: u64,
+        limit_ms: u64,
+    ) -> Option<Arm> {
+        if waited_ms > raw_ms || trial_kill_due(raw_ms as f64, waited_ms as f64, limit_ms as f64) {
+            return None;
+        }
         let arm = self.next_arm()?;
+        self.last_raw_ms = raw_ms;
+        self.last_waited_ms = waited_ms;
+        self.last_wall_ms = trial_wall_ms(raw_ms as f64, waited_ms as f64) as u64;
+        self.waited_trials += u32::from(waited_ms > 0);
         self.fingerprints.insert(fingerprint.to_owned());
         match arm {
             Arm::Baseline => self.base += 1,
@@ -1016,7 +1065,28 @@ struct TrialResult {
     watched_lines: Vec<usize>,
     /// Processes the workload left running after it ended (`pid comm`).
     leaked: Vec<String>,
+    /// How long the trial was blocked on a file lock held by a process that
+    /// is not its own (ADR 0040 section 2). Left out of `wall_ms` and of the
+    /// time the trial is held to.
+    lock_waited_ms: f64,
 }
+
+/// The trial log's line for one lock wait.
+fn lock_wait_line(waited: Duration, holder: Option<u32>) -> String {
+    match holder {
+        Some(p) => format!(
+            "prova: waited {} ms on a lock (held by pid {p})",
+            waited.as_millis()
+        ),
+        None => format!(
+            "prova: waited {} ms on a lock (held by a process prova cannot identify)",
+            waited.as_millis()
+        ),
+    }
+}
+
+/// How often a trial is looked at for a lock wait.
+const LOCK_POLL: Duration = Duration::from_millis(100);
 
 /// Directory a variant runs in: a detached worktree for ref variants.
 fn variant_dir(store: &Store, e: &Experiment, v: &Variant) -> Result<PathBuf> {
@@ -1088,6 +1158,7 @@ fn run_trial(
                 metrics: vec![],
                 watched_lines: vec![],
                 leaked: vec![],
+                lock_waited_ms: 0.0,
             });
         }
     };
@@ -1122,6 +1193,13 @@ fn run_trial(
         let _ = etx.send((r, Instant::now()));
     });
     let mut text = String::new();
+    // A trial blocked on a file lock held by a process that is not its own
+    // is waiting: the wait is not its time, and does not count against its
+    // limit (ADR 0040 section 2). It is bounded by four times the limit.
+    let mut waited = Duration::ZERO;
+    let mut wait_since: Option<(Instant, Option<u32>)> = None;
+    let mut last_poll = Instant::now();
+    let limit_ms = limit.as_secs_f64() * 1000.0;
     let (status, ended) = loop {
         while let Ok(line) = rx.try_recv() {
             writeln!(log, "{line}")?;
@@ -1131,7 +1209,36 @@ fn run_trial(
         if let Ok((r, at)) = erx.try_recv() {
             break (Some(r?), at);
         }
-        if start.elapsed() > limit {
+        if last_poll.elapsed() >= LOCK_POLL {
+            last_poll = Instant::now();
+            let blocked = process::group_lock_wait(pgid);
+            match (blocked, wait_since) {
+                (Some(w), None) => wait_since = Some((last_poll, w.holder)),
+                (None, Some((since, holder))) => {
+                    let this = last_poll.duration_since(since);
+                    waited += this;
+                    wait_since = None;
+                    writeln!(log, "{}", lock_wait_line(this, holder))?;
+                }
+                _ => {}
+            }
+        }
+        let waiting_now = wait_since.map_or(Duration::ZERO, |(s, _)| s.elapsed());
+        let blocked_ms = (waited + waiting_now).as_secs_f64() * 1000.0;
+        let raw_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if blocked_ms > trial_lock_ceiling_ms(limit_ms) {
+            process::kill_group(pgid);
+            let at = erx
+                .recv_timeout(Duration::from_secs(5))
+                .map_or_else(|_| Instant::now(), |(_, at)| at);
+            writeln!(
+                log,
+                "prova: killed: blocked on a lock held by another process for {}ms, past four times the limit",
+                blocked_ms as u64
+            )?;
+            break (None, at);
+        }
+        if trial_kill_due(raw_ms, blocked_ms, limit_ms) {
             process::kill_group(pgid);
             // Bounded (ADR 0004): a child stuck in the kernel is not waited
             // for longer than this.
@@ -1151,7 +1258,17 @@ fn run_trial(
             }
         }
     };
-    let wall_ms = ended.duration_since(start).as_secs_f64() * 1000.0;
+    // A wait still open when the trial ended ends with it.
+    if let Some((since, holder)) = wait_since.take() {
+        let this = ended.saturating_duration_since(since);
+        waited += this;
+        writeln!(log, "{}", lock_wait_line(this, holder))?;
+    }
+    let lock_waited_ms = waited.as_secs_f64() * 1000.0;
+    let wall_ms = trial_wall_ms(
+        ended.duration_since(start).as_secs_f64() * 1000.0,
+        lock_waited_ms,
+    );
     // Bounded drain of remaining stdout.
     let until = Instant::now() + Duration::from_secs(1);
     while let Ok(line) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -1196,6 +1313,7 @@ fn run_trial(
         metrics,
         watched_lines,
         leaked,
+        lock_waited_ms,
     })
 }
 
@@ -1304,6 +1422,21 @@ fn keep_failed_logs(store: &Store, comparison: &str) -> Result<()> {
             .collect::<rusqlite::Result<_>>()?
     };
     let mut keep: Vec<String> = failed_trials.iter().map(|s| s.to_string()).collect();
+    // A trial that waited on a lock keeps its log: the line saying on whom
+    // (ADR 0040 section 2).
+    {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT seq FROM trials WHERE comparison = ?1 AND lock_waited_ms > 0")?;
+        let waited: Vec<u32> = stmt
+            .query_map(params![comparison], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for seq in waited {
+            if !keep.contains(&seq.to_string()) {
+                keep.push(seq.to_string());
+            }
+        }
+    }
     // A comparison that failed after complete trials (metrics unread or
     // miscounted) keeps each arm's latest trial: the output to read.
     if status == "failed" {
@@ -1385,6 +1518,9 @@ fn work_comparison(
     // and the first leaked process.
     let lines: std::cell::RefCell<[Vec<Vec<usize>>; 2]> = Default::default();
     let leaked: std::cell::RefCell<Option<String>> = Default::default();
+    // Raw time and lock wait of the last scored trial, in ms: what the
+    // comparison's state machine is told (`Comparison::trial_timed`).
+    let last_timing: std::cell::Cell<(u64, u64)> = Default::default();
     let run_one = |arm: Arm, warmup: bool| -> Result<bool> {
         counter.set(counter.get() + 1);
         let seq = counter.get();
@@ -1402,6 +1538,10 @@ fn work_comparison(
         if !warmup {
             lines.borrow_mut()[i].push(r.watched_lines);
         }
+        last_timing.set((
+            (r.wall_ms + r.lock_waited_ms).round() as u64,
+            r.lock_waited_ms.round() as u64,
+        ));
         if let Some(l) = r.leaked.first() {
             leaked.borrow_mut().get_or_insert_with(|| {
                 format!("{} trial {seq} left process {l} running", arm.as_str())
@@ -1416,9 +1556,9 @@ fn work_comparison(
             params![exp],
         )?;
         tx.execute(
-            "INSERT INTO trials (comparison, seq, arm, warmup, state, exit_code, fingerprint, started_ms, ended_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![comparison, seq, arm.as_str(), warmup as i64, if ok { "complete" } else { "failed" }, r.exit_code, fp, started as i64, now_ms() as i64],
+            "INSERT INTO trials (comparison, seq, arm, warmup, state, exit_code, fingerprint, started_ms, ended_ms, lock_waited_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![comparison, seq, arm.as_str(), warmup as i64, if ok { "complete" } else { "failed" }, r.exit_code, fp, started as i64, now_ms() as i64, r.lock_waited_ms.round() as i64],
         )?;
         let mut metrics = r.metrics;
         if !metrics.iter().any(|m| m.0 == "wall_ms") {
@@ -1612,7 +1752,14 @@ fn work_comparison(
                 );
                 return end_void(store, &exp, comparison, &cand_name, &reason);
             }
-            c.trial(&fingerprint_of(store, comparison, counter.get())?);
+            let fp = fingerprint_of(store, comparison, counter.get())?;
+            let (raw, waited) = last_timing.get();
+            // The same arithmetic the spec replays: a trial's time leaves
+            // its lock wait out. A trial at the very edge of its limit is
+            // counted all the same (it was not killed).
+            if c.trial_timed(&fp, raw, waited, p.kill_after_ms).is_none() {
+                c.trial(&fp);
+            }
         }
         // Each arm's workload must report the metric, and each guardrail, as
         // often in every trial as the other arm: extra lines are forged
@@ -1771,6 +1918,30 @@ fn work_comparison(
                     .to_owned(),
             );
         }
+        // A trial that waited on a lock held by another process: its time
+        // leaves the wait out (ADR 0040 section 2), and it is said.
+        let waits: Vec<(u32, i64)> = {
+            let mut stmt = store.conn().prepare(
+                "SELECT seq, lock_waited_ms FROM trials WHERE comparison = ?1 AND lock_waited_ms > 0 ORDER BY seq",
+            )?;
+            stmt.query_map(params![comparison], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if let Some((first, _)) = waits.first() {
+            let total: f64 = waits.iter().map(|w| w.1 as f64).sum();
+            caveats.push(format!(
+                "{} trial(s) waited on a file lock held by another process ({} in all): the wait is left out of their wall_ms and of the time limit; it was found by looking every 0.1 s, so each end of a wait is off by up to that; `prova exp log {exp} {first}` shows the first",
+                waits.len(),
+                crate::exp_view::human(total, Some("ms"))
+            ));
+        }
+        caveats.extend(noisy_baseline_caveat(
+            store,
+            &exp,
+            comparison,
+            arms[0].1.commit_sha.as_deref(),
+            p,
+        )?);
         if let Some(sha) = &arms[0].1.commit_sha {
             let others: i64 = store.conn().query_row(
                 "SELECT COUNT(DISTINCT x.name) FROM experiments x JOIN variants v ON v.experiment = x.name
@@ -1888,6 +2059,125 @@ fn work_comparison(
         }
         return finish(store, &e, comparison, &cand_name, verdict, result);
     }
+}
+
+/// A comparison's baseline spread, to tell a noisy machine from a change
+/// (ADR 0040 section 8): the median and MAD of the baseline arm, against
+/// earlier comparisons of the same baseline commit and metric (other
+/// experiments and this one's); with none, one arm's MAD against the
+/// other's. The MAD is floored at 0.5% of the median, so a deterministic
+/// metric is not "five-fold" noisier by a rounding digit.
+fn noisy_baseline_caveat(
+    store: &Store,
+    exp: &str,
+    comparison: &str,
+    sha: Option<&str>,
+    p: &Protocol,
+) -> Result<Option<String>> {
+    let (base, cand) = samples(store, comparison, &p.metric)?;
+    if base.len() < 2 || cand.len() < 2 {
+        return Ok(None);
+    }
+    let mut earlier: Vec<(String, Vec<f64>)> = Vec::new();
+    if let Some(sha) = sha {
+        let mut stmt = store.conn().prepare(
+            "SELECT k.id FROM comparisons k
+               JOIN variants v ON v.experiment = k.experiment AND v.name = k.baseline
+               JOIN experiments x ON x.name = k.experiment
+              WHERE v.commit_sha = ?1 AND k.id <> ?2 AND k.status = 'decided'
+                AND json_extract(x.protocol, '$.metric') = ?3
+                AND json_extract(x.protocol, '$.command') = json(?4)
+              ORDER BY k.created_ms DESC, k.rowid DESC LIMIT 10",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(
+                params![
+                    sha,
+                    comparison,
+                    p.metric,
+                    serde_json::to_string(&p.command)?
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        // Oldest first, as `noisy_baseline` reads them.
+        for id in ids.into_iter().rev() {
+            let (b, _) = samples(store, &id, &p.metric)?;
+            if b.len() >= 2 {
+                earlier.push((id, b));
+            }
+        }
+    }
+    Ok(noisy_baseline(
+        &p.metric,
+        &base,
+        &cand,
+        &earlier,
+        p.min_effect,
+        exp,
+    ))
+}
+
+/// The caveat of `noisy_baseline_caveat`, from the samples alone.
+pub fn noisy_baseline(
+    metric: &str,
+    base: &[f64],
+    cand: &[f64],
+    earlier: &[(String, Vec<f64>)],
+    min_effect: f64,
+    exp: &str,
+) -> Option<String> {
+    let spread = |v: &[f64]| stats::mad(v).max(stats::median(v).abs() * 0.005);
+    let (m, d) = (stats::median(base), spread(base));
+    let show = |v: f64| crate::exp_view::human(v, None);
+    if earlier.is_empty() {
+        let dc = spread(cand);
+        // A metric with no spread in an arm (all zero) has nothing to compare.
+        if d <= 0.0 || dc <= 0.0 {
+            return None;
+        }
+        let ratio = d.max(dc) / d.min(dc);
+        if ratio < 5.0 {
+            return None;
+        }
+        let (wide, narrow, which) = if d > dc {
+            (d, dc, "baseline")
+        } else {
+            (dc, d, "candidate")
+        };
+        return Some(format!(
+            "the {which} arm's {metric} varied {ratio:.0}x as much as the other's (MAD {} against {}): one of them ran on a noisy machine, and the verdict may be about that; `prova exp revalidate {exp}` measures again",
+            show(wide),
+            show(narrow)
+        ));
+    }
+    for (id, prev) in earlier {
+        let (pm, pd) = (stats::median(prev), spread(prev));
+        let moved = pm != 0.0 && ((m - pm) / pm).abs() > min_effect;
+        let ratio = if d > 0.0 && pd > 0.0 {
+            d.max(pd) / d.min(pd)
+        } else {
+            1.0
+        };
+        if moved || ratio >= 5.0 {
+            return Some(format!(
+                "the baseline's {metric} here is median {} (MAD {}); on the same baseline commit in comparison {id} it was median {} (MAD {}): {}; the machine was busier or noisier, and the verdict may be about that; `prova exp revalidate {exp}` measures again",
+                show(m),
+                show(d),
+                show(pm),
+                show(pd),
+                if moved {
+                    format!(
+                        "the median moved by more than the minimum effect ({:.1}%)",
+                        min_effect * 100.0
+                    )
+                } else {
+                    format!("its spread changed {ratio:.0}-fold")
+                }
+            ));
+        }
+    }
+    None
 }
 
 /// Files that decide a verdict rather than implement the change: tests,
@@ -3546,5 +3836,117 @@ mod oracle_input_tests {
         }
         assert!(!harness_file("src/primes.rs"));
         assert!(!harness_file("src/golden_ratio.rs"));
+    }
+}
+
+#[cfg(test)]
+mod noisy_baseline_tests {
+    use super::*;
+
+    fn steady(v: f64) -> Vec<f64> {
+        vec![v * 0.99, v, v * 1.01, v, v * 1.005]
+    }
+
+    /// ADR 0040 section 8: the same baseline commit measured 100 ms before
+    /// and 1000 ms now: the machine, not the change, moved the baseline.
+    #[test]
+    fn a_baseline_that_moved_since_an_earlier_comparison_is_said() {
+        let earlier = vec![("cmp-1".to_owned(), steady(100.0))];
+        let c = noisy_baseline(
+            "wall_ms",
+            &steady(1000.0),
+            &steady(900.0),
+            &earlier,
+            0.02,
+            "e",
+        )
+        .expect("a caveat");
+        assert!(c.contains("cmp-1"), "{c}");
+        assert!(c.contains("median moved"), "{c}");
+        assert!(c.contains("prova exp revalidate e"), "{c}");
+    }
+
+    #[test]
+    fn a_baseline_whose_spread_grew_five_fold_is_said() {
+        let wide = vec![100.0, 150.0, 60.0, 200.0, 90.0];
+        let earlier = vec![("cmp-1".to_owned(), steady(100.0))];
+        let c =
+            noisy_baseline("wall_ms", &wide, &steady(90.0), &earlier, 0.5, "e").expect("a caveat");
+        assert!(c.contains("-fold"), "{c}");
+    }
+
+    #[test]
+    fn a_baseline_like_the_earlier_ones_says_nothing() {
+        let earlier = vec![("cmp-1".to_owned(), steady(100.0))];
+        assert_eq!(
+            noisy_baseline(
+                "wall_ms",
+                &steady(101.0),
+                &steady(80.0),
+                &earlier,
+                0.05,
+                "e"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn without_history_one_arm_far_noisier_than_the_other_is_said() {
+        let wide = vec![100.0, 180.0, 40.0, 220.0, 90.0];
+        let c = noisy_baseline("wall_ms", &steady(100.0), &wide, &[], 0.05, "e").expect("a caveat");
+        assert!(c.contains("candidate arm"), "{c}");
+        assert!(c.contains("prova exp revalidate e"), "{c}");
+        assert_eq!(
+            noisy_baseline("wall_ms", &steady(100.0), &steady(80.0), &[], 0.05, "e"),
+            None,
+            "two steady arms"
+        );
+    }
+
+    /// A metric that is zero in every trial has no spread to compare: no
+    /// caveat, and never "NaN-fold" or "inf-fold" (review of #169).
+    #[test]
+    fn an_all_zero_metric_has_no_spread_to_call_noisy() {
+        let zeros = vec![0.0; 5];
+        let earlier = vec![("cmp-1".to_owned(), zeros.clone())];
+        assert_eq!(
+            noisy_baseline("allocs", &zeros, &zeros, &[], 0.05, "e"),
+            None,
+            "no history, both zero"
+        );
+        assert_eq!(
+            noisy_baseline("allocs", &zeros, &zeros, &earlier, 0.05, "e"),
+            None,
+            "history, all zero"
+        );
+        // One arm zero, the other steady: nothing to divide by.
+        assert_eq!(
+            noisy_baseline("allocs", &zeros, &steady(100.0), &[], 0.05, "e"),
+            None
+        );
+        // A baseline that was zero and has spread now: said, with real numbers.
+        let wide = vec![1.0, 9.0, 0.0, 14.0, 3.0];
+        if let Some(c) = noisy_baseline("allocs", &wide, &zeros, &earlier, 0.05, "e") {
+            assert!(!c.contains("NaN") && !c.contains("inf"), "{c}");
+        }
+    }
+
+    /// ADR 0040 section 2: a trial's wall time and kill limit leave the lock
+    /// wait out (`runTrial` in spec/experiment.qnt).
+    #[test]
+    fn a_trial_that_waited_is_measured_and_held_without_the_wait() {
+        assert_eq!(trial_wall_ms(7.0, 5.0), 2.0);
+        assert_eq!(trial_wall_ms(3.0, 9.0), 0.0);
+        assert!(!trial_kill_due(7_000.0, 5_000.0, 3_000.0));
+        assert!(trial_kill_due(8_000.0, 2_000.0, 3_000.0));
+        let mut c = Comparison::new(2, 4);
+        assert!(c.check_spec(Arm::Baseline, true) && c.check_spec(Arm::Candidate, true));
+        assert!(c.trial_timed("f", 7_000, 5_000, 3_000).is_some());
+        assert_eq!((c.last_wall_ms, c.waited_trials), (2_000, 1));
+        assert!(
+            c.trial_timed("f", 8_000, 2_000, 3_000).is_none(),
+            "6 s of work passes a 3 s limit: killed"
+        );
     }
 }

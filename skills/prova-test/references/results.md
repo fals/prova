@@ -83,6 +83,14 @@ Contents: [Failure history](#failure-history) ·
 - `SLOW`: over the test's budget; the line says where it came from (3x its
   usual time, the suite's default, or the test runner's own warning).
 - A stall ends any wait, including a plain `prova run -- ...`: cancel it.
+- `WAITING (on a lock; not stalled)`, `waiting: lock held by pid N
+  (<command>)`: a process of the run is blocked on a file lock another
+  process holds (a machine lock another agent took). Not a stall: its stall
+  and kill clocks are paused, and `--until done` keeps waiting within
+  `--max-wait`. Keep waiting (`next:`). `detail: lock held by pid N: waited
+  ..., past lock_wait_max ...` ends the run errored when the holder never
+  lets go. A holder of its own (the run deadlocked on itself) is still a
+  stall. Linux only.
 - `running now:` names the tests still running, with how long each has
   run (`TestHang (for 28.4s)`): one running far longer than it usually
   takes is the likely hang, before any budget says so. A suite with no

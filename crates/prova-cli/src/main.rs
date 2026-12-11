@@ -140,7 +140,10 @@ Examples:
                                              did not pass; exit 4 > 3 > 1 > 5 > 0; `next: prova wait <batch>` if cut short
 
 The output is one block read whole: the headline (verdict, run id, suite, counts) first, then
-failures, warnings and notes, and `next:` last. Do not pipe it through grep, head or tail.")]
+failures, warnings and notes, and `next:` last. Do not pipe it through grep, head or tail.
+
+A line `waiting: lock held by pid N` is not a stall: the run waits on a lock that a
+process outside it holds; run the printed `next:` command (Linux).")]
     Run {
         /// Suite names from prova.toml (omit them and give a command after
         /// `--`). Several run one after another as one batch: a line each,
@@ -3426,6 +3429,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
                     selection: None,
                     stall_after_ms: DEFAULT_STALL_AFTER.as_millis() as u64,
                     kill_after_ms: DEFAULT_KILL_AFTER.as_millis() as u64,
+                    lock_wait_max_ms: None,
                     results: Vec::new(),
                     adapter: None,
                     inject: Vec::new(),

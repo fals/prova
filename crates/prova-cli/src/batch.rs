@@ -380,12 +380,23 @@ pub fn suite_line(suite: &str, s: &Summary) -> String {
 fn print_batch(id: &str, mode: UntilArg, rows: &[Row], stopper: Option<usize>, code: u8) {
     let n = rows.len();
     let ran: Vec<&Summary> = rows.iter().filter_map(|(_, _, s)| s.as_ref()).collect();
-    // Failed, not still running: a suite that has not ended did not fail.
-    let bad = ran
+    // A suite that has not ended did not fail, and a pass that needs reading
+    // (no test seen, a warning) is still a pass: the headline says which is which.
+    let ended: Vec<&&Summary> = ran.iter().filter(|s| s.status.is_terminal()).collect();
+    let bad = ended
         .iter()
-        .filter(|s| s.status.is_terminal() && !clean_pass(s))
+        .filter(|s| s.outcome != Some(Outcome::Passed))
         .count();
+    let unverified = ended
+        .iter()
+        .filter(|s| s.outcome == Some(Outcome::Passed) && !clean_pass(s))
+        .count();
+    let clean = ended.len() - bad - unverified;
     let running = ran.iter().filter(|s| !s.status.is_terminal()).count();
+    let waiting = ran
+        .iter()
+        .filter(|s| !s.status.is_terminal() && s.waiting.is_some())
+        .count();
     let not_run: Vec<&str> = rows
         .iter()
         .filter(|(_, _, s)| s.is_none())
@@ -405,8 +416,22 @@ fn print_batch(id: &str, mode: UntilArg, rows: &[Row], stopper: Option<usize>, c
     if bad > 0 {
         parts.push(format!("{bad} of {n} suites did not pass"));
     }
+    // Said beside something that did not finish or fail, so the reader can
+    // tell the suites that are fine from the ones that are not.
+    if clean > 0 && (bad > 0 || unverified > 0 || running > 0) {
+        parts.push(format!("{clean} passed"));
+    }
+    if unverified > 0 {
+        parts.push(format!("{unverified} passed unverified"));
+    }
     if running > 0 {
-        parts.push(format!("{running} still running"));
+        parts.push(if waiting == running {
+            format!("{running} still running (waiting on a lock)")
+        } else if waiting > 0 {
+            format!("{running} still running ({waiting} waiting on a lock)")
+        } else {
+            format!("{running} still running")
+        });
     }
     if !not_run.is_empty() {
         parts.push(format!("{} not run", not_run.len()));

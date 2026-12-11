@@ -177,6 +177,33 @@ it was. `caveat:` lines in the verdict flag a weak protocol, other
 experiments on the same baseline, or a protocol with no `--oracle` or
 `--spec` (correctness unchecked: only speed was judged).
 
+Two caveats are about the machine, not the code. Read them before you
+report the verdict:
+
+- `the baseline's wall_ms here is median 1.2 s (MAD 30 ms); on the same
+  baseline commit in comparison 3a9c.. it was median 100 ms (MAD 2 ms): ...`
+  The baseline arm itself measured differently from earlier comparisons of
+  the same commit and metric: its median moved by more than the minimum
+  effect, or its spread (MAD) changed five-fold. The machine was busier or
+  noisier than before, and an ACCEPT or REJECT may be about that. Run
+  `prova exp revalidate <name>`, on a quieter machine if you can, and report
+  the revalidated verdict, not this one.
+- `the candidate arm's wall_ms varied 40x as much as the other's`: with no
+  earlier comparison to set it against, one arm's spread is far above the
+  other's. The same advice: revalidate before reporting.
+- `1 trial(s) waited on a file lock held by another process (4.262 s in
+  all): the wait is left out of their wall_ms and of the time limit`:
+  a trial blocked on a lock another process held (a shared machine lock).
+  Its `wall_ms` leaves the wait out (found by looking every 0.1 s, so each
+  end of the wait is off by up to that) and it is not killed for it, bounded
+  by four times `--kill-after`. `prova exp log <name> <trial>` says how long
+  it waited and on whom. Nothing to do unless the numbers look off; then
+  revalidate.
+
+```
+caveat: 1 trial(s) waited on a file lock held by another process (4.262 s in all): the wait is left out of their wall_ms and of the time limit; it was found by looking every 0.1 s, so each end of a wait is off by up to that; `prova exp log e 1` shows the first
+```
+
 prova guards the verdict against honest mistakes (what it checks:
 [references/integrity.md](references/integrity.md)). It does not sandbox the
 arms or hide the session's environment from them, and it cannot judge code

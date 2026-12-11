@@ -189,6 +189,55 @@
       ]
     },
     {
+      "description": "A process of the run is blocked on a file lock held by a process that\nis not its own (ADR 0040 section 2): the run waits, its stall and kill\nclocks are paused.",
+      "type": "object",
+      "properties": {
+        "holder_command": {
+          "description": "What the holder runs, when prova could read it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "holder_pid": {
+          "description": "The holder's pid; absent when it is unknown (an OFD lock, another\npid namespace, or a holder that has gone).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "const": "run_waiting"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "description": "The lock wait ended; the clocks go on.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "run_resumed"
+        },
+        "waited_ms": {
+          "description": "How long this wait lasted.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "waited_ms"
+      ]
+    },
+    {
       "description": "Something the agent should know about how much prova could see.",
       "type": "object",
       "properties": {

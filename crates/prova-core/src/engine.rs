@@ -1196,7 +1196,22 @@ fn observe_child(
 
     let declared_stall = Duration::from_millis(spec.stall_after_ms);
     let kill_after = Duration::from_millis(spec.kill_after_ms);
-    let start = Instant::now();
+    // The lock wait has its own ceiling (ADR 0040 section 2): four times
+    // kill_after unless the suite sets `lock_wait_max`.
+    let lock_ceiling = Duration::from_millis(
+        spec.lock_wait_max_ms
+            .unwrap_or(spec.kill_after_ms.saturating_mul(4)),
+    );
+    sup.lifecycle.set_limits(
+        spec.stall_after_ms,
+        spec.kill_after_ms,
+        lock_ceiling.as_millis() as u64,
+    );
+    // The lock the run waits on now: the holder last reported, when the wait
+    // began, and when it was last reported (at most every 5 s).
+    let mut lock_wait: Option<(Option<u32>, Instant, Instant)> = None;
+    let mut last_tick = Instant::now();
+    let mut check_lock_start = false;
     let mut last_activity = Instant::now();
     let mut last_sample = Instant::now();
     let mut sample = process::sample_tree(pgid);
@@ -1237,6 +1252,12 @@ fn observe_child(
             break status;
         }
         let now = Instant::now();
+        // Time goes to the kill clock, or to the lock wait while the run
+        // waits (spec/run.qnt `tick`).
+        let _ = sup
+            .lifecycle
+            .tick(now.duration_since(last_tick).as_millis() as u64);
+        last_tick = now;
         if now.duration_since(last_sample) >= SAMPLE_EVERY {
             last_sample = now;
             let usage = sup.usage_now();
@@ -1261,6 +1282,10 @@ fn observe_child(
             if !s.pids.is_subset(&sample.pids) {
                 last_activity = now;
             }
+            // Look at every sample: a read of /proc/locks that finds no blocked
+            // waiter anywhere costs one small file read, and the tree is listed
+            // only when some waiter exists.
+            check_lock_start = true;
             sample = s;
             if terminating.is_none() && store.cancel_requested(run)? {
                 process::terminate_group(pgid);
@@ -1268,6 +1293,49 @@ fn observe_child(
                 sup.stop_container();
                 terminating = Some((now, Status::Cancelled, "cancelled".into()));
             }
+        }
+        // A run blocked on a lock held by a process that is not its own is
+        // waiting, not stalled (ADR 0040 section 2). Looked for at each sample,
+        // and every tick while it waits (the end is seen within 0.1 s).
+        if check_lock_start || lock_wait.is_some() {
+            check_lock_start = false;
+            match process::lock_wait(&sample.pids) {
+                Some(w) => match lock_wait {
+                    None => {
+                        if sup.lifecycle.lock_blocked(true).is_ok() {
+                            lock_wait = Some((w.holder, now, now));
+                            sup.emit(EventKind::RunWaiting {
+                                holder_pid: w.holder,
+                                holder_command: w.holder.and_then(process::command_of),
+                            });
+                        }
+                    }
+                    Some((held, since, said))
+                        if held != w.holder
+                            && now.duration_since(said) >= Duration::from_secs(5) =>
+                    {
+                        lock_wait = Some((w.holder, since, now));
+                        sup.emit(EventKind::RunWaiting {
+                            holder_pid: w.holder,
+                            holder_command: w.holder.and_then(process::command_of),
+                        });
+                    }
+                    Some(_) => {}
+                },
+                None => {
+                    if let Some((_, since, _)) = lock_wait.take() {
+                        let _ = sup.lifecycle.lock_released();
+                        last_activity = now;
+                        sup.emit(EventKind::RunResumed {
+                            waited_ms: now.duration_since(since).as_millis() as u64,
+                        });
+                    }
+                }
+            }
+        }
+        // While the run waits, its stall clock stands still.
+        if lock_wait.is_some() {
+            last_activity = now;
         }
         let idle = now.duration_since(last_activity);
         // Through a container client the host process tree is idle by
@@ -1296,7 +1364,26 @@ fn observe_child(
             stalled = false;
         }
         sup.check_slow();
-        if terminating.is_none() && now.duration_since(start) >= kill_after {
+        if terminating.is_none()
+            && let Some((holder, _, _)) = lock_wait
+            && sup.lifecycle.lock_wait_ceiling().is_ok()
+        {
+            process::terminate_group(pgid);
+            sup.terminating = true;
+            sup.stop_container();
+            let who = holder.map_or_else(
+                || "lock held by a process prova cannot identify".to_owned(),
+                |p| format!("lock held by pid {p}"),
+            );
+            let reason = format!(
+                "{who}: waited {}, past lock_wait_max {}",
+                crate::ids::format_duration(Duration::from_millis(sup.lifecycle.clocks().waited())),
+                crate::ids::format_duration(lock_ceiling)
+            );
+            terminating = Some((now, Status::Aborted, reason));
+        }
+        // The kill clock does not run while the run waits on a lock.
+        if terminating.is_none() && sup.lifecycle.clocks().kill_due() {
             process::terminate_group(pgid);
             sup.terminating = true;
             sup.stop_container();
@@ -1314,6 +1401,12 @@ fn observe_child(
         sup.flush()?;
     };
 
+    // The run ended while it waited: the wait is over, and counted.
+    if let Some((_, since, _)) = lock_wait.take() {
+        sup.emit(EventKind::RunResumed {
+            waited_ms: since.elapsed().as_millis() as u64,
+        });
+    }
     // The command's wall time is what the run lasted, however long the
     // recording that follows takes (issue #91).
     let exited_ms = now_ms();
@@ -3120,6 +3213,18 @@ pub struct SlowTest {
     pub budget_from: BudgetFrom,
 }
 
+/// A run waiting on a file lock (ADR 0040 section 2).
+#[derive(Debug, Clone, Serialize)]
+pub struct LockWaiting {
+    /// The holder's pid; absent when it is unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_command: Option<String>,
+    /// How long this wait has lasted.
+    pub waited_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Counts {
     /// Tests, not counting subtests: a Go `t.Run` inside a test that reports
@@ -3196,6 +3301,13 @@ pub struct Summary {
     pub failures: Vec<Failure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stalled_ms: Option<u64>,
+    /// The run is blocked on a file lock held by a process that is not its
+    /// own (ADR 0040 section 2): it waits, and is not stalled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<LockWaiting>,
+    /// How long the run spent waiting on locks in all.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub lock_waited_ms: u64,
     /// Tests over their slow budget that have not finished.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub slow: Vec<SlowTest>,
@@ -3615,6 +3727,10 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
     let mut finals: BTreeMap<String, (TestKey, Outcome, Option<String>, u64, bool)> =
         BTreeMap::new();
     let mut stalled_ms = None;
+    let mut waiting: Option<LockWaiting> = None;
+    // When the current wait began: a changed holder does not restart it.
+    let mut wait_began: Option<u64> = None;
+    let mut lock_waited_ms = 0u64;
     let mut leaked = Vec::new();
     let mut slow: BTreeMap<String, SlowTest> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
@@ -3679,6 +3795,28 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
                 } else {
                     idle_ms + now_ms().saturating_sub(e.ts_ms)
                 })
+            }
+            EventKind::RunWaiting {
+                holder_pid,
+                holder_command,
+            } => {
+                // A wait is not a stall: the run was not hung.
+                stalled_ms = None;
+                let began = *wait_began.get_or_insert(e.ts_ms);
+                waiting = Some(LockWaiting {
+                    holder_pid: *holder_pid,
+                    holder_command: holder_command.clone(),
+                    waited_ms: if row.status.is_terminal() {
+                        0
+                    } else {
+                        now_ms().saturating_sub(began)
+                    },
+                });
+            }
+            EventKind::RunResumed { waited_ms } => {
+                waiting = None;
+                wait_began = None;
+                lock_waited_ms += waited_ms;
             }
             EventKind::TestStarted { test } => {
                 stalled_ms = None;
@@ -4190,6 +4328,8 @@ pub fn summarize(store: &Store, run: &str, reason: WaitReason, last_seq: u64) ->
         framework,
         failures,
         stalled_ms,
+        waiting: waiting.filter(|_| !row.status.is_terminal()),
+        lock_waited_ms,
         slow: if row.status.is_terminal() {
             Vec::new()
         } else {
