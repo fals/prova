@@ -868,6 +868,7 @@ fn a_metric_that_is_not_a_cost_must_say_which_way_is_better() {
         ],
     );
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(text(&o).contains("say which way is better"), "{}", text(&o));
     let o = prova(
         &d,
         &[
@@ -883,6 +884,7 @@ fn a_metric_that_is_not_a_cost_must_say_which_way_is_better() {
         ],
     );
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(text(&o).contains("say which way is better"), "{}", text(&o));
     // prova's own names keep the default.
     let o = prova(
         &d,

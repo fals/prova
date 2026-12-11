@@ -625,7 +625,7 @@ Example:
 Examples:
   prova exp new speed --hypothesis \"sieve beats trial division\" \\
     --metric BenchmarkPrimes.ns_per_op --min-effect 5% -- go test -run '^$' -bench . -count 3
-  prova exp new p95 --hypothesis \"...\" --metric latency_ms --guardrail rss_mb -- ./bench.sh")]
+  prova exp new p95 --hypothesis \"...\" --metric latency_ms --better lower --guardrail rss_mb:lower -- ./bench.sh")]
     New {
         /// A short name for the experiment, e.g. `speed`.
         name: String,
@@ -1089,6 +1089,28 @@ mod direction_tests {
         ] {
             assert!(!super::known_cost(m), "{m}");
         }
+    }
+
+    /// Every time and allocation name a benchmark parser reports defaults
+    /// to lower; rates do not (review of #164: a new parser metric would
+    /// otherwise start asking for --better unnoticed). Small: reads the
+    /// adapters' captured outputs.
+    #[test]
+    fn every_parsed_cost_is_known() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../prova-adapters/fixtures/bench"
+        );
+        let mut seen = 0;
+        for e in std::fs::read_dir(dir).expect("bench fixtures") {
+            let text = std::fs::read_to_string(e.expect("entry").path()).expect("fixture");
+            for (name, _, unit) in prova_adapters::bench::parse(&text) {
+                seen += 1;
+                let rate = unit.as_deref().is_some_and(|u| u.ends_with("/s"));
+                assert_eq!(super::known_cost(&name), !rate, "{name} ({unit:?})");
+            }
+        }
+        assert!(seen >= 8, "{seen} metrics read");
     }
 }
 
