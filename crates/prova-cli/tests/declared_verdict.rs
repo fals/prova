@@ -468,3 +468,30 @@ fn an_anchored_pass_is_not_fooled_by_makes_echo_or_a_shell_trace() {
     let (code, s) = run_json(&d);
     assert_eq!(verdict(&s, code), (Some("failed"), Some(1)), "{s}");
 }
+
+/// Where a matched line can come from, and what an anchored `pass` does:
+/// the command's own success line (matches), a command echo (starts with the
+/// command, no match), a shell trace (starts with `+`, no match), a nested
+/// tool's indented or prefixed copy (no match), stderr (matches), another
+/// process of the command (matches: any line any process prints counts, said
+/// in docs/scope.md).
+#[test]
+fn an_anchored_pass_does_not_match_a_prefixed_or_indented_copy_of_the_line() {
+    for (name, script) in [
+        ("indented", "echo '  ALL TESTS PASSED'\n"),
+        ("prefixed", "echo 'make[1]: ALL TESTS PASSED'\n"),
+        ("traced", "set -x\nPASS='ALL TESTS PASSED'\n"),
+    ] {
+        let d = workspace(name, &suite("pass = '^ALL TESTS PASSED'"), script);
+        let (code, s) = run_json(&d);
+        assert_eq!(verdict(&s, code), (Some("failed"), Some(1)), "{name}: {s}");
+    }
+    // A child process printing the line counts, as any process does.
+    let d = workspace(
+        "child",
+        &suite("pass = '^ALL TESTS PASSED'"),
+        "sh -c 'echo \"ALL TESTS PASSED\"'\n",
+    );
+    let (code, s) = run_json(&d);
+    assert_eq!(verdict(&s, code), (Some("passed"), Some(0)), "{s}");
+}
