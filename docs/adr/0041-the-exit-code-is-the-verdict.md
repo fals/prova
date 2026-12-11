@@ -1,0 +1,140 @@
+# 0041: The exit code is the verdict
+
+Status: Accepted (2026-12-11). Supersedes [0017](0017-no-false-passes.md) (output that changes or qualifies a verdict) and [0040](0040-output-an-agent-reads-whole.md) §5 (declared `pass`/`fail` patterns, never released). Amends [0038](0038-same-content-same-code-and-stricter-outcomes.md) (a pass while the command's processes still run) and [0013](0013-black-box-adoption.md) (what a fidelity level may conclude). Issue #171.
+
+## Context
+
+ADR 0017 let what prova reads in the output decide a verdict. A framework
+summary that disagreed with exit 0, result files found after the run, and
+later the declared `pass`/`fail` patterns of 0040 §5 could each override
+the command's exit code, or mark a pass "unverified".
+
+Three release-candidate rounds of 0.4.0 found false verdicts from these
+readers, each in a new shape:
+- a `pass` pattern matched make's echo of the recipe line, or a `set -x`
+  trace, while the tests failed;
+- `^.*` matched the same echo;
+- result files written by a suite's own fixtures, by an agent's worktree,
+  by a clone or by a submodule turned an exit 0 into FAILED;
+- skipping linked worktrees then skipped a submodule inside one.
+
+Free text has no complete map of who can print it, where and when, so
+every fix left siblings (AGENTS.md, "Enumerate before building").
+
+No mainstream framework (libtest, go test, pytest, jest, vitest,
+JUnit/Maven, dotnet test) exits 0 when one of its own tests fails. A
+failure is hidden from the exit code only by the command around the
+framework:
+- a pipe without pipefail;
+- make's `-` prefix, or `|| true`;
+- an `if` around the command;
+- `; exit 0`.
+
+Those are defects of the command, and they are fixed in the command, not
+guessed around in the output.
+
+## Decision
+
+1. **The command's exit code is the verdict.** Exit 0 is PASSED (prova
+   exits 0). Any other exit is FAILED (prova exits 1), and so is a signal
+   that prova did not send. prova's own endings keep their codes:
+   - a command that could not run (126, 127): 4;
+   - a cancel, a `kill_after` kill, a stall kill, or `lock_wait_max`: 3 or
+     4, as before;
+   - a run still going when the wait ends: 5.
+
+   Nothing prova reads changes a verdict. That covers output, a framework
+   summary, result files, a selection that matched nothing, and processes
+   left running. There is no "unverified" pass and no exit 6.
+2. **Output is detail, never a verdict.** What prova reads gives:
+   - the tests and their failures, with the first failure while the run
+     goes on;
+   - per-test history, flakes, slow tests, stalls and lock waits.
+
+   When it adds something about the run, it is a note in the block, and
+   the verdict and exit code stay the same. Examples:
+   - no test was seen;
+   - a selection matched nothing;
+   - the framework reported failures while the command exited 0;
+   - processes were still running at exit.
+
+   A note about failures reported under exit 0 names the likely cause (a
+   pipe or `|| true`) and the fix, without failing the run.
+3. **prova keeps pipes honest.** prova runs a suite's command, or a command
+   given after `--`, with `bash -o pipefail -c` when bash is on `PATH`.
+   Otherwise it runs it with `sh -c` after `set -o pipefail` when that
+   shell supports it, and without pipefail when it does not, saying so in a
+   note. This only covers pipes in the command string itself. A pipe inside
+   a script or a Makefile recipe is the script's own (step 4).
+4. **The adopt skill fixes the command, not the output.** `prova adopt`
+   and the prova-adopt skill check the chain from `prova.toml` down to the
+   test runner for anything that swallows its exit code: a pipe without
+   pipefail, `|| true`, make's `-` prefix, an `if` or `; exit 0` around
+   the runner, or a `make -k` target. For each one found, the skill
+   proposes a `prova.toml` suite command that keeps the exit code, usually
+   by calling the runner directly. The user's own scripts are left alone
+   (0013), and a change to them is proposed only as a suggestion that the
+   user makes. No configuration key is needed, so the `pass` and `fail`
+   keys are removed.
+5. **Exit codes.** 0 passed, 1 failed, 2 usage, 3 stalled or killed, 4
+   infrastructure, 5 still running. A batch exits with the worst of its
+   suites, in the order 4, 3, 1, 5, 0. `verified` in `--json` is removed.
+
+### Scenario matrix
+
+The rows are how the command ended; the verdict and prova's exit code
+depend on nothing else. The evidence is listed across:
+- tests seen, none failed;
+- no test seen;
+- a test seen failing (output or result file);
+- the summary disagrees;
+- a selection matched nothing;
+- processes left running.
+
+For each row, a note is added where the evidence says something the
+verdict does not.
+
+| Ended | Verdict, prova exit | Notes |
+|---|---|---|
+| exit 0 | PASSED, 0 | no test seen; failures reported while exiting 0 (with the likely swallowing and its fix); selection matched nothing; processes left running |
+| exit 1..125, or a signal prova did not send | FAILED, 1 | tests seen all passed while the command failed |
+| exit 126 or 127 | ERRORED, 4 | why it could not run |
+| ended by prova (cancel, kill_after, stall kill, lock_wait_max) | as before: 3 or 4 | what was running |
+| still running when the wait ends | RUNNING, 5 | progress |
+
+Pipefail injection, for a pipe in the command string:
+
+| Shell available | Pipefail | Note |
+|---|---|---|
+| bash on `PATH` | `bash -o pipefail -c` | none |
+| no bash; `sh` supports `set -o pipefail` (busybox ash, dash 0.5.12+, zsh as sh) | `set -o pipefail` | none |
+| no bash; `sh` refuses `set -o pipefail` | none | "pipes in this command can hide a failing exit: install bash or remove the pipe" |
+
+## Consequences
+
+- prova's verdict is the command's: deterministic, and the same for every
+  framework and level.
+- The code that let output decide verdicts goes away: contradictions,
+  result-file failures that override exit 0, declared patterns,
+  "unverified" passes, and the `verified` flag. The recognisers stay, for
+  detail and history.
+- `go test ./... | tee log` in `prova.toml` now fails when a test fails,
+  through pipefail. The same pipe inside a Makefile passes with a note, and
+  `prova adopt` proposes a direct command.
+- A selection that matched nothing passes with a note, as `cargo test`
+  does.
+- The run lifecycle's `decide` in `spec/run.qnt` takes the exit code
+  alone, with the invariant "outcome follows exit". Trace replay checks it.
+- Tests prove the premise: for each supported framework, from real output,
+  a failing test makes the runner exit non-zero. They also prove that
+  pipefail is applied (`false | true` in a suite fails), and that the
+  shell fallback says so.
+- Experiments are unchanged: a trial already counts by its exit code.
+
+## Alternatives
+
+- **Keep the readers and fix each shape.** Three rounds showed the shapes
+  do not end.
+- **Exit code, plus exit 6 for an unverified pass.** This keeps part of
+  the evidence code, and with it a second verdict channel. The owner chose
+  the pure exit code; the notes in the block carry what was seen.
