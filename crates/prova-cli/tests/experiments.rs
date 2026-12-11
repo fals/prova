@@ -75,7 +75,7 @@ fn new_exp(d: &Path, extra: &[&str]) {
         "--warmup",
         "0",
         "--guardrail",
-        "mem_kb",
+        "mem_kb:lower",
     ];
     a.extend_from_slice(extra);
     a.extend_from_slice(&["--", "./work.sh"]);
@@ -519,6 +519,8 @@ fn a_store_ignored_inside_the_repository_does_not_block_candidates() {
         "h",
         "--metric",
         "mem_kb",
+        "--better",
+        "lower",
         "--",
         "./work.sh",
     ]);
@@ -1217,6 +1219,8 @@ fn unmeasured_experiments_do_not_count_as_other_experiments() {
             "h",
             "--metric",
             "mem_kb",
+            "--better",
+            "lower",
             "--oracle",
             "false",
             "--",
@@ -1233,7 +1237,7 @@ fn unmeasured_experiments_do_not_count_as_other_experiments() {
     assert!(prova(&d, &["exp", "candidate", "e0"]).status.success());
     let r = json(&prova(&d, &["exp", "run", "e0", "--json"]));
     assert_eq!(r["comparison"]["status"], "failed", "{r}");
-    new_exp(&d, &["--metric", "mem_kb"]);
+    new_exp(&d, &["--metric", "mem_kb", "--better", "lower"]);
     std::fs::write(d.join("delay"), "0.05").unwrap();
     assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
     let r = json(&prova(&d, &["exp", "run", "e", "--json"]));
