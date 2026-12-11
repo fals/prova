@@ -36,6 +36,7 @@ impl Block {
 Blocked by prova guard: prova's output is piped into another command.
 Read it whole: it is compact, failures first, and ends with warnings and the
 `next:` command. Filtering or scripting over it drops them. Ask prova instead:
+  prova run a b c --until done        several suites: a line each, the full output only for one that failed
   prova status <run>                  result, warnings, failures
   prova output <run> --tail N         the run's output
   prova history <test>                one test
@@ -1451,6 +1452,14 @@ mod tests {
             k("FOO=1 timeout 600 dotnet test --logger trx"),
             "dotnet test"
         );
+    }
+
+    /// ADR 0040 section 9: a loop over suites with a pipe is what agents
+    /// wrote; the block names the one command that replaces it.
+    #[test]
+    fn the_piped_block_names_the_batch_command() {
+        let m = Block::Piped.message();
+        assert!(m.contains("prova run a b c --until done"), "{m}");
     }
 
     #[test]

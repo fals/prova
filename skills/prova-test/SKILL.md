@@ -25,7 +25,7 @@ needs attention.
    you need fields.
 
    Read prova's output whole: never pipe it through `grep`, `head`, `tail`,
-   `cut` or similar. It is already short (a passing run is about six
+   `cut` or similar. It is already short (a passing run is three or four
    lines), failures come first, and it ends with warnings, notes and the
    `next:` command; filtering drops exactly those, so an unverified pass or
    the command to continue goes unseen. Need one thing? Ask prova for it:
@@ -43,6 +43,54 @@ needs attention.
    every 30 s instead. The result is on stdout.
    Use `--detach` only to do other work meanwhile; then
    `prova wait <run>` (or `--until done`).
+
+   Several suites? Name them all in one command, never a shell loop:
+
+   ```sh
+   prova run small medium lint --until done   # one line per suite; the full output only for one that did not pass
+   ```
+
+   Suites run one after another, and the exit code is the worst of them
+   (4, then 3, then 1, then 5, then 0). `--until first-failure` stops at the
+   first suite that fails and names the suites it did not run; `--until
+   done` goes on past a failed suite, but a stall or an infrastructure error
+   ends the wait. The budget is shared by the whole batch. When it ends
+   early, the last line is `next: prova wait b-<id>`: that one command waits
+   for the suite still running and then runs the rest. `prova status b-<id>`
+   shows the batch again.
+
+   The output is one block, in a fixed order: the headline first (the
+   verdict or state, the run id, the suite, the counts), then failures,
+   warnings and notes, and `next:` last. What the run itself printed comes
+   before the headline, and only when the run did not pass. A run that
+   stalled reads `STALLED (still running, no verdict)`: it has no result
+   yet; do not report it as a pass or a failure. Its `next:` is the wait
+   command. A worked example:
+
+   ```text
+   $ prova run small medium lint --until done
+   FAILED  batch b-7788671b  1 of 3 suites did not pass
+   PASSED  suite small  run e0f60fb1  135ms  exit 0  2 passed, 0 failed
+   FAILED  suite medium  run 902b8c06  197ms  exit 101  1 passed, 1 failed
+   PASSED  suite lint  run 2148557a  67ms  exit 0
+   FAILED  run 902b8c06  suite medium  197ms  exit 101  tests: 1 passed, 1 failed, 0 errored, 0 skipped
+   command: `sh medium.sh`  level recognized output  code nogit
+     FAIL store::loads [first time seen: no history yet]: thread panicked at src/store.rs:41:9: assertion failed: left == right
+   next: prova output 902b8c06 --tail 200
+   ```
+
+   Exit 1. The suites that passed take one line each; only `medium` is
+   shown in full. One suite looks the same, minus the batch and suite lines
+   (`PASSED  run 7e3230d1  suite small  206ms  exit 0  tests: 2 passed, ...`
+   then `next: done`).
+
+   Many worktrees share one prova home. `prova status` lists the runs of the
+   worktree you are in and says so on its first line; `prova status --repo`
+   lists every worktree's. A run is compared with the last passing run of its
+   own worktree; with none, with the newest pass of another worktree whose
+   commit is an ancestor of yours, and a `note:` says which. With neither,
+   nothing is compared, and the note says that too. A test's history is shared
+   by every worktree.
 
 2. Read the result. Each failure carries a label; these change what you do
    next:
@@ -89,7 +137,7 @@ needs attention.
 
 ## Useful
 
-- `prova status` recent runs; `prova status <run>` one run.
+- `prova status` recent runs of this worktree (`--repo`: every worktree of the repository); `prova status <run>` one run; `prova status <batch>` one batch.
 - `prova output <run> --test <name>` prints a failing test's own output
   (stack trace, captured output); `prova output <run>` prints the run's kept
   excerpt (first lines, error blocks, last lines). While the run is still
