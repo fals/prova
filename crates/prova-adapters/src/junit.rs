@@ -564,7 +564,7 @@ mod tests {
     }
 
     /// Catch2 and doctest put the number of assertions in `tests=`: a
-    /// passing run must stay verified, while a header that counts more tests
+    /// passing run must stay clean, while a header that counts more tests
     /// than a plain JUnit file holds is still incomplete.
     #[test]
     fn header_counts_of_assertion_counting_generators_are_not_missing_tests() {

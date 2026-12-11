@@ -1,6 +1,6 @@
 # 0041: The exit code is the verdict
 
-Status: Accepted (2026-12-11). Amended 2026-12-11 before release, with the owner's approval: §1 a wait that ends early (first failure, slow test) exits 5, only a stall exits 3; §3 pipefail applies to a command string run through a shell, not to argv commands; §4 `if` is not detected. Supersedes [0017](0017-no-false-passes.md) (output that changes or qualifies a verdict) and [0040](0040-output-an-agent-reads-whole.md) §5 (declared `pass`/`fail` patterns, never released). Amends [0038](0038-same-content-same-code-and-stricter-outcomes.md) (a pass while the command's processes still run) and [0013](0013-black-box-adoption.md) (what a fidelity level may conclude). Issue #171.
+Status: Accepted (2026-12-11). Amended 2026-12-11 before release, owner approval: adopt does not read scripts for swallowing; it always proposes the runner directly behind a wrapper, and the skill teaches the model to read the chain (§4). Also amended 2026-12-11 before release, with the owner's approval: §1 a wait that ends early (first failure, slow test) exits 5, only a stall exits 3; §3 pipefail applies to a command string run through a shell, not to argv commands; §4 `if` is not detected. Supersedes [0017](0017-no-false-passes.md) (output that changes or qualifies a verdict) and [0040](0040-output-an-agent-reads-whole.md) §5 (declared `pass`/`fail` patterns, never released). Amends [0038](0038-same-content-same-code-and-stricter-outcomes.md) (a pass while the command's processes still run) and [0013](0013-black-box-adoption.md) (what a fidelity level may conclude). Issue #171.
 
 ## Context
 
@@ -77,19 +77,34 @@ guessed around in the output.
    functions are inherited and `echo` escapes follow bash, which a plain
    `sh` does not do.
 4. **The adopt skill fixes the command, not the output.** `prova adopt`
-   and the prova-adopt skill check the chain from `prova.toml` down to the
-   test runner for anything that swallows its exit code: a pipe without
-   pipefail, `|| true`, make's `-` prefix, `; exit 0`, `make -k`, `make -i`
-   or `.IGNORE`. Shell control flow (`if`, `case`) is not read: it cannot
-   be checked exhaustively. For each one found, the skill
-   proposes a `prova.toml` suite command that keeps the exit code, usually
-   by calling the runner directly. The user's own scripts are left alone
-   (0013), and a change to them is proposed only as a suggestion that the
-   user makes. No configuration key is needed, so the `pass` and `fail`
-   keys are removed.
+   does not read scripts, Makefiles or npm scripts for anything that
+   swallows an exit code (amended 2026-12-11: the reader gave false
+   findings three rounds running, and shell text has no complete map).
+   Instead:
+   - whenever a proposed suite reaches the test runner through make, a
+     script, npm/yarn/pnpm or any wrapper, adopt always also proposes a
+     suite, `direct`, that calls the detected test runner itself (never
+     another step such as `go vet`), with one fixed line of why: "a wrapper
+     can hide the runner's exit code (a pipe, `|| true`, make `-`); this
+     suite calls the runner directly". It does not claim the wrapper
+     swallows anything;
+   - the prova-adopt skill gives the model a checklist with worked examples
+     to read the chain from `prova.toml` down to the runner and fix or
+     bypass what swallows (a pipe without pipefail, `|| true`, `; exit 0`,
+     make's `-`, `-i`, `-k`, `.IGNORE`, `if` without a failing else), and
+     what is fine (`exit $${PIPESTATUS[0]}`, `set -o pipefail`, a step that
+     is not the runner);
+   - the user's own scripts are left alone (0013); a change to them is only
+     a suggestion to the user;
+   - the live signal is the run note of section 2: failures reported while
+     the command exited 0.
+
+   No configuration key is needed, so the `pass` and `fail` keys are
+   removed.
+
 5. **Exit codes.** 0 passed, 1 failed, 2 usage, 3 stalled or killed, 4
    infrastructure, 5 still running. A batch exits with the worst of its
-   suites, in the order 4, 3, 1, 5, 0. `verified` in `--json` is removed.
+   suites, in the order 4, 3, 1, 5, 0. `verified` in `--json` is removed, and `prova adopt --verify` says `select_checked` (it checks a select template, not a verdict).
 
 ### Scenario matrix
 
@@ -111,7 +126,7 @@ verdict does not.
 | exit 1..125, or a signal prova did not send | FAILED, 1 | tests seen all passed while the command failed |
 | exit 126 or 127 | ERRORED, 4 | why it could not run |
 | exit 126 or 127 after tests were seen | ERRORED, 4 | the detail says how many tests were seen, not "no test ran" |
-| exit 141 (SIGPIPE) | FAILED, 1 | a reader of the output closed the pipe early (`\| head`); drop the pipe, prova keeps the output |
+| exit 141, or killed by signal 13 (SIGPIPE) | FAILED, 1 | a reader of the output closed the pipe early (`\| head`); drop the pipe, prova keeps the output |
 | ended by prova (cancel, kill_after, stall kill, lock_wait_max) | as before: 3 or 4 | what was running |
 | still running when the wait ends | RUNNING, 5 | progress |
 | wait ended by a first failure, run still going | RUNNING, 5 | FAILING and the first failure; `next:` is the wait |
@@ -136,7 +151,7 @@ Pipefail injection, for a pipe in the command string:
   detail and history.
 - `go test ./... | tee log` in `prova.toml` now fails when a test fails,
   through pipefail. The same pipe inside a Makefile passes with a note, and
-  `prova adopt` proposes a direct command.
+  `prova adopt` proposes the runner called directly.
 - A selection that matched nothing passes with a note, as `cargo test`
   does.
 - The run lifecycle's `decide` in `spec/run.qnt` takes the exit code

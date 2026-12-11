@@ -23,9 +23,9 @@ its process tree. Where it cannot know, it says so and does not guess.
 - quarantine that names known flaky tests in the open and never makes a run
   pass;
 - test sizes from what tests used, slowest tests, diffs between runs;
-- a suite declaring its own verdict for a command that prints one (`pass` and
-  `fail` patterns in `prova.toml`, matched on the run's whole output), and
-  saying in the headline when a run's verdict rests on the exit code only;
+- the command's exit code as the verdict (ADR 0041), with notes in the run's
+  block for what the output says beyond it (no test seen, failures printed
+  while the command exited 0);
 - `prova adopt` proposing a `prova.toml` and verifying single-test selection.
 
 **Fidelity** rises with what the tools print: opaque process, result files
@@ -92,15 +92,6 @@ What follows from the rules above, so it is not a surprise:
   run's; `results` globs add places, and prova does not tell the writers
   apart.
 
-- **A declared `pass` or `fail` pattern matches any line any process
-  prints**: a debug `echo`, `set -x` output, a `cat` of expected output. A
-  line split across stdout and stderr is not joined, and a `\r`-redrawn
-  line is matched by segment. A `pass` must start with `^` (refused at load otherwise); a `fail`
-  may match anywhere. Choose a line only a
-  success (or a failure) prints; prova refuses a pattern that matches an
-  empty line, and a `pass` that a generic line (`x`, `ok`, `a b`) matches (`.`, `\w`). `pass` is matched on what a terminal shows (the last `\r` segment); `fail` on every segment. A pass match does not verify a selection (`--select`) in which
-  no test was observed.
-
 - **A lock wait is seen only where the kernel lists it.** A run blocked on a
   file lock held by a process outside the run reads `waiting: lock held by
   pid N`, with its stall and kill clocks paused, bounded by `lock_wait_max`
@@ -164,19 +155,16 @@ What follows from the rules above, so it is not a surprise:
   `make -k` passes with a note naming the likely cause. The notes are text: a framework's wording that prova does not
   recognise gives no note, and the pass stands. Out of scope, by design: a
   verdict decided by reading text.
-- **Shell control flow is not read.** `if pytest; then ...; fi` may or may
-  not swallow the exit (`else exit 1` keeps it), and `case`, functions and
-  `trap` are as open. A rule that reads them cannot be made exhaustive, so
-  adopt flags only one-line shapes that are unambiguous. A swallowed exit
-  behind control flow still passes, with the note about failures printed
-  under exit 0.
-- **`prova adopt` follows the chain three levels deep** (Makefile targets
-  including `$(MAKE) t` and `make -C dir t`, npm scripts, scripts named by
-  path or with a shebang; `make -i`, `.IGNORE` (also `.IGNORE: target`), a
-  trailing `; true`, `|| echo`). A Makefile whose `SHELL` or `.SHELLFLAGS`
-  sets pipefail is not flagged; a runner started by an
-  interpreter's own code (`python run_tests.py`, a Gradle task) is not
-  opened.
+- **Shell text is not read for a swallowed exit.** `prova adopt` does not
+  read Makefiles, scripts or npm scripts for a pipe without pipefail,
+  `|| true`, make's `-`, `-i`, `-k`, `.IGNORE`, `; exit 0` or control flow
+  (`if`, `case`, functions, `trap`). Reason: shell text has no complete map,
+  and the reader gave false findings three rounds running (ADR 0041, amended
+  2026-12-11). Behind a wrapper adopt always also proposes a suite that calls
+  the detected test runner directly; the prova-adopt skill teaches the model
+  to read the chain and fix or bypass it, and the run note "failures were
+  reported while the command exited 0" is the live signal. A run that
+  passes through a swallowed exit still passes.
 - **The same command run ad hoc and as a suite keeps two histories**
   (`cmd:<hash>` and the suite's name). Use the suite once `prova adopt` has
   written it.

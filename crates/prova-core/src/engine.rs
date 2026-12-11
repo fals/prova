@@ -85,6 +85,26 @@ pub trait Observer {
     }
 }
 
+/// A signal as the run reports it: its number and, for the usual ones, its name.
+fn signal_label(n: i32) -> String {
+    let name = match n {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => return n.to_string(),
+    };
+    format!("{n} ({name})")
+}
+
 /// What an observer found after the process exited.
 #[derive(Debug, Default)]
 pub struct ExitReport {
@@ -105,6 +125,9 @@ pub struct ExitReport {
     /// whatever name the test was shown under (an xUnit `DisplayName`,
     /// issue #138). The shown name stays the test's identity.
     pub by_method: Vec<(String, Outcome)>,
+    /// Result files that hold a failing test, as found (a path under the
+    /// root): where a failure the output never showed came from.
+    pub failing_result_files: Vec<PathBuf>,
 }
 
 /// Observer that sees nothing: a level-0 run.
@@ -1437,6 +1460,7 @@ fn observe_child(
 
     let report = observer.on_exit(Path::new(store.root()), started_ms);
     let by_method = report.by_method;
+    let failing_files = report.failing_result_files;
     let from_files = report.events.iter().any(|e| {
         matches!(
             e,
@@ -1446,6 +1470,15 @@ fn observe_child(
             }
         )
     });
+    // Failures the output showed, before result files add theirs: which
+    // source a failure came from decides how a note words it.
+    let failing_from_output: std::collections::BTreeSet<String> = sup
+        .lifecycle
+        .outcomes()
+        .iter()
+        .filter(|(_, o)| o.is_failure())
+        .map(|(k, _)| k.clone())
+        .collect();
     for e in report.events {
         sup.emit(e);
     }
@@ -1457,13 +1490,15 @@ fn observe_child(
     store.set_level(run, sup.level)?;
 
     let exit_code = exit.code();
+    let exit_signal = {
+        use std::os::unix::process::ExitStatusExt;
+        exit.signal()
+    };
     let (status, mut reason) = match terminating {
         Some((_, s, r)) => (s, Some(r)),
         None => (
             Status::Finished,
-            exit_code
-                .is_none()
-                .then(|| "terminated by signal".to_owned()),
+            exit_signal.map(|n| format!("terminated by signal {}", signal_label(n))),
         ),
     };
     // ADR 0038 section 2, amended by 0041: the command exited 0 while its
@@ -1955,7 +1990,13 @@ fn observe_child(
             tool.chars().take(60).collect::<String>()
         ));
     }
+    // The exit-0 note below says the same as the framework's own count of
+    // failures prova did not see one by one: one note, not two.
+    let exit_zero_failures_noted = status == Status::Finished && exit_code == Some(0);
     for c in &disagreements {
+        if exit_zero_failures_noted && c.contains("failed test(s) but prova recorded") {
+            continue;
+        }
         sup.emit(EventKind::RunNote { message: c.clone() });
     }
     // Failures the output reported while the command exited 0 (ADR 0041
@@ -1979,8 +2020,29 @@ fn observe_child(
         + sup.lifecycle.open().len();
     let mut verdict_notes: Vec<String> = Vec::new();
     if status == Status::Finished && exit_code == Some(0) && failures_reported > 0 {
+        // Where the failures were reported: the output (live lines, a
+        // framework summary), a result file, or both.
+        let from_files = sup
+            .lifecycle
+            .outcomes()
+            .iter()
+            .any(|(k, o)| o.is_failure() && !failing_from_output.contains(k));
+        let from_output = !failing_from_output.is_empty() || sup.framework_failed.unwrap_or(0) > 0;
+        let root = store.root();
+        let files = failing_files
+            .iter()
+            .take(3)
+            .map(|f| f.strip_prefix(root).unwrap_or(f).display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if failing_files.len() > 3 { ", ..." } else { "" };
+        let place = match (from_output, from_files) {
+            (_, false) => "in the output".to_owned(),
+            (false, true) => format!("in a result file ({files}{more})"),
+            (true, true) => format!("in the output and in a result file ({files}{more})"),
+        };
         verdict_notes.push(format!(
-            "{failures_reported} failing test(s) were reported in the output, but the command exited 0, so the run passed: something around the test runner swallowed its exit code (a pipe without pipefail inside a script, `|| true`, make's `-` prefix, `; exit 0`). Call the runner directly in prova.toml, or run `prova adopt`"
+            "{failures_reported} failing test(s) were reported {place}, but the command exited 0, so the run passed: likely a pipe without pipefail, `|| true`, make's `-` prefix or `; exit 0` around the test runner. Call the runner directly in prova.toml, or run `prova adopt`"
         ));
     }
     if status == Status::Finished
@@ -1993,9 +2055,14 @@ fn observe_child(
             exit_code.unwrap_or(-1)
         ));
     }
-    if status == Status::Finished && exit_code == Some(141) {
+    if status == Status::Finished && (exit_code == Some(141) || exit_signal == Some(13)) {
+        let how = if exit_signal.is_some() {
+            "the command was terminated by signal 13 (SIGPIPE)"
+        } else {
+            "the command exited 141 (SIGPIPE)"
+        };
         verdict_notes.push(
-            "the command exited 141 (SIGPIPE): a reader of its output closed the pipe early (`| head`, `| grep -m1`), so the writer was killed. Drop the pipe: prova keeps the output (`prova output <run>`)".to_owned(),
+            format!("{how}: a reader of its output closed the pipe early (`| head`, `| grep -m1`), so the writer was killed. Drop the pipe: prova keeps the output (`prova output <run>`)"),
         );
     }
     let _ = sup.lifecycle.exited(exit_code);

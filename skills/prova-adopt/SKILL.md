@@ -73,37 +73,101 @@ project's test scripts, Makefile or CI config to adopt prova.
 
 5. The exit code is the verdict (ADR 0041): a run passes when the command
    exits 0 and fails on any other exit, and nothing prova reads in the
-   output changes that. So the whole chain from `prova.toml` to the runner
-   must keep the runner's exit. `prova adopt` walks it (the Makefile
-   recipe, the npm scripts, and the scripts and targets they call) and
-   names every line that throws the exit away:
+   output changes that. So the whole chain from `prova.toml` down to the
+   test runner must keep the runner's exit code. `prova adopt` does not read
+   your scripts for this: you do. When a proposed suite reaches the runner
+   through `make`, a script, `npm`/`yarn`/`pnpm` or any wrapper, adopt also
+   proposes a suite named `direct` that calls the detected runner itself,
+   with the line "a wrapper can hide the runner's exit code (a pipe, `||
+   true`, make `-`); this suite calls the runner directly". It claims
+   nothing about the wrapper; you find out.
 
-   - a pipe without `pipefail` (`go test ./... | tee out.txt`: the exit is
-     `tee`'s);
-   - `|| true`, `|| :`, `|| exit 0`, `; exit 0`;
-   - a make recipe line that starts with `-`, `make -k`, `make -i`, and
-     `.IGNORE`;
-   - not read: shell control flow (`if`, `case`, functions), which cannot be
-     checked exhaustively; read the script yourself.
+   Read the chain, one level at a time, and stop at the runner (`go test`,
+   `cargo nextest`, `pytest`, `vitest`, `mvn test`, `dotnet test`):
 
-   Real output, for a Makefile `test:` recipe of `go test ./... | tee test.out`:
+   1. `prova.toml` `run`: a pipe here is safe (prova adds `pipefail`).
+   2. If it calls `make <target>`: read the recipe lines of that target,
+      the targets it depends on, `$(MAKE) t` and `make -C dir t`, and the
+      `SHELL`, `.SHELLFLAGS` and `.IGNORE` lines of the Makefile.
+   3. If it calls `npm test`, `yarn test` or `pnpm test`: read the
+      `pretest`, `test` and `posttest` scripts in `package.json`.
+   4. If it calls a script (`./test.sh`, `scripts/ci.sh`): read the script,
+      including what it sources and calls.
+   5. At each line that runs the runner, or that the runner's exit passes
+      through, check the list below.
 
+   Swallows the exit (fix, or bypass with `direct`):
+
+   | Shape | Example | Fix |
+   |---|---|---|
+   | pipe without pipefail | `go test ./... \| tee out.txt` | `set -o pipefail` in the script, or `SHELL := /bin/bash` and `.SHELLFLAGS := -o pipefail -c` in the Makefile, or call the runner directly |
+   | `\|\| true`, `\|\| :`, `\|\| echo ...` | `pytest \|\| true` | drop it, or run the runner directly |
+   | `; true`, `; exit 0` | `go test ./... ; exit 0` | drop it |
+   | make `-` prefix | `-go test ./...` | drop the `-` |
+   | `make -i` or `-i` | `$(MAKE) -i test` | drop the flag |
+   | `make -k` | `$(MAKE) -k test` | drop the flag |
+   | `.IGNORE` with no target (every line) | `.IGNORE:` | remove it |
+   | `.IGNORE: target` (that target's lines) | `.IGNORE: test` | remove the target from it |
+   | `if` without a failing else | `if go test ./...; then echo ok; fi` | `else exit 1`, or `go test ./... \|\| exit 1` |
+
+   Fine, leave it:
+
+   - `exit $${PIPESTATUS[0]}` (or `${PIPESTATUS[0]}` in a script) after the
+     pipe: the runner's own exit is kept;
+   - `set -o pipefail` (script) or `.SHELLFLAGS := -o pipefail -c` with a
+     bash `SHELL` (Makefile) before the pipe;
+   - a step that is not the runner: `rm -f log || true`, `mkdir -p out || true`,
+     `go vet ./... || true` (a lint is not the tests; just do not count it as
+     one);
+   - `set -e` at the top of a script with the runner as a plain line.
+
+   Worked examples:
+
+   ```make
+   test:
+   	go vet ./...
+   	go test ./... | tee test.out     # swallows: tee's exit is the recipe's
    ```
-   # note: `make test` swallows the exit code of the tests: a pipe without `pipefail` (the exit is the last command's, not the runner's) in Makefile `test`: `go test ./... | tee test.out`. prova takes the exit code as the verdict, so this can hide a failing exit
-   # note: suite `default` calls the runner directly and keeps its exit code; suite `make` (or the project's own command) swallows it, so a failure there passes
+
+   Fix: `go test ./... | tee test.out; exit $${PIPESTATUS[0]}`, or run
+   `direct` (`go test -json ...`). `go vet ./...` is another step: the
+   direct suite is the runner, never the vet.
+
+   ```make
+   test:
+   	-pytest tests/                   # swallows: make ignores the failure
    ```
 
-   When no suite already calls the runner directly, adopt proposes one
-   named `direct` (the line without the pipe, the `-`, the `|| true`):
-   run that suite, or fix the line. This is a suggestion only: never edit
-   the user's Makefile or scripts to do it, and say which line it is.
+   ```make
+   .IGNORE:                           # swallows every recipe line
+   test:
+   	cargo test
+   ```
+
+   ```sh
+   #!/bin/sh
+   set -o pipefail
+   npm run build || true              # fine: not the runner
+   vitest run | tee out.log           # fine: pipefail keeps vitest's exit
+   ```
+
+   Suggest edits to the user's scripts only as suggestions the user makes:
+   say the file, the line and the one-line change. Never edit them to
+   adopt prova (0013). The usual answer is to run the `direct` suite, or to
+   write that call into `prova.toml` yourself.
+
+   The live signal that something swallowed an exit is a run note: `N
+   failing test(s) were reported in the output (or in a result file (<path>)),
+   but the command exited 0, so the run passed`. If you see it after
+   adopting, a pipe or `|| true` is still in the chain: go back to the
+   checklist, or switch the suite to `direct`.
 
    prova runs a suite's own command string with `pipefail` (`bash -o
    pipefail -c`, or `sh` with `set -o pipefail` when that shell takes it),
    so a pipe written in `prova.toml` is honest; a pipe inside a script or
-   a recipe is not reached, which is why adopt looks there. Without bash
-   or a pipefail shell the run says `pipes in this command can hide a
-   failing exit: install bash or remove the pipe`.
+   a recipe is not reached. Without bash or a pipefail shell the run says
+   `pipes in this command can hide a failing exit: install bash or remove
+   the pipe`.
 
    A script that prints its own verdict (a QEMU boot, a smoke script) and
    exits 0 after a failed step: make the suite command check the line, so
@@ -115,17 +179,16 @@ project's test scripts, Makefile or CI config to adopt prova.
    ```
 
    `grep -q` exits 1 when no line matches, and `pipefail` keeps a failing
-   script's own exit. Old `pass = ` and `fail = ` keys are gone: a
+   script's own exit. The old `pass = ` and `fail = ` keys are gone: a
    `prova.toml` that still has them is a usage error (exit 2) that names
    the key. Pick a line only a success prints: any line from any process
    counts (a debug `echo`, `set -x`).
 
    What prova does read in the output is detail and notes: per-test
    results, the first failure live, `note:` lines such as `no test was
-   seen` or `failures were reported while the command exited 0` (with the
-   likely cause: a pipe without pipefail, `|| true`, make's `-`). A note
-   never changes the verdict; act on it by fixing the chain above. Do not
-   declare anything for a suite prova already sees at a higher level.
+   seen`. A note never changes the verdict; act on it by fixing the chain
+   above. Do not declare anything for a suite prova already sees at a
+   higher level.
 
 6. `.prova/` must be in `.gitignore`: `prova init` (the command that
    installs these skills) adds it; otherwise add the line. `prova.toml`
