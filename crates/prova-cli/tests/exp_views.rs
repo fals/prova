@@ -104,7 +104,7 @@ fn new_exp(d: &Path, trials: &str) {
             "--warmup",
             "1",
             "--guardrail",
-            "mem_kb",
+            "mem_kb:lower",
             "--",
             "./work.sh",
         ],
@@ -528,7 +528,7 @@ fn a_guardrail_no_trial_reports_voids_the_comparison() {
             "--warmup",
             "1",
             "--guardrail",
-            "rss_kb",
+            "rss_kb:lower",
             "--",
             "./work.sh",
         ],
@@ -587,6 +587,8 @@ fn an_accept_whose_trials_got_slower_says_so() {
             "h",
             "--metric",
             "transfer_bytes",
+            "--better",
+            "lower",
             "--trials",
             "5",
             "--max-trials",
@@ -848,7 +850,9 @@ fn a_metric_that_is_not_a_cost_must_say_which_way_is_better() {
         assert_eq!(o.status.code(), Some(2), "{a:?}: {}", text(&o));
         assert!(text(&o).contains(want), "{}", text(&o));
     }
-    // A cost keeps its default.
+    // A name a workload chooses says its direction, a cost included: the
+    // guess read `tokens_s` and `free_mem_kb` the wrong way (RC 0.3.8
+    // candidate 9).
     let o = prova(
         &d,
         &[
@@ -858,9 +862,38 @@ fn a_metric_that_is_not_a_cost_must_say_which_way_is_better() {
             "--hypothesis",
             "h",
             "--metric",
-            "transfer_bytes",
+            "tokens_s",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
             "--guardrail",
-            "mem_kb",
+            "free_mem_kb",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    // prova's own names keep the default.
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--guardrail",
+            "BenchmarkX.bytes_per_op",
             "--",
             "./work.sh",
         ],

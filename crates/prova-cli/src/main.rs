@@ -512,7 +512,7 @@ struct ProtocolChange {
     #[arg(long)]
     warmup: Option<u32>,
     /// Replaces the guardrails (NAME:lower or NAME:higher; a bare NAME only
-    /// for a cost such as `mem_kb`), repeatable.
+    /// for wall_ms and prova's parsed times and allocations), repeatable.
     #[arg(long = "guardrail")]
     guardrails: Vec<String>,
     /// Kill a single trial after this long.
@@ -544,9 +544,10 @@ struct ProtocolArgs {
     /// lists them; `wall_ms` is always recorded.
     #[arg(long, default_value = "wall_ms")]
     metric: String,
-    /// Whether lower or higher is better. Required unless the metric's name
-    /// says it is a cost (a time, size, allocations, errors: `wall_ms`,
-    /// `*.ns_per_op`, `mem_kb`), which defaults to lower.
+    /// Whether lower or higher is better. Required, except for `wall_ms` and
+    /// the times and allocations prova's benchmark parsers report
+    /// (`*.ns_per_op`, `*.time_ns`, `*.mean_ns`, `*.bytes_per_op`), which
+    /// are lower.
     #[arg(long, value_enum)]
     better: Option<BetterArg>,
     /// Unit of the metric, for reports.
@@ -571,7 +572,8 @@ struct ProtocolArgs {
     #[arg(long, default_value_t = 1)]
     warmup: u32,
     /// Metric that must not get worse: NAME:lower or NAME:higher (a bare NAME
-    /// only for a cost such as `mem_kb`, which is lower).
+    /// only for wall_ms and prova's parsed times and allocations, which are
+    /// lower).
     #[arg(long = "guardrail")]
     guardrails: Vec<String>,
     /// Kill a single trial after this long.
@@ -1030,281 +1032,62 @@ fn warn_unfrozen_oracle_paths(p: &experiment::Protocol, root: &Path) {
     );
 }
 
-/// A metric name's words, lowercase, split at separators and at camelCase:
-/// `opsPerSec` is `ops per sec`, `qps_p50` is `qps p50`, `peakMemoryBytes`
-/// is `peak memory bytes` (RC 0.3.8 candidate 7).
-fn metric_words(metric: &str) -> Vec<String> {
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-    for c in metric.chars() {
-        if !c.is_ascii_alphanumeric() {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            prev_lower = false;
-            continue;
-        }
-        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-        cur.push(c.to_ascii_lowercase());
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words
-}
-
-/// A metric named like a rate (`BenchmarkX.mb_per_s`, `countPrimes.hz`,
-/// `throughput`): lower-is-better by default turned a 2x slowdown into
-/// "1.99x better" (RC 0.3.8 candidate 6), so its direction must be said.
-fn looks_like_rate(metric: &str) -> bool {
-    let words = metric_words(metric);
-    // A name that ends in a time or size is not a rate, whatever it starts
-    // with: `throughput_latency_ms`, `fps_drop_ms` (review of #160).
-    const NOT_RATE_END: &[&str] = &[
-        "ns", "us", "ms", "s", "sec", "seconds", "min", "b", "bytes", "kb", "mb", "gb", "kib",
-        "mib", "gib", "op", "count", "total",
+/// A metric whose direction prova knows because prova names it: its own
+/// wall time, and the times and allocations its benchmark parsers report
+/// (`BenchmarkX.ns_per_op`, `x.time_ns`, `x.mean_ns`, `X.bytes_per_op`).
+/// Every name a workload chooses must say its direction: four release
+/// candidates of 0.3.8 found names that guessing read the wrong way round
+/// (`cache_hit_rate`, `tokens_s`, `free_mem_kb`), each reversing a verdict.
+fn known_cost(metric: &str) -> bool {
+    const PARSED: &[&str] = &[
+        "ns_per_op",
+        "bytes_per_op",
+        "allocs_per_op",
+        "time_ns",
+        "min_ns",
+        "max_ns",
+        "mean_ns",
+        "median_ns",
+        "stddev_ns",
+        "iqr_ns",
     ];
-    let time = |w: &str| matches!(w, "s" | "sec" | "second" | "min" | "minute");
-    let n = words.len();
-    // Ends in a rate: `mb_per_s`, `ops_s`, `req_s`, `.../s` (review of #161:
-    // `ops_s` ended in `s`, a time, and passed).
-    if metric.ends_with("/s")
-        || (n >= 2 && words[n - 2] == "per" && time(&words[n - 1]))
-        || (n >= 2
-            && words[n - 1] == "s"
-            && matches!(
-                words[n - 2].as_str(),
-                "ops"
-                    | "op"
-                    | "req"
-                    | "reqs"
-                    | "requests"
-                    | "mb"
-                    | "kb"
-                    | "gb"
-                    | "bytes"
-                    | "items"
-                    | "msgs"
-                    | "events"
-            ))
-    {
-        return true;
-    }
-    if words
-        .last()
-        .is_some_and(|w| NOT_RATE_END.contains(&w.as_str()))
-    {
-        return false;
-    }
-    // Lower is wrong for these whatever their place: a forced `--better`
-    // costs a word, a wrong default reverses a verdict.
-    const RATE: &[&str] = &[
-        "hz",
-        "khz",
-        "mhz",
-        "ghz",
-        "qps",
-        "rps",
-        "tps",
-        "fps",
-        "pps",
-        "rpm",
-        "tpm",
-        "qph",
-        "iops",
-        "mops",
-        "kops",
-        "bps",
-        "kbps",
-        "mbps",
-        "gbps",
-        "throughput",
-        "persec",
-    ];
-    // `rate` and `ops` alone are rates; in `error_rate` or `io_ops` they are
-    // a failure share or a count (review of #161).
-    words.windows(2).any(|p| p[0] == "per" && time(&p[1]))
-        || words.iter().any(|w| RATE.contains(&w.as_str()))
-        || matches!(words.as_slice(), [w] if w == "rate" || w == "ops")
-}
-
-/// A metric whose name says it is a cost, so that lower is better: a time,
-/// a size, allocations, a latency, errors, misses, retries (`wall_ms`,
-/// `BenchmarkX.ns_per_op`, `mem_kb`, `allocs`, `page_faults`). Any other
-/// name must say its direction: a silent "lower" reversed the verdict of
-/// `cache_hit_rate`, `accuracy` and every rate prova did not recognise
-/// (RC 0.3.8 candidates 6 to 8).
-fn looks_like_cost(metric: &str) -> bool {
-    if looks_like_rate(metric) {
-        return false;
-    }
-    let words = metric_words(metric);
-    let w: Vec<&str> = words.iter().map(String::as_str).collect();
-    const TIME: &[&str] = &[
-        "ns", "us", "ms", "s", "sec", "secs", "second", "seconds", "min", "mins", "minute",
-        "minutes", "hour", "h",
-    ];
-    // `ops_per_ms`, `bytes_per_sec_p99_ms`: something per a time is a rate,
-    // or ambiguous, never a plain cost.
-    if w.windows(2).any(|p| p[0] == "per" && TIME.contains(&p[1])) {
-        return false;
-    }
-    const COST: &[&str] = &[
-        "ns",
-        "us",
-        "ms",
-        "s",
-        "sec",
-        "secs",
-        "seconds",
-        "min",
-        "mins",
-        "minutes",
-        "b",
-        "bytes",
-        "kb",
-        "mb",
-        "gb",
-        "kib",
-        "mib",
-        "gib",
-        "alloc",
-        "allocs",
-        "allocations",
-        "latency",
-        "time",
-        "duration",
-        "elapsed",
-        "size",
-        "rss",
-        "mem",
-        "memory",
-        "heap",
-        "error",
-        "errors",
-        "failure",
-        "failures",
-        "miss",
-        "misses",
-        "retry",
-        "retries",
-        "fault",
-        "faults",
-        "cycles",
-        "instructions",
-        "rtt",
-        "ttfb",
-    ];
-    match w.as_slice() {
-        // `X_per_op` is a cost when what it counts is (`ns_per_op`,
-        // `bytes_per_op`, `allocs_per_op`); a Go `b.ReportMetric(x,
-        // "hits/op")` is not (review of #162).
-        [.., noun, "per", "op"] => COST.contains(noun),
-        [.., last] => COST.contains(last),
-        [] => false,
-    }
+    metric == "wall_ms"
+        || metric
+            .rsplit_once('.')
+            .is_some_and(|(_, last)| PARSED.contains(&last))
 }
 
 #[cfg(test)]
-mod rate_tests {
+mod direction_tests {
+    /// Only prova's own names default to lower; RC 0.3.8 candidates 6 to 9
+    /// found every other guess reversible.
     #[test]
-    fn only_costs_default_to_lower() {
+    fn only_names_prova_gives_default_to_lower() {
         for m in [
             "wall_ms",
             "BenchmarkX.ns_per_op",
-            "BenchmarkX.allocs_per_op",
             "BenchmarkX.bytes_per_op",
-            "count_primes.time_ns",
-            "mem_kb",
-            "allocs",
-            "transfer_bytes",
-            "latency_ms",
-            "latency_p99_ms",
-            "errors",
-            "peakMemoryBytes",
-            "cache_miss",
-            "page_faults",
-            "heapSize",
-        ] {
-            assert!(super::looks_like_cost(m), "{m}");
-        }
-        // RC 0.3.8 candidate 8: these defaulted to lower is better.
-        for m in [
-            "cache_hit_rate",
-            "success_rate",
-            "accuracy",
-            "recall",
-            "score",
-            "hit_ratio",
-            "goodput",
-            "error_rate",
-            "steps",
-            "t",
-            "ops_per_ms",
-            "events_per_ms",
-            "BenchmarkWork.mb_per_s",
-            "msgs_per_us",
-            "bytes_per_sec_p99_ms",
-            // Review of #162: a Go custom metric counts something per op;
-            // and no suffix match without a word boundary.
-            "BenchmarkX.hits_per_op",
-            "uptime",
-            "lifetime",
-            "admins",
-        ] {
-            assert!(!super::looks_like_cost(m), "{m}");
-        }
-    }
-
-    #[test]
-    fn rates_are_told_by_their_words() {
-        for m in [
-            "BenchmarkWork.mb_per_s",
-            "PrimesBench.countPrimes.ops_per_s",
-            "countPrimes.hz",
-            "throughput",
-            "api.qps",
-            "disk_iops",
-            // RC 0.3.8 candidate 7: these defaulted to lower is better.
-            "rate",
-            "ops",
-            "OPS",
-            "tps",
-            "qps_p50",
-            "throughput_avg",
-            "opsPerSec",
-            "reqPerSec",
-            "ops-per-sec",
-            "req_per_min",
-            "BenchmarkW.MHz",
-            "ops_s",
-            "req_s",
-            "mops",
-        ] {
-            assert!(super::looks_like_rate(m), "{m}");
-        }
-        for m in [
-            "wall_ms",
-            "throughput_latency_ms",
-            "BenchmarkX.ns_per_op",
             "BenchmarkX.allocs_per_op",
-            "errors",
-            "steps",
-            "latency_p99_ms",
-            "requests_total",
-            "fps_drop_ms",
             "count_primes.time_ns",
-            // Review of #161: a failure share and counts, lower is better.
-            "error_rate",
-            "miss_rate",
-            "io_ops",
-            "bytes_per_sec_p99_ms",
+            "test_x.mean_ns",
+            "CountPrimes.median_ns",
         ] {
-            assert!(!super::looks_like_rate(m), "{m}");
+            assert!(super::known_cost(m), "{m}");
+        }
+        for m in [
+            "mem_kb",
+            "latency_ms",
+            "tokens_s",
+            "free_mem_kb",
+            "cache_hit_rate",
+            "accuracy",
+            "BenchmarkX.hits_per_op",
+            "BenchmarkX.mb_per_s",
+            "countPrimes.hz",
+            "X.ops_per_s",
+            "ns_per_op",
+        ] {
+            assert!(!super::known_cost(m), "{m}");
         }
     }
 }
@@ -1318,10 +1101,10 @@ fn parse_guardrails(list: &[String]) -> Result<Vec<experiment::Guardrail>> {
                 Some((_, other)) => {
                     bail!("guardrail direction must be higher or lower, got {other:?}")
                 }
-                None if looks_like_cost(g) => (g.as_str(), experiment::Better::Lower),
+                None if known_cost(g) => (g.as_str(), experiment::Better::Lower),
                 None => {
                     return Err(UsageError(format!(
-                        "say which way is better for guardrail {g}: write {g}:lower or {g}:higher (prova assumes lower only for a time, a size or a count of cost)"
+                        "say which way is better for guardrail {g}: write {g}:lower or {g}:higher (only wall_ms and the times and allocations prova's benchmark parsers report go without)"
                     ))
                     .into());
                 }
@@ -1346,10 +1129,10 @@ fn protocol_from(
         unit: a.unit.clone(),
         better: match a.better {
             Some(b) => b.into(),
-            None if looks_like_cost(&a.metric) => experiment::Better::Lower,
+            None if known_cost(&a.metric) => experiment::Better::Lower,
             None => {
                 return Err(UsageError(format!(
-                    "say which way is better for {}: pass --better lower or --better higher (prova assumes lower only for a time, a size or a count of cost)",
+                    "say which way is better for {}: pass --better lower or --better higher (only wall_ms and the times and allocations prova's benchmark parsers report go without)",
                     a.metric
                 ))
                 .into());
