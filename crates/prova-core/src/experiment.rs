@@ -1952,22 +1952,13 @@ fn work_comparison(
             arms[0].1.commit_sha.as_deref(),
             p,
         )?);
-        if let Some(sha) = &arms[0].1.commit_sha {
-            let others: i64 = store.conn().query_row(
-                "SELECT COUNT(DISTINCT x.name) FROM experiments x JOIN variants v ON v.experiment = x.name
-                  WHERE v.name = 'baseline' AND v.commit_sha = ?1 AND x.name <> ?2
-                    AND json_extract(x.protocol, '$.metric') = ?3
-                    AND EXISTS (SELECT 1 FROM samples s JOIN comparisons k ON k.id = s.comparison
-                                 WHERE k.experiment = x.name)",
-                params![sha, exp, p.metric],
-                |r| r.get(0),
-            )?;
-            if others > 0 {
-                caveats.push(format!(
-                    "{others} other experiment(s) measured {} on this baseline: across them one lucky ACCEPT is likelier",
-                    p.metric
-                ));
-            }
+        // Only an ACCEPT can be a lucky one; a REJECT carries no such
+        // caveat (#176: it showed on the REJECT of two). The reports ask
+        // again, so an ACCEPT also learns of experiments that came later.
+        if verdict == Verdict::Accept
+            && let Some(c) = shared_baseline_caveat(store, &exp, &arms[0].1, &p.metric)?
+        {
+            caveats.push(c);
         }
         // A rate (MB/s, ops/s, Hz) where the protocol says lower is better:
         // usually a forgotten --better higher, which reverses the verdict
@@ -3121,6 +3112,35 @@ pub fn comparison_report(store: &Store, e: &Experiment, id: &str) -> Result<Comp
     Ok(c)
 }
 
+/// Marks the caveat that other experiments measured the same metric on the
+/// same baseline, so a report can replace it with a fresh count.
+const SHARED_BASELINE_MARK: &str = " on this baseline: across them one lucky ACCEPT is likelier";
+
+/// The caveat for an ACCEPT when other experiments (with samples) measured
+/// `metric` on the same baseline commit: one lucky ACCEPT is likelier
+/// across them (round 11).
+fn shared_baseline_caveat(
+    store: &Store,
+    exp: &str,
+    baseline: &Variant,
+    metric: &str,
+) -> Result<Option<String>> {
+    let Some(sha) = &baseline.commit_sha else {
+        return Ok(None);
+    };
+    let others: i64 = store.conn().query_row(
+        "SELECT COUNT(DISTINCT x.name) FROM experiments x JOIN variants v ON v.experiment = x.name
+          WHERE v.name = 'baseline' AND v.commit_sha = ?1 AND x.name <> ?2
+            AND json_extract(x.protocol, '$.metric') = ?3
+            AND EXISTS (SELECT 1 FROM samples s JOIN comparisons k ON k.id = s.comparison
+                         WHERE k.experiment = x.name)",
+        params![sha, exp, metric],
+        |r| r.get(0),
+    )?;
+    Ok((others > 0)
+        .then(|| format!("{others} other experiment(s) measured {metric}{SHARED_BASELINE_MARK}")))
+}
+
 /// `comparison_report` without the metric table: its state and counts.
 pub fn comparison_summary(store: &Store, e: &Experiment, id: &str) -> Result<ComparisonReport> {
     let (baseline, candidate, status, verdict, result, worker): (String, String, String, Option<String>, Option<String>, Option<i64>) =
@@ -3156,6 +3176,30 @@ pub fn comparison_summary(store: &Store, e: &Experiment, id: &str) -> Result<Com
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let end = ended_ms.unwrap_or_else(|| now_ms() as i64);
+    let mut result: Option<serde_json::Value> = result.and_then(|r| serde_json::from_str(&r).ok());
+    // The shared-baseline caveat is about an ACCEPT, and about every
+    // experiment on the baseline, also those that ran after it: counted
+    // when it is read, not when the comparison ended (#176).
+    if status == "decided"
+        && let Some(res) = result.as_mut()
+    {
+        let mut caveats: Vec<serde_json::Value> =
+            res["caveats"].as_array().cloned().unwrap_or_default();
+        caveats.retain(|c| !c.as_str().is_some_and(|t| t.contains(SHARED_BASELINE_MARK)));
+        if verdict.as_deref() == Some("accept")
+            && let Ok(b) = variant(store, &e.name, &baseline)
+            && let Some(c) = shared_baseline_caveat(store, &e.name, &b, &e.protocol.metric)?
+        {
+            caveats.push(serde_json::json!(c));
+        }
+        if caveats.is_empty() {
+            if let Some(o) = res.as_object_mut() {
+                o.remove("caveats");
+            }
+        } else {
+            res["caveats"] = serde_json::Value::Array(caveats);
+        }
+    }
     Ok(ComparisonReport {
         id: id.to_owned(),
         baseline,
@@ -3167,7 +3211,7 @@ pub fn comparison_summary(store: &Store, e: &Experiment, id: &str) -> Result<Com
         target_trials: e.protocol.trials,
         max_trials: e.protocol.max_trials,
         elapsed_ms: (end - created_ms).max(0) as u64,
-        result: result.and_then(|r| serde_json::from_str(&r).ok()),
+        result,
         metrics: Vec::new(),
         left_out: Default::default(),
     })

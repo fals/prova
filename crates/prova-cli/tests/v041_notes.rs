@@ -89,3 +89,110 @@ fn a_libtest_panic_belongs_to_its_failing_test() {
     assert!(all.contains("divides_by_zero_is_five"), "{all}");
     assert!(!all.contains("outside any failing test"), "{all}");
 }
+
+// ------------------------------------------------------------ experiments
+
+fn sh(dir: &Path, script: &str) {
+    assert!(
+        Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success(),
+        "{script}"
+    );
+}
+
+/// A repo whose workload prints `score` = 100 x `note` plus a little
+/// jitter, so a candidate that changes `note` moves the metric.
+fn repo(name: &str) -> PathBuf {
+    let d = workspace(name);
+    std::fs::write(
+        d.join("work.sh"),
+        "#!/bin/sh\necho \"{\\\"metric\\\":\\\"score\\\",\\\"value\\\":$(( $(cat note) * 100 + $$ % 7 ))}\"\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("note"), "1").unwrap();
+    std::fs::write(d.join(".gitignore"), ".prova/\n").unwrap();
+    sh(
+        &d,
+        "chmod +x work.sh && git init -q && git -c user.email=t@t -c user.name=t add -A && git -c user.email=t@t -c user.name=t commit -qm base",
+    );
+    d
+}
+
+fn compare(d: &Path, name: &str, note: &str) -> serde_json::Value {
+    let o = prova(
+        d,
+        &[
+            "exp",
+            "new",
+            name,
+            "--hypothesis",
+            "h",
+            "--warmup",
+            "0",
+            "--metric",
+            "score",
+            "--better",
+            "lower",
+            "--trials",
+            "6",
+            "--min-trials",
+            "6",
+            "--max-trials",
+            "6",
+            "--min-effect",
+            "10%",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::write(d.join("note"), note).unwrap();
+    let c = prova(d, &["exp", "candidate", name]);
+    assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+    json(&prova(d, &["exp", "run", name, "--json"]))
+}
+
+fn caveats(r: &serde_json::Value) -> String {
+    r["comparison"]["result"]["caveats"].to_string()
+}
+
+/// Item 5: two experiments on one baseline and metric: A ACCEPT (ran first),
+/// B REJECT (ran second). The lucky-ACCEPT caveat is about an ACCEPT among
+/// several tries: it belongs on A, which learns of B when it is read, and
+/// not on B's REJECT. Matrix: verdict (accept, reject) x order (first,
+/// later) x where it is read (the run's own output, status, status of both).
+#[test]
+fn the_lucky_accept_caveat_is_on_the_accept_not_the_reject() {
+    let d = repo("lucky");
+    let a = compare(&d, "a", "0");
+    assert_eq!(a["comparison"]["verdict"], "accept", "{a}");
+    // Alone on its baseline: no caveat yet.
+    assert!(!caveats(&a).contains("lucky ACCEPT"), "{a}");
+    sh(&d, "git checkout -q -- note");
+    let b = compare(&d, "b", "5");
+    assert_eq!(b["comparison"]["verdict"], "reject", "{b}");
+    assert!(
+        !caveats(&b).contains("lucky ACCEPT"),
+        "REJECT has none: {b}"
+    );
+    // A, read now, knows of B.
+    let a = json(&prova(&d, &["exp", "status", "a", "--json"]));
+    assert!(caveats(&a).contains("1 other experiment(s)"), "{a}");
+    assert!(caveats(&a).contains("lucky ACCEPT"), "{a}");
+    let b = json(&prova(&d, &["exp", "status", "b", "--json"]));
+    assert!(!caveats(&b).contains("lucky ACCEPT"), "{b}");
+    // The multi-experiment view says it once, in A's block.
+    let both = prova(&d, &["exp", "status", "a", "b"]);
+    let text = String::from_utf8_lossy(&both.stdout).into_owned();
+    assert_eq!(text.matches("lucky ACCEPT").count(), 1, "{text}");
+    let first_block_end = text
+        .find("\nREJECT")
+        .or_else(|| text.find("\nexperiment b"));
+    if let Some(end) = first_block_end {
+        assert!(text.find("lucky ACCEPT").unwrap() < end, "{text}");
+    }
+}
