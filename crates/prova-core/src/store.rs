@@ -589,11 +589,19 @@ impl Store {
 
     /// Resolves `last` and unique id prefixes.
     pub fn resolve_run(&self, query: &str) -> Result<String> {
+        self.resolve_run_in(query, None)
+    }
+
+    /// Like `resolve_run`, but `last` is the newest run of one worktree when
+    /// `scope` is given (ADR 0040 section 4).
+    pub fn resolve_run_in(&self, query: &str, scope: Option<&str>) -> Result<String> {
         let id: Option<String> = if query == "last" {
             self.conn
                 .query_row(
-                    "SELECT id FROM runs ORDER BY created_ms DESC, id DESC LIMIT 1",
-                    [],
+                    "SELECT id FROM runs WHERE ?1 IS NULL
+                        OR COALESCE(json_extract(origin, '$.scope'), cwd) = ?1
+                     ORDER BY created_ms DESC, id DESC LIMIT 1",
+                    params![scope],
                     |r| r.get(0),
                 )
                 .optional()?

@@ -2853,6 +2853,34 @@ fn quarantine_cmd(store: &Store, action: QuarantineCmd) -> Result<u8> {
     }
 }
 
+/// A run id, a prefix, or `last`: the newest run of this worktree (ADR 0040
+/// section 4), so another agent's newer run is never taken for yours.
+fn resolve_run(store: &Store, query: &str) -> Result<String> {
+    let scope = std::env::current_dir()
+        .ok()
+        .map(|d| prova_core::scope::scope_of(&d));
+    let id = match store.resolve_run_in(query, scope.as_deref()) {
+        Ok(id) => id,
+        Err(e) if query == "last" && store.resolve_run(query).is_ok() => {
+            return Err(anyhow!(
+                "no run in this worktree ({}) yet; `prova status --repo` lists the runs of the other worktrees of this repository",
+                scope.unwrap_or_default()
+            ))
+            .context(e.to_string());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if query == "last"
+        && let Ok(newest) = store.resolve_run(query)
+        && newest != id
+    {
+        eprintln!(
+            "prova: note: `last` is run {id}, the newest of this worktree; run {newest}, of another worktree, is newer (`prova status --repo`)"
+        );
+    }
+    Ok(id)
+}
+
 fn open_here() -> Result<(Store, PathBuf, PathBuf)> {
     let cwd = std::env::current_dir()?;
     let root = config::find_root(&cwd);
@@ -3313,7 +3341,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             if run.starts_with("b-") {
                 return batch::resume(&store, &root, &run, max_wait.as_deref(), json);
             }
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             let max = wait_budget(until, max_wait.as_deref())?;
             let max = first_wait_budget(
                 until,
@@ -3334,14 +3362,14 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
         }
         Cmd::Forget { run, reason } => {
             let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             store.forget(&id, &reason)?;
             println!("run {id} no longer counts in any test's history ({reason})");
             Ok(exit::PASSED)
         }
         Cmd::Cancel { run } => {
             let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             if store.cancel_created(&id, now_ms())? {
                 println!("run {id} cancelled before start");
                 return Ok(exit::PASSED);
@@ -3401,7 +3429,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             match run {
                 Some(r) if r.starts_with("b-") => batch::show(&store, &r, json),
                 Some(r) => {
-                    let id = store.resolve_run(&r)?;
+                    let id = resolve_run(&store, &r)?;
                     let seq = store.last_seq(&id)?;
                     let row = store.run(&id)?;
                     let reason = if row.status.is_terminal() {
@@ -3470,7 +3498,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
         }
         Cmd::Events { run, after, follow } => {
             let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             let mut cursor = after;
             loop {
                 let events = store.events_after(&id, cursor)?;
@@ -3494,7 +3522,7 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             json,
         } => {
             let (store, _, _) = open_here()?;
-            let id = store.resolve_run(&run)?;
+            let id = resolve_run(&store, &run)?;
             print_output(&store, &id, tail, test.as_deref(), json)
         }
         Cmd::History {
@@ -3837,8 +3865,8 @@ fn dispatch(cmd: Cmd) -> Result<u8> {
             let (store, _, _) = open_here()?;
             let d = analysis::diff(
                 &store,
-                &store.resolve_run(&base)?,
-                &store.resolve_run(&head)?,
+                &resolve_run(&store, &base)?,
+                &resolve_run(&store, &head)?,
             )?;
             if json {
                 println!("{}", serde_json::to_string(&d)?);

@@ -449,3 +449,38 @@ fn a_pass_that_is_not_an_ancestor_is_not_compared_and_the_output_says_so() {
         texts(&r, "notes")
     );
 }
+
+/// `last` is the newest run of this worktree, not of whoever ran last on the
+/// shared home (issue #163, pattern 3).
+#[test]
+fn last_is_the_newest_run_of_this_worktree() {
+    let main = repo("scopelast");
+    let w = worktree(&main, "5", "HEAD");
+    let mine = json_run(&main);
+    let theirs = json_run(&w);
+    assert_ne!(mine, theirs);
+    let a = prova(&main, &["status", "last"]);
+    let t = out(&a);
+    assert!(t.contains(&format!("run {mine}  ")), "{t}");
+    let err = String::from_utf8_lossy(&a.stderr).into_owned();
+    assert!(
+        err.contains(&format!("run {theirs}, of another worktree")),
+        "{err}"
+    );
+    let b = out(&prova(&w, &["wait", "last", "--until", "done"]));
+    assert!(b.contains(&format!("run {theirs}  ")), "{b}");
+    let c = prova(&w, &["output", "last", "--tail", "1"]);
+    assert!(c.status.success());
+    // A worktree with no run yet says so instead of showing another's.
+    let fresh = worktree(&main, "6", "HEAD");
+    let o = prova(&fresh, &["status", "last"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(err.contains("no run in this worktree"), "{err}");
+}
+
+fn json_run(d: &Path) -> String {
+    let o = prova(d, &["run", "ok", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    v["run"].as_str().unwrap().to_owned()
+}
