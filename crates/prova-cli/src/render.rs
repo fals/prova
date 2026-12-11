@@ -34,6 +34,16 @@ fn headline(s: &Summary) -> String {
         WaitReason::Slow => "SLOW TEST (run still going)".into(),
         WaitReason::Failure => "FAILING (run still going)".into(),
         WaitReason::Done => match (s.status, s.outcome) {
+            // No test was seen and nothing declared the verdict: the exit
+            // code alone is the evidence, and the headline says so
+            // (ADR 0040 section 5).
+            (Status::Finished, Some(Outcome::Passed))
+                if s.warnings
+                    .iter()
+                    .any(|w| w == prova_core::engine::NO_TEST_OBSERVED) =>
+            {
+                "PASSED (unverified: verdict from exit code only, no test seen)".into()
+            }
             (Status::Finished, Some(Outcome::Passed))
                 if !s.warnings.is_empty() || !s.flaky_passed.is_empty() =>
             {

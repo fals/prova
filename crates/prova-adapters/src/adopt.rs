@@ -37,6 +37,71 @@ pub struct Proposal {
     /// test's start only with its result (issue #88).
     #[serde(default)]
     pub nextest_slow_timeout: bool,
+    /// Suite name to the `pass` pattern proposed for it (ADR 0040 section
+    /// 5): an earlier run saw no test and ended on a success line.
+    #[serde(default)]
+    pub pass: std::collections::BTreeMap<String, String>,
+}
+
+/// A pattern for `line` if it reads like a command's own success line
+/// (`boot-qwen: ok`, `All checks passed`), else `None`. Proposed only for
+/// a suite whose run saw no test, and only when the last line says so.
+pub fn success_pattern(line: &str) -> Option<String> {
+    let line = prova_core::output::plain(line);
+    let line = line.trim();
+    // A single quote would break the TOML literal the pattern is written in.
+    if line.is_empty() || line.chars().count() > 120 || line.contains('\'') {
+        return None;
+    }
+    let lower = line.to_lowercase();
+    let words = words_of(&lower);
+    const GOOD: &[&str] = &[
+        "ok",
+        "pass",
+        "passed",
+        "success",
+        "successful",
+        "succeeded",
+        "done",
+        "complete",
+        "completed",
+        "finished",
+    ];
+    let good = words.iter().any(|w| GOOD.contains(w)) || line.contains('✓') || line.contains('✔');
+    // A line of nothing but a generic word prints on any run that gets that
+    // far: it says nothing of the result.
+    let generic = words.len() == 1 && GOOD.contains(&words[0]);
+    if !good || generic || has_failure_word(line) {
+        return None;
+    }
+    let mut out = String::from("^");
+    for c in line.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('$');
+    Some(out)
+}
+
+fn words_of(lower: &str) -> Vec<&str> {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether a line carries a word of failure (`failed`, `error`, `no`...):
+/// output that has one cannot back a proposed success line (ADR 0040 §5).
+pub fn has_failure_word(line: &str) -> bool {
+    const BAD: &[&str] = &[
+        "fail", "failed", "failure", "error", "errors", "panic", "fatal", "warning", "warn", "not",
+        "no", "timeout", "abort", "aborted", "ignored", "denied", "refused", "cannot", "warnings",
+        "failures", "failing", "errored",
+    ];
+    let lower = prova_core::output::plain(line).to_lowercase();
+    words_of(&lower).iter().any(|w| BAD.contains(w))
 }
 
 /// `.config/nextest.toml` written by `prova adopt --write` when the project
@@ -675,6 +740,14 @@ pub fn to_toml(p: &Proposal) -> String {
         if let Some(sel) = &suite.select {
             s.push_str(&format!("select = {sel:?}\n"));
         }
+        if let Some(pass) = p.pass.get(&suite.name) {
+            // Never live: a line that prints on every run proves nothing, so
+            // the user confirms it appears only on success first.
+            s.push_str(&format!(
+                "# an earlier run saw no test and ended on this line. Confirm that only a\n# successful run prints it, then remove the leading # to declare it:\n# pass = '{}'\n",
+                pass.replace('\'', "")
+            ));
+        }
         let python = suite.run.contains("pytest")
             || (p.languages.iter().any(|l| l == "python")
                 && p.existing.as_deref() == Some(suite.run.as_str()));
@@ -1305,5 +1378,37 @@ mod tests {
                 && !why.contains("-v lines are recognized"),
             "{why}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pass_pattern_tests {
+    use super::success_pattern as p;
+
+    #[test]
+    fn a_success_line_becomes_an_anchored_escaped_pattern() {
+        assert_eq!(p("boot-qwen: ok").as_deref(), Some(r"^boot\-qwen: ok$"));
+        assert_eq!(
+            p("\u{1b}[32mAll checks passed.\u{1b}[0m").as_deref(),
+            Some(r"^All checks passed\.$")
+        );
+    }
+
+    #[test]
+    fn a_line_that_does_not_read_as_success_is_not_proposed() {
+        for l in [
+            "",
+            "finished with 2 warnings",
+            "error: not ok",
+            "boot failed",
+            "it's ok",
+            "no tests found, done",
+            "linking",
+            "Done",
+            "ok",
+            "boot failed: no kernel",
+        ] {
+            assert_eq!(p(l), None, "{l:?}");
+        }
     }
 }

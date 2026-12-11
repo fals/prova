@@ -63,6 +63,17 @@ needs attention.
      but proved little (no test observed, tests skipped, stale results). Do
      not report "tests pass"; read the warnings and make the suite run its
      tests.
+   - `PASSED (unverified: verdict from exit code only, no test seen)`: the
+     run showed prova no test, so exit 0 is all that backs it. If the
+     command prints its own success line (`boot-qwen: ok`), do not grep
+     `prova output` for it: declare it in the suite, `pass = "<regex>"`
+     (and `fail = "<regex>"` for a failure line), in `prova.toml`. The
+     next run says `PASSED`, quotes the line (`note: pass pattern matched:
+     "boot-qwen: ok"`; anchor it `^...$` and pick a line only success
+     prints, since any line from any process counts), and fails with `detail: pass pattern not seen` when
+     the line is missing, however long the log. `fail = ` matches fail the
+     run even at exit 0 (`detail: fail pattern matched: "..."`). See
+     `prova-adopt`.
    - `note:` lines say what prova could not see (e.g. quiet output hides
      passing tests). Take them seriously: flaky detection depends on it.
 
