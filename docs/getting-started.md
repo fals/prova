@@ -302,7 +302,7 @@ quint run spec/ipam.qnt --invariant safety        # the specification holds
 prova run conformance                                # the implementation follows it
 prova exp new ipam-fast --hypothesis "free list makes ADD O(1)" \
   --spec spec/ipam.qnt --oracle "make conformance" \
-  --metric add_ns --min-effect 10% -- ./bench-add.sh
+  --metric add_ns --better lower --min-effect 10% -- ./bench-add.sh
 ```
 
 The specification is frozen with the protocol; a candidate that fails the
