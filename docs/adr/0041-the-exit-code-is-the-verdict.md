@@ -1,117 +1,140 @@
 # 0041: The exit code is the verdict
 
-Status: Accepted (2026-12-11). Supersedes [0017](0017-no-false-passes.md) §1 to §3 (output that turns an exit 0 into a failure) and [0040](0040-output-an-agent-reads-whole.md) §5 (declared `pass`/`fail` patterns, which were never released). Amends [0004](0004-liveness-and-fail-fast.md) §8 (a new exit code, 6) and [0038](0038-same-content-same-code-and-stricter-outcomes.md) (a pass while the command's processes still run). Issue #171.
+Status: Accepted (2026-12-11). Supersedes [0017](0017-no-false-passes.md) (output that changes or qualifies a verdict) and [0040](0040-output-an-agent-reads-whole.md) §5 (declared `pass`/`fail` patterns, never released). Amends [0038](0038-same-content-same-code-and-stricter-outcomes.md) (a pass while the command's processes still run) and [0013](0013-black-box-adoption.md) (what a fidelity level may conclude). Issue #171.
 
 ## Context
 
 ADR 0017 let what prova reads in the output decide a verdict. A framework
 summary that disagreed with exit 0, result files found after the run, and
-then the declared `pass`/`fail` patterns of 0040 §5 could each turn the
-command's exit code around.
+later the declared `pass`/`fail` patterns of 0040 §5 could each override
+the command's exit code, or mark a pass "unverified".
 
 Three release-candidate rounds of 0.4.0 found false verdicts from these
 readers, each in a new shape:
 - a `pass` pattern matched make's echo of the recipe line, or a `set -x`
   trace, while the tests failed;
-- an anchored `^.*` pattern matched the same echo;
-- a suite read result files that its own fixtures had written, or files
-  in an agent's worktree, a clone, or a submodule nested under the root,
-  and failed with exit 0;
-- skipping linked worktrees then skipped a submodule inside one, and a
-  real failure passed.
+- `^.*` matched the same echo;
+- result files written by a suite's own fixtures, by an agent's worktree,
+  by a clone or by a submodule turned an exit 0 into FAILED;
+- skipping linked worktrees then skipped a submodule inside one.
 
 Free text has no complete map of who can print it, where and when, so
 every fix left siblings (AGENTS.md, "Enumerate before building").
 
 No mainstream framework (libtest, go test, pytest, jest, vitest,
 JUnit/Maven, dotnet test) exits 0 when one of its own tests fails. A
-failure is hidden from the exit code only by the wrapper or by a run
-that tested nothing:
-- a pipe without pipefail (`go test ./... | tee log`);
+failure is hidden from the exit code only by the command around the
+framework:
+- a pipe without pipefail;
 - make's `-` prefix, or `|| true`;
 - an `if` around the command;
-- a selection that matched no test (`cargo test nosuch` and
-  `go test -run Nosuch` exit 0).
+- `; exit 0`.
 
-Those are cases of missing evidence, not of a second verdict.
+Those are defects of the command, and they are fixed in the command, not
+guessed around in the output.
 
 ## Decision
 
-1. **The command's exit code is the verdict.** Exit 0 is PASSED and any
-   other exit is FAILED. No output, summary, result file or pattern turns
-   one into the other. prova's own endings keep their meaning:
-   - a cancel;
-   - a kill for `kill_after`, a stall kill, or `lock_wait_max`;
-   - a command that could not run (126, 127);
-   - a run still going when the wait ends.
-2. **Output is evidence, and evidence only qualifies a pass.** What prova
-   reads still gives test detail, the first failure while the run goes on,
-   history, flakes, stalls and lock waits. It also decides one thing: whether
-   an exit 0 is *verified*. A pass is unverified when the command's success
-   is not backed by what it showed:
-   - no test was seen;
-   - a test was seen failing or erroring, in the output or in a result file
-     from this run;
-   - the framework's summary disagrees with the tests seen or reports
-     failures;
-   - a selection was given and no selected test was seen;
-   - processes the command started were still running when it exited
-     (0038).
+1. **The command's exit code is the verdict.** Exit 0 is PASSED (prova
+   exits 0). Any other exit is FAILED (prova exits 1), and so is a signal
+   that prova did not send. prova's own endings keep their codes:
+   - a command that could not run (126, 127): 4;
+   - a cancel, a `kill_after` kill, a stall kill, or `lock_wait_max`: 3 or
+     4, as before;
+   - a run still going when the wait ends: 5.
 
-   An unverified pass reads `PASSED (unverified: <reason>)` and prova exits
-   **6**. An agent that reads only the exit code cannot take it for a
-   clean pass, and one that reads the block sees why.
-3. **Weak evidence is a warning, not an unverified pass.** A pass that has
-   its evidence but with something that weakens it exits 0, as `PASSED
-   (with warnings)`, and lists the warnings. This covers a known flaky test
-   that passed, a quarantined test, or tests from the last passing run that
-   did not run this time. `verified` in `--json` is `false` only for the
-   cases of §2.
-4. **No declared patterns.** The `pass` and `fail` keys of `prova.toml`
-   are removed. An opaque suite that exits 0 reads `PASSED (unverified: no
-   test was seen; the verdict is the exit code)` and exits 6, which is #163
-   pattern 4's request: the verdict follows the suite's own exit, and its
-   own success line is in the kept output.
-5. **Exit codes.** 0 passed (verified), 1 failed, 2 usage, 3 stalled or
-   killed, 4 infrastructure, 5 still running, 6 passed but unverified. A
-   batch exits with the worst of its suites, in the order 4, 3, 1, 6, 5, 0.
+   Nothing prova reads changes a verdict. That covers output, a framework
+   summary, result files, a selection that matched nothing, and processes
+   left running. There is no "unverified" pass and no exit 6.
+2. **Output is detail, never a verdict.** What prova reads gives:
+   - the tests and their failures, with the first failure while the run
+     goes on;
+   - per-test history, flakes, slow tests, stalls and lock waits.
+
+   When it adds something about the run, it is a note in the block, and
+   the verdict and exit code stay the same. Examples:
+   - no test was seen;
+   - a selection matched nothing;
+   - the framework reported failures while the command exited 0;
+   - processes were still running at exit.
+
+   A note about failures reported under exit 0 names the likely cause (a
+   pipe or `|| true`) and the fix, without failing the run.
+3. **prova keeps pipes honest.** prova runs a suite's command, or a command
+   given after `--`, with `bash -o pipefail -c` when bash is on `PATH`.
+   Otherwise it runs it with `sh -c` after `set -o pipefail` when that
+   shell supports it, and without pipefail when it does not, saying so in a
+   note. This only covers pipes in the command string itself. A pipe inside
+   a script or a Makefile recipe is the script's own (step 4).
+4. **The adopt skill fixes the command, not the output.** `prova adopt`
+   and the prova-adopt skill check the chain from `prova.toml` down to the
+   test runner for anything that swallows its exit code: a pipe without
+   pipefail, `|| true`, make's `-` prefix, an `if` or `; exit 0` around
+   the runner, or a `make -k` target. For each one found, the skill
+   proposes a `prova.toml` suite command that keeps the exit code, usually
+   by calling the runner directly. The user's own scripts are left alone
+   (0013), and a change to them is proposed only as a suggestion that the
+   user makes. No configuration key is needed, so the `pass` and `fail`
+   keys are removed.
+5. **Exit codes.** 0 passed, 1 failed, 2 usage, 3 stalled or killed, 4
+   infrastructure, 5 still running. A batch exits with the worst of its
+   suites, in the order 4, 3, 1, 5, 0. `verified` in `--json` is removed.
 
 ### Scenario matrix
 
-The rows are how the command ended. The columns are the evidence seen.
+The rows are how the command ended; the verdict and prova's exit code
+depend on nothing else. The evidence is listed across:
+- tests seen, none failed;
+- no test seen;
+- a test seen failing (output or result file);
+- the summary disagrees;
+- a selection matched nothing;
+- processes left running.
 
-| Ended | Tests seen, none failed, summary agrees | No test seen | A test failed or errored (output or result file) | Summary disagrees | Selection given, none seen | Processes left running |
-|---|---|---|---|---|---|---|
-| exit 0 | PASSED, 0 (warnings, if any, still 0) | PASSED unverified, 6 | PASSED unverified, 6 | PASSED unverified, 6 | PASSED unverified, 6 | PASSED unverified, 6 |
-| exit 1..125, or a signal not from prova | FAILED, 1, noting that the tests seen passed | FAILED, 1 | FAILED, 1 | FAILED, 1 | FAILED, 1 | FAILED, 1 |
-| exit 126 or 127 (could not run) | ERRORED, 4 | ERRORED, 4 | ERRORED, 4 | ERRORED, 4 | ERRORED, 4 | ERRORED, 4 |
-| ended by prova (cancel, kill_after, stall kill, lock_wait_max) | unchanged: 3 or 4 | same | same | same | same | same |
-| still running when the wait ends | RUNNING, 5 | 5 | 5 | 5 | 5 | 5 |
+For each row, a note is added where the evidence says something the
+verdict does not.
 
-Where evidence comes from never changes the verdict. That covers result
-files from a fixture, an agent worktree, a clone or a submodule, and a
-command echo or a trace. Such a source can at most mark an exit 0 as
-unverified, and only when it looks like a failed test of this run. The
-search for result files keeps the same rules as before (`docs/scope.md`).
+| Ended | Verdict, prova exit | Notes |
+|---|---|---|
+| exit 0 | PASSED, 0 | no test seen; failures reported while exiting 0 (with the likely swallowing and its fix); selection matched nothing; processes left running |
+| exit 1..125, or a signal prova did not send | FAILED, 1 | tests seen all passed while the command failed |
+| exit 126 or 127 | ERRORED, 4 | why it could not run |
+| ended by prova (cancel, kill_after, stall kill, lock_wait_max) | as before: 3 or 4 | what was running |
+| still running when the wait ends | RUNNING, 5 | progress |
+
+Pipefail injection, for a pipe in the command string:
+
+| Shell available | Pipefail | Note |
+|---|---|---|
+| bash on `PATH` | `bash -o pipefail -c` | none |
+| no bash; `sh` supports `set -o pipefail` (busybox ash, dash 0.5.12+, zsh as sh) | `set -o pipefail` | none |
+| no bash; `sh` refuses `set -o pipefail` | none | "pipes in this command can hide a failing exit: install bash or remove the pipe" |
 
 ## Consequences
 
-- The run lifecycle's `decide` in `spec/run.qnt` takes the exit code alone
-  for the outcome, and gains `verified` from the evidence. Its invariants
-  are "outcome follows exit" and "verified only with evidence". Trace
-  replay checks both.
-- Exit 6 is new. Scripts that treat any non-zero exit as a failure will
-  treat an unverified pass as one. Before this, an unverified pass exited 0.
-- `go test ./... | tee log` with a failing test exits 6, not 1. Its
-  failing test is still listed first.
-- Experiments are unchanged: a trial already counts by its exit code. The
-  oracle check of 0020 §1 is about which checks ran, not a run verdict,
-  and stays.
+- prova's verdict is the command's: deterministic, and the same for every
+  framework and level.
+- The code that let output decide verdicts goes away: contradictions,
+  result-file failures that override exit 0, declared patterns,
+  "unverified" passes, and the `verified` flag. The recognisers stay, for
+  detail and history.
+- `go test ./... | tee log` in `prova.toml` now fails when a test fails,
+  through pipefail. The same pipe inside a Makefile passes with a note, and
+  `prova adopt` proposes a direct command.
+- A selection that matched nothing passes with a note, as `cargo test`
+  does.
+- The run lifecycle's `decide` in `spec/run.qnt` takes the exit code
+  alone, with the invariant "outcome follows exit". Trace replay checks it.
+- Tests prove the premise: for each supported framework, from real output,
+  a failing test makes the runner exit non-zero. They also prove that
+  pipefail is applied (`false | true` in a suite fails), and that the
+  shell fallback says so.
+- Experiments are unchanged: a trial already counts by its exit code.
 
 ## Alternatives
 
 - **Keep the readers and fix each shape.** Three rounds showed the shapes
   do not end.
-- **Exit code only, with an unverified pass exiting 0.** Simpler, but an
-  agent that reads only the exit code would take a swallowed failure for
-  a pass.
+- **Exit code, plus exit 6 for an unverified pass.** This keeps part of
+  the evidence code, and with it a second verdict channel. The owner chose
+  the pure exit code; the notes in the block carry what was seen.
