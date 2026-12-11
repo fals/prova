@@ -385,3 +385,127 @@ fn a_ref_given_to_exp_candidate_says_how_to_measure_a_commit() {
         stdout(&o)
     );
 }
+
+/// Review of #168: a name that is not an experiment is one error, with
+/// nothing printed for the names before it.
+#[test]
+fn an_unknown_name_among_several_prints_nothing_and_fails() {
+    let d = two_experiments("unknown");
+    let o = prova(&d, &["exp", "status", "fast", "nope", "slow"]);
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o));
+    assert!(o.stdout.is_empty(), "{}", stdout(&o));
+    assert!(text(&o).contains("nope"), "{}", text(&o));
+}
+
+/// Review of #168: the hypothesis is cut by characters, not bytes.
+#[test]
+fn a_multibyte_hypothesis_is_cut_on_a_character_boundary() {
+    let d = repo("multibyte", "0.01");
+    new_exp(&d, "m", &"é".repeat(80), false);
+    let o = prova(&d, &["exp", "list"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let out = stdout(&o);
+    assert!(out.contains(&format!("{}…", "é".repeat(59))), "{out}");
+    assert!(!out.contains(&"é".repeat(60)), "{out}");
+}
+
+/// Review of #168: a cancelled and a failed comparison read in the same
+/// order: the state first, `next:` last, no hypothesis.
+#[test]
+fn a_cancelled_and_a_failed_comparison_open_with_the_state_and_end_with_next() {
+    let d = repo("states", "0.05");
+    new_exp(&d, "c", "to be cancelled", false);
+    let hold = format!("{}.hold", d.display());
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(d.join("delay"), "0.06").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "c"]).status.success());
+    let o = prova(&d, &["exp", "run", "c", "--detach"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(prova(&d, &["exp", "cancel", "c"]).status.success());
+    let _ = std::fs::remove_file(&hold);
+    let o = prova(&d, &["exp", "wait", "c", "--max-wait", "30s"]);
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    for args in [&["exp", "status", "c"][..], &["exp", "wait", "c"][..]] {
+        let o = prova(&d, args);
+        let out = stdout(&o);
+        let l = lines(&out);
+        assert!(
+            l[0].starts_with("experiment c") && l[0].contains("CANCELLED"),
+            "{out}"
+        );
+        assert!(l.last().unwrap().starts_with("next:"), "{out}");
+        assert!(!out.contains("hypothesis:"), "{out}");
+    }
+
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "f",
+            "--hypothesis",
+            "oracle fails",
+            "--metric",
+            "wall_ms",
+            "--better",
+            "lower",
+            "--oracle",
+            "false",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(prova(&d, &["exp", "candidate", "f"]).status.success());
+    let o = prova(&d, &["exp", "run", "f"]);
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o));
+    let o = prova(&d, &["exp", "status", "f"]);
+    let out = stdout(&o);
+    let l = lines(&out);
+    assert!(
+        l[0].starts_with("experiment f") && l[0].contains("FAILED"),
+        "{out}"
+    );
+    assert!(l.last().unwrap().starts_with("next:"), "{out}");
+    assert!(!out.contains("hypothesis:"), "{out}");
+}
+
+/// Review of #168: `exp candidate --ref` measures that commit, not the
+/// working tree. The working tree is as slow as the baseline; only the
+/// committed code is fast.
+#[test]
+fn exp_candidate_with_a_ref_measures_the_commit_not_the_working_tree() {
+    let d = repo("candref-measures", "0.4");
+    new_exp(&d, "e", "h", false);
+    std::fs::write(d.join("delay"), "0.05").unwrap();
+    commit(&d, "fast");
+    std::fs::write(d.join("delay"), "0.4").unwrap();
+    let o = prova(&d, &["exp", "candidate", "e", "--ref", "HEAD"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = prova(&d, &["exp", "run", "e"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "the commit is fast, the working tree is not:\n{}",
+        text(&o)
+    );
+}
+
+/// Review of #168: the best's line does not repeat the reason that the
+/// verdict and the decision log already give.
+#[test]
+fn the_best_line_names_the_comparison_and_leaves_the_reason_to_the_verdict() {
+    let d = two_experiments("bestline");
+    let o = prova(&d, &["exp", "status", "fast"]);
+    let out = stdout(&o);
+    let best = out.lines().find(|l| l.starts_with("best:")).unwrap();
+    assert!(
+        best.starts_with("best: c1 (ACCEPT, comparison ") && best.ends_with(')') && best.len() < 60,
+        "{best}"
+    );
+    assert_eq!(
+        out.matches("wall_ms improved").count(),
+        2,
+        "reason and decision log:\n{out}"
+    );
+}

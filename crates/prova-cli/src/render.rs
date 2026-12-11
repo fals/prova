@@ -1444,6 +1444,26 @@ fn no_comparison_next(r: &prova_core::experiment::Report) -> String {
     }
 }
 
+/// The primary metric in one line; nothing before a trial has a sample.
+fn primary_row(m: &prova_core::exp_view::MetricRow) -> Option<String> {
+    if m.baseline_median.is_none() && m.candidate_median.is_none() {
+        return None;
+    }
+    let unit = m.unit.as_deref();
+    let side = |v: Option<f64>| v.map_or("-".to_owned(), |v| prova_core::exp_view::human(v, unit));
+    Some(format!(
+        "  {}: {} -> {} ({}){}",
+        m.metric,
+        side(m.baseline_median),
+        side(m.candidate_median),
+        m.change.map_or("-".to_owned(), pct),
+        m.test.as_ref().map_or(String::new(), |t| format!(
+            ", p={:.4}",
+            t.p_adjusted.unwrap_or(t.p)
+        ))
+    ))
+}
+
 /// One experiment in a few lines, for `exp status A B C`: the headline, the
 /// reason, the primary metric and `next:`.
 pub fn experiment_brief(r: &prova_core::experiment::Report) {
@@ -1459,25 +1479,13 @@ pub fn experiment_brief(r: &prova_core::experiment::Report) {
     if let Some(res) = &c.result {
         print_reason(res);
     }
-    if let Some(m) = c
+    if let Some(row) = c
         .metrics
         .iter()
         .find(|m| m.role == prova_core::exp_view::Role::Primary)
+        .and_then(primary_row)
     {
-        let unit = m.unit.as_deref();
-        let side =
-            |v: Option<f64>| v.map_or("-".to_owned(), |v| prova_core::exp_view::human(v, unit));
-        println!(
-            "  {}: {} -> {} ({}){}",
-            m.metric,
-            side(m.baseline_median),
-            side(m.candidate_median),
-            m.change.map_or("-".to_owned(), pct),
-            m.test.as_ref().map_or(String::new(), |t| format!(
-                ", p={:.4}",
-                t.p_adjusted.unwrap_or(t.p)
-            ))
-        );
+        println!("{row}");
     }
     println!("next: {}", exp_next(r, c, None));
 }
@@ -1521,6 +1529,9 @@ pub fn experiment_with_next(
                 let why = clean(&d.reason);
                 if d.decision == "reset" {
                     format!("set by hand: {why}")
+                } else if r.comparison.as_ref().is_some_and(|c| c.id == d.comparison) {
+                    // The verdict and the decision log below give the reason.
+                    format!("ACCEPT, comparison {}", d.comparison)
                 } else {
                     format!("ACCEPT, comparison {}: {why}", d.comparison)
                 }
@@ -1637,6 +1648,18 @@ mod direction_tests {
             confidence: Some(0.95),
             in_verdict: true,
         }
+    }
+
+    /// Review of #168: a running comparison with no sample yet printed
+    /// `wall_ms: - -> - (-)`.
+    #[test]
+    fn a_primary_without_samples_has_no_row() {
+        let mut m = row(0.0, None);
+        m.baseline_median = None;
+        m.candidate_median = None;
+        m.change = None;
+        assert_eq!(super::primary_row(&m), None);
+        assert!(super::primary_row(&row(5.0, None)).is_some());
     }
 
     /// RC 0.3.8 probe: a guardrail at p=0.39 whose interval holds 0 read
