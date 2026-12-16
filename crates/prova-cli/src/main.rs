@@ -1486,14 +1486,23 @@ fn init() -> Result<u8> {
     }
     // The guard (ADR 0039 §7): Claude Code runs it before every Bash call.
     let settings = root.join(".claude/settings.json");
-    match upsert_guard_hook(&settings) {
-        Ok(Section::Changed) => println!(
-            "added the `prova guard` hook to .claude/settings.json (blocks filtered prova output, prova.db reads, suite commands run without prova)"
-        ),
-        Ok(Section::Unchanged) => {}
-        Ok(Section::Skipped(why)) => eprintln!("skipped .claude/settings.json: {why}"),
-        Err(e) => failures.push(format!(".claude/settings.json: {e}")),
-    }
+    let hooked = match upsert_guard_hook(&settings) {
+        Ok(Section::Changed) => {
+            println!(
+                "added the `prova guard` hook to .claude/settings.json (blocks filtered prova output, prova.db reads, suite commands run without prova)"
+            );
+            true
+        }
+        Ok(Section::Unchanged) => true,
+        Ok(Section::Skipped(why)) => {
+            eprintln!("skipped .claude/settings.json: {why}");
+            false
+        }
+        Err(e) => {
+            failures.push(format!(".claude/settings.json: {e}"));
+            false
+        }
+    };
     if !updated.is_empty() {
         println!("updated the prova section in {}", updated.join(", "));
     }
@@ -1512,6 +1521,16 @@ fn init() -> Result<u8> {
             Ok(()) => println!("added .prova/ to .gitignore"),
             Err(e) => failures.push(format!(".gitignore: {e}")),
         }
+    }
+    // The hook skips itself without prova on PATH, so a project cloned
+    // where prova is not installed stays usable; it must not look active
+    // when it is not (#154). Last before `next:` (ADR 0040).
+    if hooked && !prova_core::shell::on_path("prova") {
+        let me = std::env::current_exe()
+            .map_or_else(|_| "prova".to_owned(), |p| p.display().to_string());
+        println!(
+            "warning: `prova` is not on PATH here, so the guard hook does nothing in a shell that cannot find it; put this binary on PATH: {me}"
+        );
     }
     if !root.join("prova.toml").exists() {
         println!("next: prova adopt   (proposes prova.toml for this project)");
