@@ -3,13 +3,14 @@ on:
   push:
     tags: ["v*"]
   # Build every target when the release path changes, so a tag never finds
-  # a broken platform; publishing happens on tags only.
+  # a broken platform; publishing happens on tags only. Not on Cargo.lock:
+  # every version bump changes it, and the bump PR's CI already builds and
+  # tests on each platform, so it would only compete for macOS runners.
   pull_request:
     paths:
       - .github/workflows/release.yml
       - Dockerfile.release
       - install.sh
-      - Cargo.lock
 
 permissions:
   contents: write
@@ -21,53 +22,54 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          # Intel Macs: cross-compiled on Apple silicon (the Intel runners
-          # are retired).
-          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-musl }
+          # Both Apple targets on one runner: macOS arm64 runners are scarce
+          # (0.4.2's tag waited three times for one), and Intel Macs are
+          # cross-compiled on Apple silicon anyway (the Intel runners are
+          # retired).
+          - { os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - if: contains(matrix.target, 'musl')
+      - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked -p prova-cli --target ${{ matrix.target }}
-      # The shipped binary, end to end, on its own platform (Intel macOS
-      # through Rosetta on the Apple silicon runner).
-      - name: Smoke test
+      # Per target: build, smoke-test the shipped binary on its own platform
+      # (Intel macOS through Rosetta), check Linux binaries are static, and
+      # package it.
+      - name: Build, smoke test, package
+        shell: bash
         run: |
-          bin=target/${{ matrix.target }}/release/prova
-          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then
-            arch -x86_64 /bin/sh scripts/smoke.sh "$bin"
-          else
-            scripts/smoke.sh "$bin"
-          fi
-      - name: Static binary
-        if: contains(matrix.target, 'linux')
-        run: |
-          file target/${{ matrix.target }}/release/prova
-          file target/${{ matrix.target }}/release/prova | grep -Eq "static(ally|-pie) linked"
-      - name: Package
-        run: |
-          name=prova-${{ matrix.target }}
-          mkdir "$name"
-          cp target/${{ matrix.target }}/release/prova README.md LICENSE "$name"/
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          set -euo pipefail
+          for t in ${{ matrix.targets }}; do
+            rustup target add "$t"
+            cargo build --release --locked -p prova-cli --target "$t"
+            bin="target/$t/release/prova"
+            if [ "$t" = x86_64-apple-darwin ]; then
+              arch -x86_64 /bin/sh scripts/smoke.sh "$bin"
+            else
+              scripts/smoke.sh "$bin"
+            fi
+            case "$t" in
+              *linux*) file "$bin"; file "$bin" | grep -Eq "static(ally|-pie) linked" ;;
+            esac
+            name="prova-$t"
+            mkdir "$name"
+            cp "$bin" README.md LICENSE "$name"/
+            tar czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          done
+      # install.sh picks the tarball of the platform it runs on.
       - name: Install script on this platform
-        if: matrix.target != 'x86_64-apple-darwin'
         run: |
           PROVA_BASE_URL="file://$PWD" PROVA_INSTALL_DIR="$RUNNER_TEMP/bin" sh install.sh
           "$RUNNER_TEMP/bin/prova" --version
       - uses: actions/upload-artifact@v4
         with:
-          name: prova-${{ matrix.target }}
-          path: prova-${{ matrix.target }}.tar.gz*
+          name: prova-${{ matrix.os }}
+          path: prova-*.tar.gz*
 
   publish:
     needs: binaries
