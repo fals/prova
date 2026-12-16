@@ -28,15 +28,27 @@ gh pr view <n> --json baseRefOid,headRefOid,files          # GitHub
 glab mr view <n> -F json                                    # GitLab: diff_refs.base_sha/start_sha/head_sha
 ```
 
-For a local diff, `git merge-base` and `git rev-parse HEAD` give base and head.
+The base to compare with is the **merge base**, not the tip of the target
+branch: GitHub's `baseRefOid` is the tip, so use `git merge-base
+<baseRefOid> <head_sha>`; GitLab's `diff_refs.base_sha` already is the merge
+base. For a local diff, `git merge-base` and `git rev-parse HEAD` give base
+and head.
 
-Work in separate worktrees, never in the user's (it may have uncommitted
-changes):
+Fetch the head first (it may come from a fork), then work in separate
+worktrees, never in the user's (it may have uncommitted changes):
 
 ```sh
+git fetch origin pull/<n>/head                 # GitLab: merge-requests/<n>/head
 git worktree add --detach ../review-<n>-head <head_sha>
-git worktree add --detach ../review-<n>-base <base_sha>
+git worktree add --detach ../review-<n>-base <merge_base>
 ```
+
+Run the project's tests now, before adding anything, the same command in
+both worktrees: its suite (`prova run <suite> --until done`) or, without a
+`prova.toml`, `prova run -- <its test command>`. A test that fails on both is
+**pre-existing**: report it apart, not as a finding of this change
+(`prova history <test>` before calling a failure new or flaky). A test
+that fails only on the head is already a finding.
 
 Read the diff (`git diff <base_sha>...<head_sha>`) and only the code it
 touches or calls. List the stateful behaviour it changes: what is stored,
@@ -79,26 +91,26 @@ Freeze the model once the controls pass: never weaken a property so the
 change passes. If the contract was wrong, say so, fix the contract, and start
 the model again.
 
-Run the model through prova so it has a run id. In the review worktree's
-`prova.toml` (a scratch file in your worktree, not the user's):
+Also model the fix the contract asks for (in the example, `stepFixed`, a
+lookup by IP and port) and explore it: no violation shows the contract can be
+met, so a violation of the change is about the change, not the property.
 
-```toml
-[suite.review-spec]
-run = "cd review/spec && for f in *.qnt; do quint typecheck $f && quint test $f || exit 1; done"
-
-[suite.review-explore]
-run = "cd review/spec && quint run migration.qnt --invariant ownReplacement --max-steps 10 --max-samples 1000"
-```
+Run the model through prova so each check has a run id (`prova run --`
+needs no `prova.toml`, so nothing tracked changes):
 
 ```sh
-prova run review-spec --until done
-prova run review-explore --until done
+cd review/spec
+prova run -- quint test migration.qnt
+prova run -- quint run migration.qnt --step stepFixed --invariant ownReplacement --max-steps 10 --max-samples 1000
+prova run -- quint run migration.qnt --invariant ownReplacement --max-steps 10 --max-samples 1000
 ```
 
-`review-explore` failing with `[violation]` is a candidate finding; note the
-`--seed` it prints, which reproduces the trace (`--seed` alone runs one
-sample). A typecheck error, a `quint` crash or a missing tool is a
-**tooling failure**, not a finding: fix the model or report the gap.
+The last run failing with a `[violation]` line is a candidate finding. It
+prints `--seed=... --backend=...`: rerun the same command with both to
+reproduce the trace (the seed depends on the backend and `--max-steps`;
+`--seed` alone runs one sample). A typecheck error, a `quint` crash or a
+missing tool is a **tooling failure**, not a finding: fix the model or report
+the gap.
 
 ## 4. Conform: replay through the real code
 
@@ -115,17 +127,15 @@ actual values:
 restore 192.168.4.10:38222: want 192.168.4.26, got 192.168.4.53
 ```
 
-Add each safe control as a test too: it must pass on the head. Run both
-through prova, in the head and in the base worktree:
+Add each safe control as a test too: it must pass on the head. Run only the
+review tests, through prova:
 
 ```sh
-prova run -- go test -v -run '^TestReview' ./pkg/migrate/   # head: counterexamples fail, controls pass
-prova run <suite> --until done                               # head: the project's own suite
+prova run -- go test -v -run '^TestReview' ./pkg/migrate/   # counterexamples fail, controls pass
 ```
 
-In the base worktree, run the same project suite. A test that also fails on
-the base is **pre-existing**: report it apart, not as a finding of this
-change (`prova history <test>` before calling a failure new or flaky).
+Their failures are the counterexamples, not regressions; the project-suite
+comparison of step 1 ran before they existed, so it stays clean.
 
 Deterministic reruns must give the same expected and actual values. If they
 do not, the finding is about timing: say so, and give the run ids of both.

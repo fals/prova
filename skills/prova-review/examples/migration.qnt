@@ -18,7 +18,9 @@
 //   quint typecheck migration.qnt
 //   quint test migration.qnt                                   # controls and counterexample
 //   quint run migration.qnt --invariant ownReplacement --max-steps 10 --max-samples 1000
-//                                    # finds it at random; prints --seed to reproduce
+//                                    # finds it at random; prints --seed and --backend to reproduce
+//   quint run migration.qnt --step stepFixed --invariant ownReplacement --max-steps 10 --max-samples 1000
+//                                    # the fixed lookup: no violation, so the contract can be met
 module migration {
   type Peer = { ip: str, port: int }
 
@@ -54,6 +56,17 @@ module migration {
     recorded' = recorded,
   }
 
+  // A lookup by peer IP and port: what the contract asks for. Used only by
+  // the safe controls, to show the contract is satisfiable and the model is
+  // not failing for its own reasons.
+  action restoreExact(p: Peer): bool = restoreVia(p, p)
+
+  action stepFixed = {
+    nondet p = PEERS.oneOf()
+    nondet a = ADDRS.oneOf()
+    any { recordAs(p, a), restoreExact(p) }
+  }
+
   action step = {
     nondet p = PEERS.oneOf()
     nondet q = PEERS.oneOf()
@@ -68,10 +81,11 @@ module migration {
       .then(restoreVia(A, A)).then(restoreVia(C, C))
       .then(all { assert(ownReplacement), recorded' = recorded, restored' = restored })
 
-  // Safe control: same IP, and the lookup happens to pick the right entry.
-  run sameIpLuckyControlTest =
+  // Safe control: the same input as the counterexample, with the lookup the
+  // contract asks for. It passes, so the property is not wrong about this input.
+  run sameIpFixedLookupControlTest =
     init.then(recordAs(A, "192.168.4.26")).then(recordAs(B, "192.168.4.53"))
-      .then(restoreVia(A, A))
+      .then(restoreExact(A)).then(restoreExact(B))
       .then(all { assert(ownReplacement), recorded' = recorded, restored' = restored })
 
   // Counterexample: A and B share a peer IP, A gets B's replacement.

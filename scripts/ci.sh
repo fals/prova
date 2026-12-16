@@ -12,15 +12,7 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --no-fail-fast
 ( cd spec && for f in *.qnt; do quint typecheck "$f"; quint test "$f" >/dev/null; done )
-# Example specifications shipped in the prova-spec and prova-review skills must stay valid.
-( cd skills/prova-spec/examples && for f in *.qnt; do quint typecheck "$f"; quint test "$f" >/dev/null; done
-  quint run ipam.qnt --invariant safety --max-steps 20 --max-samples 5000 | grep -q "No violation" )
-# The prova-review example must keep finding its counterexample at random.
-( cd skills/prova-review/examples && quint typecheck migration.qnt && quint test migration.qnt >/dev/null
-  if out=$(quint run migration.qnt --invariant ownReplacement --max-steps 10 --max-samples 1000 2>&1); then
-    echo "prova-review example: expected a violation of ownReplacement" >&2; exit 1
-  fi
-  grep -q '^\[violation\]' <<<"$out" )
+scripts/skill-examples.sh
 for s in run experiment; do
   ( cd spec && quint run "$s.qnt" --invariant safety --max-steps 25 --max-samples 20000 | grep -q "No violation" )
 done

@@ -75,6 +75,8 @@ jobs:
         working-directory: spec
         run: |
           for f in *.qnt; do quint typecheck "$f"; quint test "$f"; done
+      - name: Skill example specs
+        run: scripts/skill-examples.sh
       - name: Model check (random simulation)
         working-directory: spec
         run: |

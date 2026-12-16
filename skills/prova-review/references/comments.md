@@ -42,9 +42,10 @@ line the diff adds, at `head_sha`:
 git diff -U0 <base_sha>...<head_sha> -- pkg/migrate/restore.go
 ```
 
-Each hunk header `@@ -a,b +c,d @@` adds new-side lines `c` to `c+d-1`. A
-line outside every hunk cannot be anchored: move the finding to the nearest
-changed line that causes it, or put it in the summary comment instead.
+Each hunk header `@@ -a,b +c,d @@` adds new-side lines `c` to `c+d-1`; a
+missing `,d` means 1, and `d` of 0 adds none. A line outside every hunk
+cannot be anchored: move the finding to the nearest changed line that causes
+it, or put it in one summary comment (below), with its own marker.
 
 ## GitHub
 
@@ -54,6 +55,8 @@ Current head, then existing markers (a retry must not post twice):
 gh pr view 1705 --json headRefOid -q .headRefOid          # must equal head_sha
 gh api --paginate repos/OWNER/REPO/pulls/1705/comments -q '.[].body' \
   | grep -o 'prova-review:[a-z0-9-]*'
+gh api --paginate repos/OWNER/REPO/issues/1705/comments -q '.[].body' \
+  | grep -o 'prova-review:[a-z0-9-]*'      # summary comments live here
 ```
 
 Post one comment per finding not yet posted:
@@ -64,12 +67,18 @@ gh api repos/OWNER/REPO/pulls/1705/comments \
   -F line=88 -f side=RIGHT -F body=@body-shared-peer-ip.md
 ```
 
+Summary comment (findings without a changed line to anchor to):
+
+```sh
+gh api repos/OWNER/REPO/issues/1705/comments -F body=@body-summary.md
+```
+
 ## GitLab
 
 ```sh
 glab mr view 1705 -F json        # .diff_refs.head_sha must equal head_sha
 glab api --paginate projects/:id/merge_requests/1705/discussions \
-  | grep -o 'prova-review:[a-z0-9-]*'
+  | grep -o 'prova-review:[a-z0-9-]*'      # includes notes without a position
 ```
 
 Post one discussion per finding not yet posted:
@@ -84,6 +93,9 @@ glab api -X POST projects/:id/merge_requests/1705/discussions \
   -f 'position[new_path]=pkg/migrate/restore.go' \
   -F 'position[new_line]=88'
 ```
+
+Summary comment: the same call with only `-F body=@body-summary.md` (no
+`position[...]`), which starts a discussion on the MR itself.
 
 If the head moved between the check and a post, stop: the remaining
 comments would anchor to a version nobody reviewed.
