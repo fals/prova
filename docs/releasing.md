@@ -48,6 +48,13 @@ The release workflow then, in order:
    GitHub release with the tarballs, checksums and `install.sh`, and pushes
    `ghcr.io/fals/prova:<tag>` and `:latest` for amd64 and arm64.
 
+If only the image failed, the release is already published; rebuild the
+image from its tarballs without moving the tag:
+
+```sh
+gh workflow run release.yml -f tag=vX.Y.Z
+```
+
 ## Image visibility
 
 The image inherits the public repository's visibility (it carries the
