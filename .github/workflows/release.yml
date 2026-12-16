@@ -2,6 +2,13 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Rebuild the image of a release that is already published (its image
+  # job failed): runs only the image job, from the release's own tarballs.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag, e.g. v0.4.2"
+        required: true
   # Build every target when the release path changes, so a tag never finds
   # a broken platform; publishing happens on tags only. Not on Cargo.lock:
   # every version bump changes it, and the bump PR's CI already builds and
@@ -18,6 +25,7 @@ permissions:
 
 jobs:
   binaries:
+    if: github.event_name != 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -73,7 +81,7 @@ jobs:
 
   publish:
     needs: binaries
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,18 +99,27 @@ jobs:
           files: dist/*
           generate_release_notes: true
 
+  # The image holds exactly the binaries the release published: it is built
+  # from the release's Linux tarballs, not from artifact names.
   image:
-    needs: binaries
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    if: >-
+      always() && (needs.publish.result == 'success' ||
+      github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
         with:
-          path: dist
-          pattern: prova-*-linux-musl
-          merge-multiple: true
+          ref: ${{ env.TAG }}
+      - name: Linux tarballs of the release
+        run: |
+          gh release download "$TAG" -R "${{ github.repository }}" -D dist \
+            -p 'prova-*-unknown-linux-musl.tar.gz' -p 'prova-*-unknown-linux-musl.tar.gz.sha256'
+          (cd dist && sha256sum -c ./*.sha256)
       - name: Binaries per Docker platform
         run: |
           mkdir -p image/amd64 image/arm64
@@ -124,5 +141,5 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0
           tags: |
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:${{ env.TAG }}
             ghcr.io/${{ github.repository }}:latest
