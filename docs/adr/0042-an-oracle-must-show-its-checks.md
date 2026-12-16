@@ -32,7 +32,10 @@ actually ran the selected checks on both arms.
    test therefore fails that rule and is rejected unmeasured.
 4. `holds on both arms by exit code only` is gone. A verdict under an
    oracle always says how many tests passed on each arm.
-5. An experiment with `--spec` and no `--oracle` is unchanged: it claims
+5. **A revalidation whose baseline oracle shows no passing test withdraws
+   the accept it re-checks** (as a void comparison does): an accept that
+   cannot be re-checked does not stay the best on an exit code.
+6. An experiment with `--spec` and no `--oracle` is unchanged: it claims
    only that the frozen files are unchanged, not that the specification
    holds.
 
@@ -44,6 +47,13 @@ actually ran the selected checks on both arms.
   prova-spec and prova-experiment skills say so.
 - An experiment registered with a silent oracle under 0.4.x now ends
   without a verdict on its next comparison; its reason names the fix.
+- Only skipped tests (TAP `# SKIP`, go `--- SKIP`) count as no passing
+  test.
+- This rule makes a silent oracle visible; it does not make an oracle
+  honest. An oracle that prints a fixed `ok 1 - x` whatever it checked holds,
+  and a candidate can print the same names while skipping the checks (0020
+  §1 compares names). Keeping the oracle's code out of the candidate's reach
+  is the prova-spec skill's job, not this rule's.
 - `spec/experiment.qnt` needs no new state: "holds" in `checkSpec` now
   means exit 0 with at least one test seen, and a baseline that does not
   hold already decides nothing (`violatingBaselineDecidesNothing`).

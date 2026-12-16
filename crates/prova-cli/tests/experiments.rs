@@ -263,10 +263,36 @@ fn a_silent_oracle_ends_the_comparison_without_a_verdict() {
     assert_eq!(r["comparison"]["baseline_trials"], 0, "never measured: {r}");
     let reason = r["comparison"]["result"]["reason"].as_str().unwrap();
     assert!(
-        reason.contains("showed no test")
+        reason.contains("showed no passing test")
             && reason.contains("ok 1 - ")
             && reason.contains("prova exp log e oracle-baseline"),
         "{reason}"
+    );
+}
+
+/// ADR 0042: an accept whose oracle no longer shows a passing test cannot be
+/// re-checked, so its revalidation withdraws it rather than leaving it the
+/// best on the strength of an exit code.
+#[test]
+fn a_revalidation_whose_oracle_is_silent_withdraws_the_accept() {
+    let d = spec_repo_with(
+        "spec-silent-rv",
+        "test \"$(cat answer)\" = 42 && { [ -n \"$QUIET\" ] || echo 'ok 1 - answer is 42'; }",
+    );
+    std::fs::write(d.join("steps"), "60").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let r = json(&prova(&d, &["exp", "run", "e", "--json"]));
+    assert_eq!(r["comparison"]["verdict"], "accept", "{r}");
+    let v = json(&prova_env(
+        &d,
+        &["exp", "revalidate", "e", "--json"],
+        &[("QUIET", "1")],
+    ));
+    assert_eq!(v["best"], "baseline", "{v}");
+    let s = v.to_string();
+    assert!(
+        s.contains("no passing test") && s.contains("withdrawn"),
+        "{v}"
     );
 }
 

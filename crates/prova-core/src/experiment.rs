@@ -1657,8 +1657,8 @@ fn work_comparison(
                 // "checked nothing"; with no check seen there is nothing to
                 // hold the candidate to, so nothing is judged.
                 if passed.is_empty() {
-                    return Err(SpecFail::Infra(format!(
-                        "oracle `{oracle}` exited 0 but showed no test on the baseline, so prova cannot tell that it checked anything and the comparison has no verdict: run it verbosely (`go test -v`, `pytest -v`) or print one TAP line per check (`ok 1 - name`) (`prova exp log <experiment> {name}`)"
+                    return Err(SpecFail::Silent(format!(
+                        "oracle `{oracle}` exited 0 but showed no passing test on the baseline, so prova cannot tell that it checked anything and the comparison has no verdict: run it verbosely (`go test -v`, `pytest -v`) or print one TAP line per check (`ok 1 - name`) (`prova exp log <experiment> {name}`)"
                     )));
                 }
                 oracle_tests = passed;
@@ -1681,6 +1681,11 @@ fn work_comparison(
                     // either arm.
                     let reason = why.replace("<experiment>", &exp);
                     return end_failed(store, &exp, comparison, &cand_name, &reason);
+                }
+                SpecFail::Silent(why) => {
+                    // No verdict; a revalidation cannot replicate its accept.
+                    let reason = why.replace("<experiment>", &exp);
+                    return end_void(store, &exp, comparison, &cand_name, &reason);
                 }
                 SpecFail::Violated(why) => why.replace("<experiment>", &exp),
             };
@@ -2563,6 +2568,9 @@ fn decisive_line(text: &str) -> Option<&str> {
 enum SpecFail {
     Violated(String),
     Infra(String),
+    /// The baseline's oracle exited 0 with no passing test (ADR 0042):
+    /// nothing can be judged, and an accept it would re-check is withdrawn.
+    Silent(String),
 }
 
 /// How often each trial reported a metric: "1x in each of 5 trials", or
