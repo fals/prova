@@ -9,8 +9,9 @@ shipped binary has passed on its own platform.
    macOS, the spec job, and the package job (the musl binary installed by
    `install.sh`, smoke-tested, and the release image).
 2. The release workflow's builds passed on the last PR that touched the
-   release path (`release.yml`, `Dockerfile.release`, `install.sh`,
-   `Cargo.lock`).
+   release path (`release.yml`, `Dockerfile.release`, `install.sh`). A
+   version bump alone does not run them: its CI already builds and tests on
+   every platform, and the tag builds the release binaries.
 3. **Release candidate accepted.** CI green is not enough: it shows only that prova's own tests pass. Build the candidate from `main` and run, on that binary:
    - the regression probes of every earlier usability round (their blocker repros, kept as large tests or corpus cases);
    - a short acceptance round: the adversarial probe agent, plus a fixture agent for each area the release changed, using the real tools (Docker fixtures for containers).
@@ -25,6 +26,12 @@ shipped binary has passed on its own platform.
 
 ## Tag
 
+Tag only after CI on the merge commit has finished. It uses the same
+scarce macOS runners as the release build, and a release job that waits
+too long for one is cancelled. If CI on `main` is still queued for a tree
+that already passed on its PR (the same `git rev-parse HEAD^{tree}`), it
+may be cancelled instead.
+
 ```sh
 git switch main && git pull
 git tag -a vX.Y.Z -m "prova X.Y.Z"
@@ -33,8 +40,8 @@ git push origin vX.Y.Z
 
 The release workflow then, in order:
 
-1. builds each target (Linux musl x86_64 and aarch64, macOS arm64 and
-   x86_64), runs `scripts/smoke.sh` on each binary on its own platform
+1. builds each target (Linux musl x86_64 and aarch64; macOS arm64 and
+   x86_64 in one job on one Apple silicon runner), runs `scripts/smoke.sh` on each binary on its own platform
    (Intel macOS through Rosetta), checks the Linux binaries are static and
    runs `install.sh` on each platform;
 2. only if all passed: checks the tag matches the version, creates the
