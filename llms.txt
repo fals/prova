@@ -11,6 +11,7 @@
 - [Skill: adopt a project](skills/prova-adopt/SKILL.md): put an existing test command under prova without editing it
 - [Skill: experiments](skills/prova-experiment/SKILL.md): any objective (time, steps, accuracy), native benchmark tools, protocol, verdicts
 - [Skill: specification first](skills/prova-spec/SKILL.md): formalize a problem (Quint by default, a typed syntax for TLA+'s logic; TLA+ or Lean when the project needs them), check it, use it as the oracle that gates experiments
+- [Skill: contract-driven review](skills/prova-review/SKILL.md): review a change against a stated contract, model it in Quint, replay counterexamples through the real code, dry-run review comments, post only on approval
 - [Language skills](skills/): prova-rust, prova-go, prova-python, prova-ts, prova-java, prova-csharp
 
 ## Understand prova
