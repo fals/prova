@@ -10,6 +10,9 @@
 // both arms to satisfy it; a candidate that violates it is rejected
 // without measurement, and can never be accepted. A baseline that violates
 // it ends the comparison without a verdict (no action is enabled).
+// An arm holds only when its oracle exited 0 and at least one of its tests
+// was seen passing (ADR 0042): a baseline oracle that shows no test does not
+// hold, so it too ends the comparison without a verdict.
 module experiment {
   type Arm = Baseline | Candidate
   type Verdict = NoVerdict | Accept | Reject | Inconclusive | Invalid

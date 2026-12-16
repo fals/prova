@@ -166,11 +166,12 @@ fn home_of(dir: &Path) -> PathBuf {
 }
 
 /// Repo for a non-speed experiment: the workload reports `steps`; the
-/// specification says the answer must be 42, and the oracle checks it.
+/// specification says the answer must be 42, and the oracle checks it and
+/// shows its check as a TAP line (ADR 0042).
 fn spec_repo(name: &str) -> PathBuf {
     spec_repo_with(
         name,
-        "test \"$(cat answer)\" = 42 || { echo \"answer $(cat answer), spec says 42\"; exit 1; }",
+        "test \"$(cat answer)\" = 42 || { echo \"answer $(cat answer), spec says 42\"; exit 1; }; echo 'ok 1 - answer is 42'",
     )
 }
 
@@ -237,13 +238,61 @@ fn deterministic_metric_under_a_specification_is_accepted() {
     // ADR 0018: the verdict says the oracle ran and held on both arms.
     let spec = r["comparison"]["result"]["specification"].as_str().unwrap();
     assert!(spec.starts_with("holds on both arms"), "{spec}");
-    // A silent oracle is judged by its exit code only, and says so.
-    assert!(spec.contains("exit code only"), "{spec}");
+    assert!(spec.contains("the same 1 test(s) passed on each"), "{spec}");
     // Its log is kept even though it passed, so the verdict can be audited.
     assert!(
         prova(&d, &["exp", "log", "e", "oracle-candidate"])
             .status
             .success()
+    );
+}
+
+/// ADR 0042: an oracle that exits 0 without showing a check cannot tell
+/// "held" from "checked nothing", so the comparison ends without a verdict,
+/// before any trial, and says how to make the oracle show its checks.
+#[test]
+fn a_silent_oracle_ends_the_comparison_without_a_verdict() {
+    let d = spec_repo_with("spec-silent", "test \"$(cat answer)\" = 42");
+    std::fs::write(d.join("steps"), "60").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let o = prova(&d, &["exp", "run", "e", "--json"]);
+    let r = json(&o);
+    assert_ne!(o.status.code(), Some(0), "{r}");
+    assert_eq!(r["comparison"]["status"], "failed", "{r}");
+    assert_eq!(r["comparison"]["verdict"], serde_json::Value::Null, "{r}");
+    assert_eq!(r["comparison"]["baseline_trials"], 0, "never measured: {r}");
+    let reason = r["comparison"]["result"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("showed no passing test")
+            && reason.contains("ok 1 - ")
+            && reason.contains("prova exp log e oracle-baseline"),
+        "{reason}"
+    );
+}
+
+/// ADR 0042: an accept whose oracle no longer shows a passing test cannot be
+/// re-checked, so its revalidation withdraws it rather than leaving it the
+/// best on the strength of an exit code.
+#[test]
+fn a_revalidation_whose_oracle_is_silent_withdraws_the_accept() {
+    let d = spec_repo_with(
+        "spec-silent-rv",
+        "test \"$(cat answer)\" = 42 && { [ -n \"$QUIET\" ] || echo 'ok 1 - answer is 42'; }",
+    );
+    std::fs::write(d.join("steps"), "60").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let r = json(&prova(&d, &["exp", "run", "e", "--json"]));
+    assert_eq!(r["comparison"]["verdict"], "accept", "{r}");
+    let v = json(&prova_env(
+        &d,
+        &["exp", "revalidate", "e", "--json"],
+        &[("QUIET", "1")],
+    ));
+    assert_eq!(v["best"], "baseline", "{v}");
+    let s = v.to_string();
+    assert!(
+        s.contains("no passing test") && s.contains("withdrawn"),
+        "{v}"
     );
 }
 
@@ -813,7 +862,7 @@ fn trials_do_not_see_prova_home() {
             "--warmup",
             "0",
             "--oracle",
-            "[ -z \"$PROVA_HOME\" ]",
+            "[ -z \"$PROVA_HOME\" ] && echo 'ok 1 - PROVA_HOME is unset'",
             "--",
             "./work.sh",
         ],
@@ -973,7 +1022,7 @@ fn an_oracle_that_cannot_run_is_not_a_specification_violation() {
 fn a_candidate_whose_oracle_cannot_run_is_not_rejected() {
     let d = spec_repo_with(
         "oracle-missing-cand",
-        "[ -f broken ] && exec prova_no_such_tool_xyz; test \"$(cat answer)\" = 42",
+        "[ -f broken ] && exec prova_no_such_tool_xyz; test \"$(cat answer)\" = 42 && echo 'ok 1 - answer is 42'",
     );
     std::fs::write(d.join("steps"), "10").unwrap();
     std::fs::write(d.join("broken"), "").unwrap();
@@ -1059,7 +1108,7 @@ fn status_leads_with_the_best_after_a_later_reject() {
 fn exp_new_warns_about_oracle_files_that_are_not_frozen() {
     let d = spec_repo_with(
         "oracle-unfrozen",
-        "test -f work.sh && test \"$(cat answer)\" = 42",
+        "test -f work.sh && test \"$(cat answer)\" = 42 && echo 'ok 1 - answer is 42'",
     );
     let o = prova(
         &d,
@@ -1100,7 +1149,7 @@ fn exp_protocol_can_remove_a_specification_file() {
 fn a_rejection_skips_generic_trailers_in_the_oracle_log() {
     let d = spec_repo_with(
         "oracle-trailer",
-        "test \"$(cat answer)\" = 42 || { echo \"answer $(cat answer), spec says 42\"; echo 'exit status 1'; exit 1; }",
+        "test \"$(cat answer)\" = 42 || { echo \"answer $(cat answer), spec says 42\"; echo 'exit status 1'; exit 1; }; echo 'ok 1 - answer is 42'",
     );
     std::fs::write(d.join("steps"), "10").unwrap();
     std::fs::write(d.join("answer"), "41").unwrap();
@@ -1278,7 +1327,7 @@ fn unmeasured_experiments_do_not_count_as_other_experiments() {
 fn an_oracle_out_of_room_is_not_a_specification_violation() {
     let d = spec_repo_with(
         "oracle-quota",
-        "[ -f broken ] && { echo 'error: failed to write target/deps/x.rmeta: Disk quota exceeded (os error 122)'; exit 101; }; test \"$(cat answer)\" = 42",
+        "[ -f broken ] && { echo 'error: failed to write target/deps/x.rmeta: Disk quota exceeded (os error 122)'; exit 101; }; test \"$(cat answer)\" = 42 && echo 'ok 1 - answer is 42'",
     );
     std::fs::write(d.join("steps"), "10").unwrap();
     std::fs::write(d.join("broken"), "").unwrap();
@@ -1298,7 +1347,10 @@ fn an_oracle_out_of_room_is_not_a_specification_violation() {
 /// said keep it.
 #[test]
 fn an_implausibly_large_win_is_warned_about_on_its_own_line() {
-    let d = spec_repo_with("huge", "test \"$(cat answer)\" = 42");
+    let d = spec_repo_with(
+        "huge",
+        "test \"$(cat answer)\" = 42 && echo 'ok 1 - answer is 42'",
+    );
     std::fs::write(d.join("steps"), "0.05").unwrap();
     assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
     let o = prova(&d, &["exp", "run", "e"]);

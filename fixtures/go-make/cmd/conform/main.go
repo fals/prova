@@ -31,4 +31,7 @@ func main() {
 		os.Exit(2)
 	}
 	fmt.Printf("conform: %d answers match the specification\n", checked)
+	// One TAP line for the whole check, so prova sees that the oracle
+	// checked something (ADR 0042), not only that it exited 0.
+	fmt.Printf("ok 1 - CountPrimes matches the specification for %d answers\n", checked)
 }

@@ -136,8 +136,11 @@ test). prova reads the oracle's output: a test that
 passed in the baseline's oracle must pass in the candidate's, or the
 candidate is rejected (a candidate can add code, such as its own `TestMain`
 or `conftest.py`, that makes the oracle exit 0 without checking anything).
-An oracle that prints no test is judged by its exit code only, and the
-verdict says so: `holds on both arms by exit code only`.
+An oracle that prints no test cannot be told apart from one that checked
+nothing, so it does not hold: the comparison ends without a verdict, before
+any trial. A proof build or a custom driver prints one TAP line per check
+(`ok 1 - CountPrimes matches the reference for n < 3000`), or one for the
+whole check.
 
 **Keep the candidate's code out of the oracle's process.** Code under test
 that runs in the same process as the checks can rewrite them (patch the test

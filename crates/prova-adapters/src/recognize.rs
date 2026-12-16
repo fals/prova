@@ -5996,6 +5996,18 @@ mod passed_tests_tests {
         assert!(super::passed_tests("ok  \texample.com/calc\t0.02s\n").is_empty());
     }
 
+    /// ADR 0042: TAP lines count as an oracle's checks without a version or
+    /// plan line; skipped or numberless lines are not passes.
+    #[test]
+    fn tap_passes_count_and_skips_do_not() {
+        assert_eq!(
+            super::passed_tests("ok 1 - answer is 42\n"),
+            vec!["answer is 42".to_owned()]
+        );
+        assert!(super::passed_tests("ok 1 - answer is 42 # SKIP no data\n").is_empty());
+        assert!(super::passed_tests("ok 1\n").is_empty());
+    }
+
     /// Round 9: nextest runs tests in parallel; a batch's end event counted
     /// an ignored test that had its own `ignored` event, and the test still
     /// running (which then passed) was recorded as skipped.
