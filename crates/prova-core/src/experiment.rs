@@ -1653,6 +1653,14 @@ fn work_comparison(
             let out = std::fs::read_to_string(logs.join(format!("{name}.log"))).unwrap_or_default();
             let passed = tests(&out);
             if *arm == Arm::Baseline {
+                // ADR 0042: an exit code alone cannot tell "held" from
+                // "checked nothing"; with no check seen there is nothing to
+                // hold the candidate to, so nothing is judged.
+                if passed.is_empty() {
+                    return Err(SpecFail::Infra(format!(
+                        "oracle `{oracle}` exited 0 but showed no test on the baseline, so prova cannot tell that it checked anything and the comparison has no verdict: run it verbosely (`go test -v`, `pytest -v`) or print one TAP line per check (`ok 1 - name`) (`prova exp log <experiment> {name}`)"
+                    )));
+                }
                 oracle_tests = passed;
                 return Ok(());
             }
@@ -2044,16 +2052,10 @@ fn work_comparison(
         // Say that the specification was checked, not only when it failed
         // (ADR 0018): both arms satisfied it before any trial ran.
         if let Some(oracle) = &p.oracle {
-            result["specification"] = serde_json::json!(if oracle_tests.is_empty() {
-                format!(
-                    "holds on both arms by exit code only (oracle `{oracle}` showed no individual test; make it verbose so skipped checks are caught)"
-                )
-            } else {
-                format!(
-                    "holds on both arms (oracle `{oracle}`: the same {} test(s) passed on each)",
-                    oracle_tests.len()
-                )
-            });
+            result["specification"] = serde_json::json!(format!(
+                "holds on both arms (oracle `{oracle}`: the same {} test(s) passed on each)",
+                oracle_tests.len()
+            ));
         } else if !p.specs.is_empty() {
             result["specification"] =
                 serde_json::json!("specification files unchanged on both arms (no oracle)");

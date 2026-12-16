@@ -324,7 +324,7 @@ stateDiagram-v2
   current best; with `--against baseline` the best stays.
 
 A verdict says what it rests on: `caveat:` lines, and `specification:
-holds ...` (the same tests passed on each arm, or by exit code only).
+holds ...` (the same tests passed on each arm).
 `prova exp export <exp>` prints the evidence behind it (`prova.exp-export.v1`,
 `schemas/exp-export.v1.json`): every comparison, trial (warmups and failed
 ones included) and sample, read-only, `partial` while a comparison runs;
@@ -374,8 +374,8 @@ by content hash in the protocol;
 `--oracle <cmd>` (model checker plus trace conformance, property tests, a
 proof build) runs once in each variant before any trial. Every test that
 passed in the baseline's oracle must pass in the candidate's; an oracle that
-shows no individual test holds by its exit code only, and the verdict says
-so. Only implementations that satisfy the specification are measured; a
+shows no individual test does not hold, and the comparison ends without a
+verdict (ADR 0042). Only implementations that satisfy the specification are measured; a
 violator can never be accepted. The gate is part of the experiment lifecycle spec
 (`spec/experiment.qnt`). The `prova-spec` skill teaches writing the
 specification, checking it, and turning it into an oracle.

@@ -21,7 +21,8 @@ time (the count grows by one exactly at primes, never decreases, excludes
 `n` itself, known values). `spec/oracle.sh` is the oracle: `lake build`
 (the theorems hold), then `lake exe reference 3000` prints the specified
 answer for every n below 3000 and `go run ./cmd/conform` compares
-`CountPrimes` with each.
+`CountPrimes` with each and prints a TAP line (`ok 1 - ...`), so prova sees
+that the oracle checked something.
 
     prova exp new primes --hypothesis "the sieve counts primes faster, same results" \
       --spec spec/Primes.lean --oracle "sh spec/oracle.sh" \

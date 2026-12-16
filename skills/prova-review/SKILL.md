@@ -224,7 +224,8 @@ nothing about rows the manifest excludes.
 A performance experiment cited in the change is evidence about its metric
 only. It is correctness evidence only when its oracle ran named checks on
 both arms (`specification: holds on both arms (oracle ...: the same N
-test(s) passed on each)`); `by exit code only` is not.
+test(s) passed on each)`). An oracle that shows no test gets no verdict
+(ADR 0042); an older run's `by exit code only` is not evidence.
 
 ## 7. Report
 

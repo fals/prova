@@ -46,6 +46,7 @@ for each trace:
         apply s["mbt::actionTaken"] to impl with the values in mbt::nondetPicks
         compare impl's observable state with s; on mismatch print
             trace, step, action, spec state, implementation state; fail
+    print one TAP line for the trace: "ok N - trace" or "not ok N - ..."
 exit non-zero if any trace diverged
 ```
 
@@ -74,8 +75,9 @@ def pick(state, name):
     return val(p["value"]) if p["tag"] == "Some" else None
 
 failed = 0
-for path in sorted(glob.glob(sys.argv[1] + "/*.itf.json")):
+for n, path in enumerate(sorted(glob.glob(sys.argv[1] + "/*.itf.json")), 1):
     impl = Ipam({1, 2, 3})
+    diverged = False
     for i, s in enumerate(json.load(open(path))["states"]):
         action, pod = s["mbt::actionTaken"], pick(s, "pod")
         if action == "add":
@@ -84,13 +86,16 @@ for path in sorted(glob.glob(sys.argv[1] + "/*.itf.json")):
         elif action == "del":
             impl.delete(pod)
         want = val(s["assigned"])
-        ok = set(impl.assigned) == set(want) \
+        same = set(impl.assigned) == set(want) \
             and len(set(impl.assigned.values())) == len(impl.assigned) \
             and set(impl.assigned.values()) <= {1, 2, 3}
-        if not ok:
-            print(f"{path} step {i} {action}({pod}): spec {want}, implementation {impl.assigned}")
+        if not same:
+            print(f"not ok {n} - {path} step {i} {action}({pod}): spec {want}, implementation {impl.assigned}")
             failed += 1
+            diverged = True
             break
+    if not diverged:
+        print(f"ok {n} - {path}")   # TAP: prova sees each trace as a check (ADR 0042)
 sys.exit(1 if failed else 0)
 ```
 

@@ -336,7 +336,9 @@ prova exp new route --hypothesis "A* expands fewer nodes than BFS, same paths" \
   shows it too.
 - The oracle runs once per arm before any trial. A violating candidate is
   rejected without being measured; a violating baseline fails the
-  comparison.
+  comparison. So does a baseline oracle that exits 0 but shows no test:
+  run it verbosely (`go test -v`, `pytest -v`) or have it print a TAP line
+  per check (`ok 1 - name`).
 - Accuracy works the same way: `--spec data/eval.csv` freezes the dataset,
   the workload prints `{"metric": "accuracy", ...}`, `--better higher`.
 
