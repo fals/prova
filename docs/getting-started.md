@@ -281,7 +281,9 @@ best. To go back after one that turned out wrong:
 ## Specification first
 
 For algorithms and protocols, state what a correct answer is before writing
-code, check that statement, and let it judge (skill `prova-spec`).
+code, check that statement, and let it judge (skill `prova-spec`). To review
+someone else's change the same way, against a stated contract with
+replayed counterexamples, use skill `prova-review`.
 
 Why: an agent that writes the code, the tests and the success criterion in
 one go can always declare success, and a faster wrong answer looks like a

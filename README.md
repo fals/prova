@@ -148,7 +148,7 @@ prova exp ...                     any "is it better?" claim, gated by the spec
 - **MCP:** `claude mcp add prova -- prova mcp` (tools `run_start`, `run_wait`,
   `run_status`, `run_cancel`, `test_history`). The CLI is the primary
   interface: it is cheaper in context and works in every harness.
-- **Skills:** `prova-adopt`, `prova-test`, `prova-experiment`, `prova-spec`, plus `prova-rust`,
+- **Skills:** `prova-adopt`, `prova-test`, `prova-experiment`, `prova-spec`, `prova-review`, plus `prova-rust`,
   `prova-go`, `prova-python`, `prova-ts`, `prova-java`, `prova-csharp` in [`skills/`](skills/).
 - **Machine-readable docs:** [`llms.txt`](llms.txt) and the
   [contracts](docs/architecture.md#contracts-for-agents).

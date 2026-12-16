@@ -35,6 +35,7 @@ fn init_installs_skills_and_is_idempotent() {
         "prova-adopt",
         "prova-test",
         "prova-experiment",
+        "prova-review",
         "prova-rust",
     ] {
         assert!(
@@ -46,6 +47,10 @@ fn init_installs_skills_and_is_idempotent() {
             "{s}"
         );
     }
+    assert!(
+        d.join(".agents/skills/prova-review/references/comments.md")
+            .exists()
+    );
     assert!(
         d.join(".agents/skills/prova-rust/references/pitfalls.md")
             .exists()

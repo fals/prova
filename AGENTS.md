@@ -33,7 +33,7 @@ crates/
   prova-adapters/   framework adapters and output recognizers
   prova-cli/        the `prova` binary, including `prova mcp`
 spec/             Quint specs: run.qnt, experiment.qnt
-skills/           Agent Skills shipped with the binary (prova-test, prova-adopt, prova-experiment, prova-spec, prova-rust, ...)
+skills/           Agent Skills shipped with the binary (prova-test, prova-adopt, prova-experiment, prova-spec, prova-review, prova-rust, ...)
 fixtures/         sample projects per language, used by integration and large tests
 docs/adr/         decisions
 docs/research/    sourced research

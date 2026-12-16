@@ -53,6 +53,21 @@ pub const FILES: &[(&str, &str, &str)] = &[
         include_str!("../../../skills/prova-spec/examples/shortest.qnt"),
     ),
     (
+        "prova-review",
+        "SKILL.md",
+        include_str!("../../../skills/prova-review/SKILL.md"),
+    ),
+    (
+        "prova-review",
+        "references/comments.md",
+        include_str!("../../../skills/prova-review/references/comments.md"),
+    ),
+    (
+        "prova-review",
+        "examples/migration.qnt",
+        include_str!("../../../skills/prova-review/examples/migration.qnt"),
+    ),
+    (
         "prova-rust",
         "SKILL.md",
         include_str!("../../../skills/prova-rust/SKILL.md"),
@@ -95,6 +110,7 @@ pub const WORKFLOW: &[&str] = &[
     "prova-test",
     "prova-experiment",
     "prova-spec",
+    "prova-review",
 ];
 
 pub const AGENTS_SECTION: &str = "<!-- prova:begin -->
@@ -111,6 +127,9 @@ Do not run test commands directly or wrap them in timeouts.
   frozen protocol and a verdict. Skill: `prova-experiment`.
 - Algorithms and protocols: write the specification first, check it, then
   implement and judge with it as the oracle. Skill: `prova-spec`.
+- Reviewing a change to a protocol or state machine: state the contract, model
+  the change, replay counterexamples through the real code, dry-run comments
+  and post only on approval. Skill: `prova-review`.
 - The exit code is the verdict: a run passes when the command exits 0 and
   fails on any other exit. Keep the runner's exit intact in scripts (a pipe
   without `pipefail`, `|| true`, make's `-` and `; exit 0` turn a failure
