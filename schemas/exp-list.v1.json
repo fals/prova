@@ -54,6 +54,13 @@
           "description": "`running`, `decided`, `cancelled` or `failed`.",
           "type": "string"
         },
+        "unit": {
+          "description": "The primary metric's unit, as the workload reported it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "verdict": {
           "type": [
             "string",

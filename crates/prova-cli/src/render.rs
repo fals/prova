@@ -1311,7 +1311,6 @@ fn shorten(s: &str, max: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// `exp list`: each experiment with its latest comparison.
 /// `, N failed` when scored trials failed: the trial counts include them,
 /// the metric table leaves them out (#153).
 fn failed_note(failed: u32) -> String {
@@ -1339,7 +1338,8 @@ fn outliers_line(
             .collect();
         let what = match (n, trials.len()) {
             (0, _) => "none".to_owned(),
-            (n, t) if t != n => n.to_string(),
+            // A result stored before trials were recorded: the count.
+            (n, t) if t != n => format!("{n} flagged"),
             (1, _) => format!("trial {}", trials[0]),
             _ => format!("trials {}", trials.join(", ")),
         };
@@ -1355,6 +1355,7 @@ fn outliers_line(
     })
 }
 
+/// `exp list`: each experiment with its latest comparison.
 pub fn exp_list(rows: &[prova_core::exp_view::ListRow], filtered: bool) {
     for e in rows {
         let latest = match &e.latest {
@@ -1369,7 +1370,7 @@ pub fn exp_list(rows: &[prova_core::exp_view::ListRow], filtered: bool) {
                     (None, Some(d)) => format!(
                         "{}{} from 0",
                         if d > 0.0 { "+" } else { "" },
-                        prova_core::exp_view::human(d, None)
+                        prova_core::exp_view::human(d, l.unit.as_deref())
                     ),
                     (None, None) => "-".to_owned(),
                 };
