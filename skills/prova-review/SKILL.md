@@ -11,7 +11,10 @@ not a finding. This skill turns a diff into findings of that kind, with the
 `prova-spec` method (specification as oracle) and prova runs as evidence.
 
 Bounded model checking and counterexamples find bugs; they do not prove the
-change correct. Say so in the report.
+change correct. A small model is valid only for the surface it covers, and
+a model and implementation tests that pass separately are not conformance:
+their fixtures can share the model's blind spots. So every review states
+what was covered, how, and what was not. Say so in the report.
 
 Defaults, unless the human says otherwise:
 
@@ -70,7 +73,36 @@ Show it to the human before going further when any property or assumption is
 your guess rather than the code's, the docs' or the PR's. A wrong contract
 produces confident, wrong findings; this is where that is cheap to fix.
 
-## 3. Freeze the oracle: a small model of the change
+## 3. Coverage manifest: what the model must cover
+
+Before modelling, write the rows: the **real surface** of the component the
+diff touches, from the code, not from the model: every public action (exported
+function, handler, command), every event and writer kind (who else changes
+the same state: sweepers, watchers, retries, other replicas), identity rules
+(what makes two objects the same; can one be recreated), initialization
+paths (empty start, state loaded at startup), failure and rollback paths,
+lifecycle cleanup.
+
+Fill each row's status while you model (step 4); every row has exactly
+one before step 5 starts:
+
+- **modelled:** the Quint action or scenario that represents it;
+- **excluded:** with the reason, agreed with the human when it is a judgment
+  call;
+- **gap:** neither yet.
+
+A gap fails visibly: the report's headline gives the counts (`coverage: 4
+modelled, 1 excluded, 3 gaps`), lists each gap, claims no property that
+touches it, and the review cannot conclude "no blocking issues" or approve
+while any gap remains; findings on covered rows are still reported. Then apply the **mutation families** to
+every modelled row: stale and duplicate events, out-of-order versions,
+unrelated writers, recreated identities, an outcome applied twice, skipped or
+pre-populated initialization, retry exhaustion, cleanup after partial
+failure. Each family becomes a negative control (step 4) or an exclusion
+with its reason. Format and the worked example's manifest:
+[references/coverage.md](references/coverage.md).
+
+## 4. Freeze the oracle: a small model of the change
 
 Write a small Quint model of the **change as written** (skill `prova-spec`
 for the language and the checker), checked against the contract's
@@ -79,14 +111,22 @@ Worked example: [examples/snat.qnt](examples/snat.qnt), a NAT gateway
 change that keeps each flow's source port as its public port without
 checking that another flow already holds it.
 
-Each model has three kinds of scenario (`run ...Test`):
+Each model has three kinds of scenario (`run ...Test`), and the manifest
+says which rows each one covers:
 
 - **Safe controls:** inputs where the change is right. They must pass. A
   model whose controls fail is wrong, and nothing it reports counts.
-- **Counterexamples:** deterministic scenarios that violate a property,
-  with the expected and actual values in comments.
+- **Counterexamples and negative controls:** deterministic scenarios that
+  violate a property, with the expected and actual values in comments; one
+  per mutation family that applies (ordering, duplication, initialization,
+  failure cleanup, identity), not only the obvious breach.
 - **Random exploration:** `quint run --invariant <property>` over small
   constants, for the cases nobody listed.
+
+State invariants on the **fields each code path reads**, not only an
+aggregate: a capacity count can stay right while a reservation becomes
+invisible to the path that confirms it. One invariant per field a predicate
+or branch depends on.
 
 Freeze the model once the controls pass: never weaken a property so the
 change passes. If the contract was wrong, say so, fix the contract, and start
@@ -113,7 +153,7 @@ reproduce the trace (the seed depends on the backend and `--max-steps`;
 missing tool is a **tooling failure**, not a finding: fix the model or report
 the gap.
 
-## 4. Conform: replay through the real code
+## 5. Conform: replay through the real code
 
 A model violation is a hypothesis about the code. Confirm it through the
 project's **public API**, in its own test framework, with the same concrete
@@ -141,22 +181,52 @@ comparison of step 1 ran before they existed, so it stays clean.
 Deterministic reruns must give the same expected and actual values. If they
 do not, the finding is about timing: say so, and give the run ids of both.
 
-## 5. Classify the evidence
+**Replay generated traces too**, not only the hand-written counterexamples:
+generate traces from the model and drive the implementation through its
+public API, comparing every state field after every step (skill
+`prova-spec`, [conformance](../prova-spec/references/conformance.md)). A
+mismatch either way is a result:
 
-Every finding carries exactly one label:
+- the implementation does what the model says it should not: a finding;
+- the implementation reaches a state the model cannot produce: a **coverage
+  gap**. Revise the model and the manifest, then replay again. It never
+  raises confidence.
+
+Passing model tests plus passing unit tests are not this evidence; keep
+replay results apart from narrower unit or property tests.
+
+**Check the oracle ran its checks.** Run the replay verbosely (`go test
+-v`, `pytest -v`) so passes are visible. Before reading it as evidence:
+prova's summary counts are above zero, and for each expected test,
+`prova history <test>` lists the replay's run id with its result. `go test -run` with a pattern that matches nothing exits 0 (`no tests
+to run`), and prova notes `no test was observed`: that run is not evidence.
+A renamed, missing or unselected test is a tooling failure. Keep test names
+stable between base and head, or map them explicitly in the packet.
+
+## 6. Label the guarantee
+
+Every finding, and every "holds" result, carries exactly one label:
 
 | Label | Means | Example |
 |---|---|---|
-| `replayed` | the real code path, through the public API, gave the wrong answer | the two-hosts test fails on head with the concrete values |
+| `model-only` | bounded exploration of the model; no replay yet | a liveness issue that needs a real cluster |
+| `replayed` | the real code path, through the public API, gave this answer | the two-hosts test fails on head with the concrete values |
 | `injected` | the real code, with a fake at one boundary to force a failure | a fake lock whose unlock fails; a fake dataplane |
-| `model-only` | the model violates the property; no replay yet | a liveness issue that needs a real cluster |
+| `environment` | checked in the real external environment | the e2e test against a running cluster, with its run id |
 
-A blocking finding is `replayed` or `injected`, or it is explicitly labelled
-`model-only` with what a replay would need. Never present a finding only
-because it seemed plausible, and never imply live-cluster or production
-evidence you did not run.
+A blocking finding is `replayed`, `injected` or `environment`, or it is
+explicitly `model-only` with what a replay would need. Never present a
+finding only because it seemed plausible, never imply evidence you did not
+run, and never conclude "safe by inspection" from any one label: a
+`model-only` hold says nothing about the code, a `replayed` hold says
+nothing about rows the manifest excludes.
 
-## 6. Report
+A performance experiment cited in the change is evidence about its metric
+only. It is correctness evidence only when its oracle ran named checks on
+both arms (`specification: holds on both arms (oracle ...: the same N
+test(s) passed on each)`); `by exit code only` is not.
+
+## 7. Report
 
 Minimize: one finding per root cause. Several failing subtests from one
 cause are one finding; a Go parent test (`TestReview`) failing because its
@@ -167,7 +237,7 @@ Each finding:
 
 ```markdown
 ### <property> violated: <one line>
-**Evidence:** replayed (prova run 740c530d) · model counterexample `sharedIpCounterexampleTest`
+**Evidence:** replayed (prova run 5f1e2d3c) · model counterexample `samePortCounterexampleTest`
 **Where:** nat/snat.go:57 (head 1a2b3c4)
 **What happens:** 10.0.0.5:40000 and 10.0.0.6:40000 both get public port
 203.0.113.7:40000; the contract requires a port no open flow holds.
@@ -176,12 +246,18 @@ Each finding:
 **Fix direction:** keep the source port only when it is free; otherwise allocate one.
 ```
 
+Then the **abstraction boundary**, in three short lists: what the model
+shows (properties, bounds, constants), what it does not (excluded and gap
+rows of the manifest), and which real inputs and events the replay
+actually drove.
+
 Then the packet, in the head worktree under `review/`: the contract, the
-model files, the replay tests, the run ids (model, explore, replay on head,
-suite on head and base), seeds, and the comment payloads (next step). The
+coverage manifest, the model files, the replay tests and trace driver, the
+run ids (model, explore, replay on head, suite on head and base), seeds,
+and the comment payloads (next step). The
 human gets the report and the path; nothing is committed.
 
-## 7. Comments: dry run, then post only on approval
+## 8. Comments: dry run, then post only on approval
 
 Anchor each finding to a line **the diff adds or changes**, on the new side,
 at the head you reviewed. An inline comment is short: the broken property,
@@ -205,7 +281,7 @@ One discussion per finding. Report what was posted, with links.
 
 ## Report to the human
 
-The contract in a few sentences, findings (label, run ids), pre-existing and
-tooling failures apart, what was not checked, and the sentence: bounded
-exploration found these counterexamples; it is not a proof that the change is
-otherwise correct.
+The contract in a few sentences, findings (label, run ids), the gap and
+excluded rows of the coverage manifest, pre-existing and tooling failures
+apart, and the sentence: bounded exploration found these counterexamples;
+it is not a proof that the change is otherwise correct.

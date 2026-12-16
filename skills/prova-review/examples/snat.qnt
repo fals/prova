@@ -84,6 +84,17 @@ module snat {
     init.then(openFree(A, 40000)).then(openFree(B, 40002))
       .then(all { assert(onePortOneFlow), assert(owners(40000) == Set(A)), nat' = nat })
 
+  // Mutation family "recreated identity": 10.0.0.5:40000 closes, 10.0.0.6
+  // takes 40000, then 10.0.0.5:40000 opens again.
+  // Expected: the reopened flow gets a free port. Actual: 40000 again.
+  run recreatedFlowCounterexampleTest =
+    init.then(openPreserve(A)).then(close(A)).then(openPreserve(B)).then(openPreserve(A))
+      .then(all {
+        assert(not(onePortOneFlow)),
+        assert(owners(40000) == Set(A, B)),
+        nat' = nat,
+      })
+
   // Counterexample: two hosts open flows from source port 40000.
   // Expected: 203.0.113.7:40000 owned by 10.0.0.5:40000 only.
   // Actual: owned by 10.0.0.5:40000 and 10.0.0.6:40000; 10.0.0.6's replies
