@@ -529,3 +529,48 @@ fn guard_blocks_with_exit_2_as_the_hook_contract_says() {
     );
     assert_eq!(call("go build ./...").status.code(), Some(0));
 }
+
+/// #154: the hook `prova init` installs exits 0 when `prova` is not on
+/// PATH, so a guard that never runs looked installed. Init says so, on
+/// every run that leaves the hook in place. Medium: init writes files.
+#[test]
+fn init_warns_when_the_guard_hook_cannot_find_prova() {
+    let d = workspace("guard-path");
+    let bin = d.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let init = |path: &str| {
+        let o = Command::new(PROVA)
+            .arg("init")
+            .current_dir(&d)
+            .env("PROVA_HOME", home_of(&d))
+            .env("PATH", path)
+            .output()
+            .expect("run prova");
+        assert!(o.status.success(), "{}", stderr(&o));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    // Only the test's own directory: a machine with prova installed
+    // system-wide must not hide the case.
+    let path = |dir: &Path| dir.display().to_string();
+    let warning = "warning: `prova` is not on PATH here";
+
+    // Not on PATH: the warning, before `next:`, on the first run and again.
+    for _ in 0..2 {
+        let out = init(&path(&bin));
+        let at = out.find(warning).unwrap_or_else(|| panic!("{out}"));
+        assert!(out.contains("the guard hook does nothing"), "{out}");
+        assert!(out.contains(PROVA), "names this binary: {out}");
+        let next = out.find("next:").unwrap_or_else(|| panic!("{out}"));
+        assert!(at < next, "{out}");
+    }
+    // A file named prova that cannot run is not prova on PATH.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(bin.join("prova"), "").unwrap();
+    std::fs::set_permissions(bin.join("prova"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(init(&path(&bin)).contains(warning));
+    // On PATH: no warning.
+    std::fs::remove_file(bin.join("prova")).unwrap();
+    std::os::unix::fs::symlink(PROVA, bin.join("prova")).unwrap();
+    let out = init(&path(&bin));
+    assert!(!out.contains(warning), "{out}");
+}
