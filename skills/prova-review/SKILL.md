@@ -75,8 +75,9 @@ produces confident, wrong findings; this is where that is cheap to fix.
 Write a small Quint model of the **change as written** (skill `prova-spec`
 for the language and the checker), checked against the contract's
 properties as invariants. Put it in the head worktree under `review/spec/`.
-Worked example: [examples/migration.qnt](examples/migration.qnt), a socket
-restore whose lookup matches by peer IP only.
+Worked example: [examples/snat.qnt](examples/snat.qnt), a NAT gateway
+change that keeps each flow's source port as its public port without
+checking that another flow already holds it.
 
 Each model has three kinds of scenario (`run ...Test`):
 
@@ -91,8 +92,8 @@ Freeze the model once the controls pass: never weaken a property so the
 change passes. If the contract was wrong, say so, fix the contract, and start
 the model again.
 
-Also model the fix the contract asks for (in the example, `stepFixed`, a
-lookup by IP and port) and explore it: no violation shows the contract can be
+Also model the fix the contract asks for (in the example, `stepFixed`, an
+allocator that takes a free port) and explore it: no violation shows the contract can be
 met, so a violation of the change is about the change, not the property.
 
 Run the model through prova so each check has a run id (`prova run --`
@@ -100,9 +101,9 @@ needs no `prova.toml`, so nothing tracked changes):
 
 ```sh
 cd review/spec
-prova run -- quint test migration.qnt
-prova run -- quint run migration.qnt --step stepFixed --invariant ownReplacement --max-steps 10 --max-samples 1000
-prova run -- quint run migration.qnt --invariant ownReplacement --max-steps 10 --max-samples 1000
+prova run -- quint test snat.qnt
+prova run -- quint run snat.qnt --step stepFixed --invariant onePortOneFlow --max-steps 10 --max-samples 1000
+prova run -- quint run snat.qnt --invariant onePortOneFlow --max-steps 10 --max-samples 1000
 ```
 
 The last run failing with a `[violation]` line is a candidate finding. It
@@ -117,21 +118,21 @@ the gap.
 A model violation is a hypothesis about the code. Confirm it through the
 project's **public API**, in its own test framework, with the same concrete
 inputs: a test in the head worktree, named so it can be selected
-(`TestReviewSharedPeerIP`, `test_review_shared_peer_ip`).
+(`TestReviewSamePortTwoHosts`, `test_review_same_port_two_hosts`).
 
 The test asserts the contract (the right answer), so it **fails on the
 head** when the finding is real, and its failure message gives expected and
 actual values:
 
 ```text
-restore 192.168.4.10:38222: want 192.168.4.26, got 192.168.4.53
+10.0.0.5:40000 and 10.0.0.6:40000 both got 203.0.113.7:40000
 ```
 
 Add each safe control as a test too: it must pass on the head. Run only the
 review tests, through prova:
 
 ```sh
-prova run -- go test -v -run '^TestReview' ./pkg/migrate/   # counterexamples fail, controls pass
+prova run -- go test -v -run '^TestReview' ./nat/   # counterexamples fail, controls pass
 ```
 
 Their failures are the counterexamples, not regressions; the project-suite
@@ -146,7 +147,7 @@ Every finding carries exactly one label:
 
 | Label | Means | Example |
 |---|---|---|
-| `replayed` | the real code path, through the public API, gave the wrong answer | the restore test fails on head with the concrete values |
+| `replayed` | the real code path, through the public API, gave the wrong answer | the two-hosts test fails on head with the concrete values |
 | `injected` | the real code, with a fake at one boundary to force a failure | a fake lock whose unlock fails; a fake dataplane |
 | `model-only` | the model violates the property; no replay yet | a liveness issue that needs a real cluster |
 
@@ -167,12 +168,12 @@ Each finding:
 ```markdown
 ### <property> violated: <one line>
 **Evidence:** replayed (prova run 740c530d) · model counterexample `sharedIpCounterexampleTest`
-**Where:** pkg/migrate/restore.go:88 (head 1a2b3c4)
-**What happens:** restoring 192.168.4.10:38222 after 192.168.4.10:38223 was recorded
-gives 192.168.4.53; the contract requires 192.168.4.26 (its own entry).
-**Why it matters:** the socket's traffic goes to another connection's replacement.
-**Reproduce:** `prova run -- go test -v -run '^TestReviewSharedPeerIP$' ./pkg/migrate/`
-**Fix direction:** key the lookup by peer IP and port.
+**Where:** nat/snat.go:57 (head 1a2b3c4)
+**What happens:** 10.0.0.5:40000 and 10.0.0.6:40000 both get public port
+203.0.113.7:40000; the contract requires a port no open flow holds.
+**Why it matters:** replies meant for 10.0.0.6 can be delivered to 10.0.0.5.
+**Reproduce:** `prova run -- go test -v -run '^TestReviewSamePortTwoHosts$' ./nat/`
+**Fix direction:** keep the source port only when it is free; otherwise allocate one.
 ```
 
 Then the packet, in the head worktree under `review/`: the contract, the
@@ -183,7 +184,10 @@ human gets the report and the path; nothing is committed.
 ## 7. Comments: dry run, then post only on approval
 
 Anchor each finding to a line **the diff adds or changes**, on the new side,
-at the head you reviewed. Write the payloads to `review/comments.json` and
+at the head you reviewed. An inline comment is short: the broken property,
+the concrete input, expected against actual, the test that shows it and its
+prova run id, the evidence label, one line of fix direction. The full
+report stays in the packet. Write the payloads to `review/comments.json` and
 show a Markdown preview; that is the dry run, and it writes nothing remote.
 Payload shape, anchor checks and the GitHub and GitLab calls:
 [references/comments.md](references/comments.md).
