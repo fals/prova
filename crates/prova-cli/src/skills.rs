@@ -64,8 +64,8 @@ pub const FILES: &[(&str, &str, &str)] = &[
     ),
     (
         "prova-review",
-        "examples/migration.qnt",
-        include_str!("../../../skills/prova-review/examples/migration.qnt"),
+        "examples/snat.qnt",
+        include_str!("../../../skills/prova-review/examples/snat.qnt"),
     ),
     (
         "prova-rust",
