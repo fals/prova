@@ -241,6 +241,13 @@ pub struct Latest {
     pub candidate_trials: u32,
     /// Relative change of the primary metric's medians.
     pub change: Option<f64>,
+    /// Candidate median minus baseline median: the change when the
+    /// baseline's is 0 (#153).
+    pub difference: Option<f64>,
+    /// Scored trials that failed, which the trial counts include.
+    pub failed_trials: u32,
+    /// The primary metric's unit, as the workload reported it.
+    pub unit: Option<String>,
 }
 
 /// Which experiments `exp list` shows (ADR 0040 §7).
@@ -287,10 +294,18 @@ pub fn list_filtered(store: &Store, filter: &ListFilter) -> Result<Vec<ListRow>>
             Some(id) => {
                 let c = experiment::comparison_summary(store, &e, &id)?;
                 let (base, cand) = experiment::samples(store, &id, &e.protocol.metric)?;
-                let change = (!base.is_empty() && !cand.is_empty())
-                    .then(|| (stats::median(&base), stats::median(&cand)))
+                let medians = (!base.is_empty() && !cand.is_empty())
+                    .then(|| (stats::median(&base), stats::median(&cand)));
+                let change = medians
                     .filter(|(b, _)| *b != 0.0)
                     .map(|(b, c)| (c - b) / b.abs());
+                let difference = medians.map(|(b, c)| c - b);
+                let unit: Option<String> = store.conn().query_row(
+                    "SELECT MAX(unit) FROM samples WHERE comparison = ?1 AND metric = ?2",
+                    params![id, e.protocol.metric],
+                    |r| r.get(0),
+                )?;
+                let unit = unit.or_else(|| e.protocol.unit.clone());
                 Some(Latest {
                     id,
                     candidate: c.candidate,
@@ -300,6 +315,9 @@ pub fn list_filtered(store: &Store, filter: &ListFilter) -> Result<Vec<ListRow>>
                     baseline_trials: c.baseline_trials,
                     candidate_trials: c.candidate_trials,
                     change,
+                    difference,
+                    failed_trials: c.left_out.failed,
+                    unit,
                 })
             }
             None => None,

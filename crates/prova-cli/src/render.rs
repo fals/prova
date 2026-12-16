@@ -1018,11 +1018,12 @@ fn comparison_head(c: &prova_core::experiment::ComparisonReport) -> String {
         (s, _) => s.to_uppercase(),
     };
     format!(
-        "{head}  {} vs {}  ({} + {} trials, target {} per arm, max {}{} {})",
+        "{head}  {} vs {}  ({} + {} trials{}, target {} per arm, max {}{} {})",
         c.candidate,
         c.baseline,
         c.baseline_trials,
         c.candidate_trials,
+        failed_note(c.left_out.failed),
         c.target_trials,
         c.max_trials,
         if c.status == "running" {
@@ -1310,6 +1311,50 @@ fn shorten(s: &str, max: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// `, N failed` when scored trials failed: the trial counts include them,
+/// the metric table leaves them out (#153).
+fn failed_note(failed: u32) -> String {
+    if failed == 0 {
+        String::new()
+    } else {
+        format!(", {failed} failed")
+    }
+}
+
+/// The outliers of a decided comparison's primary metric, by arm, named by
+/// trial when the result recorded which (#153; older results give counts).
+fn outliers_line(
+    p: &serde_json::Value,
+    c: &prova_core::experiment::ComparisonReport,
+    experiment: &str,
+) -> Option<String> {
+    let arm = |name: &str, key: &str| {
+        let n = p[format!("outliers_{key}")].as_array().map_or(0, Vec::len);
+        let trials: Vec<String> = p[format!("outlier_trials_{key}")]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_u64().map(|t| t.to_string()))
+            .collect();
+        let what = match (n, trials.len()) {
+            (0, _) => "none".to_owned(),
+            // A result stored before trials were recorded: the count.
+            (n, t) if t != n => format!("{n} flagged"),
+            (1, _) => format!("trial {}", trials[0]),
+            _ => format!("trials {}", trials.join(", ")),
+        };
+        (n, format!("{name} {what}"))
+    };
+    let (nb, b) = arm(&c.baseline, "baseline");
+    let (nc, k) = arm(&c.candidate, "candidate");
+    (nb + nc > 0).then(|| {
+        format!(
+            "outliers flagged (kept) in {}: {b}, {k}; see prova exp trials {experiment}",
+            p["metric"].as_str().unwrap_or("")
+        )
+    })
+}
+
 /// `exp list`: each experiment with its latest comparison.
 pub fn exp_list(rows: &[prova_core::exp_view::ListRow], filtered: bool) {
     for e in rows {
@@ -1320,16 +1365,31 @@ pub fn exp_list(rows: &[prova_core::exp_view::ListRow], filtered: bool) {
                     ("decided", Some(v)) => v.to_uppercase(),
                     (s, _) => s.to_uppercase(),
                 };
+                let change = match (l.change, l.difference) {
+                    (Some(c), _) => pct(c),
+                    (None, Some(d)) => format!(
+                        "{}{} from 0",
+                        if d > 0.0 { "+" } else { "" },
+                        prova_core::exp_view::human(d, l.unit.as_deref())
+                    ),
+                    (None, None) => "-".to_owned(),
+                };
+                // Only a decided comparison has a test behind its change.
+                let descriptive = match l.status.as_str() {
+                    "decided" => "",
+                    "running" => " so far (descriptive)",
+                    _ => " (descriptive, no verdict)",
+                };
                 format!(
                     // Named as what it is: the verdict gives the test's
                     // estimate, which can differ (RC 0.3.8 candidate 3).
-                    "{state} {} vs {} ({} + {} trials), {} median change {}",
+                    "{state} {} vs {} ({} + {} trials{}), {} median change {change}{descriptive}",
                     l.candidate,
                     l.baseline,
                     l.baseline_trials,
                     l.candidate_trials,
+                    failed_note(l.failed_trials),
                     e.metric,
-                    l.change.map_or("-".to_owned(), pct)
                 )
             }
         };
@@ -1612,16 +1672,8 @@ pub fn experiment_with_next(
                         "; replication of comparison {id}: its p stands in for that one, no comparison added"
                     )),
                 );
-                let outl = p["outliers_baseline"].as_array().map_or(0, Vec::len)
-                    + p["outliers_candidate"].as_array().map_or(0, Vec::len);
-                if outl > 0 {
-                    println!(
-                        "outliers flagged (kept): {} {}, {} {}",
-                        c.baseline,
-                        p["outliers_baseline"].as_array().map_or(0, Vec::len),
-                        c.candidate,
-                        p["outliers_candidate"].as_array().map_or(0, Vec::len)
-                    );
+                if let Some(line) = outliers_line(p, c, &r.experiment) {
+                    println!("{line}");
                 }
             }
         }

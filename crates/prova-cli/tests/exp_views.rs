@@ -328,6 +328,10 @@ fn a_decided_comparison_shows_every_metric_its_trials_and_its_verdict() {
     ] {
         assert!(line.contains(want), "{want:?}: {out}");
     }
+    // Decided, nothing failed: no mark (#153).
+    for not in ["descriptive", "failed"] {
+        assert!(!line.contains(not), "{not:?}: {out}");
+    }
     let l = json(&prova(&d, &["exp", "list", "--json"]));
     assert_eq!(l[0]["experiment"], "e", "{l}");
     assert_eq!(l[0]["best"], "c1", "{l}");
@@ -384,6 +388,11 @@ fn a_comparison_without_a_verdict_shows_medians_and_no_test() {
     assert!(wall["test"].is_null(), "no test before the verdict: {s}");
     let out = text(&prova(&d, &["exp", "status", "e"]));
     assert!(out.contains("descriptive"), "{out}");
+    let l = text(&prova(&d, &["exp", "list"]));
+    assert!(
+        l.contains("median change") && l.contains("so far (descriptive)"),
+        "#153: {l}"
+    );
     assert!(!row(&out, "wall_ms").contains("p="), "no p: {out}");
     // Only a test judges a direction (RC 0.3.8 candidate 4).
     for word in ["better", "worse"] {
@@ -417,6 +426,7 @@ fn a_comparison_without_a_verdict_shows_medians_and_no_test() {
     assert!(row(&out, "transfer_bytes").contains("14.80 GB"), "{out}");
     let l = text(&prova(&d, &["exp", "list"]));
     assert!(l.contains("CANCELLED"), "{l}");
+    assert!(l.contains("(descriptive, no verdict)"), "#153: {l}");
 }
 
 /// Review of #151: a primary metric whose baseline median is 0 has no
@@ -459,6 +469,9 @@ fn a_zero_baseline_primary_is_not_accepted_and_stops_at_its_trials() {
     let m = &s["comparison"]["metrics"][0];
     assert_eq!(m["metric"], "allocs", "{s}");
     assert_eq!(m["n_candidate"], 5, "not extended to the maximum: {s}");
+    // #153: `exp list` gave `-` for a change from 0.
+    let l = text(&prova(&d, &["exp", "list"]));
+    assert!(l.contains("allocs median change +3 from 0"), "{l}");
 }
 
 /// RC 0.3.8 candidate 3: a candidate whose workload stopped reporting a
@@ -948,4 +961,139 @@ fn a_metric_that_is_not_a_cost_must_say_which_way_is_better() {
         ],
     );
     assert!(o.status.success(), "{}", text(&o));
+}
+
+/// #153: a failed comparison's header counted its failed trial and the
+/// table did not (`(1 + 2 trials)` beside n=1), and `exp list` gave its
+/// change with no mark that it is descriptive.
+#[test]
+fn a_failed_comparison_names_its_failed_trials_and_its_change_is_descriptive() {
+    let d = repo("failedviews", "0.01");
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--trials",
+            "5",
+            "--warmup",
+            "0",
+            "--change",
+            "**",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    // The candidate's first trial passes, so both arms have a sample and
+    // the list has a change to show; its second fails the comparison.
+    let gate = format!("{}", d.display());
+    std::fs::write(
+        d.join("work.sh"),
+        format!("#!/bin/sh\necho x >> '{gate}.cand'\n[ $(wc -l < '{gate}.cand') -gt 1 ] && exit 3\nexit 0\n"),
+    )
+    .unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let r = json(&prova(&d, &["exp", "run", "e", "--json"]));
+    assert_eq!(r["comparison"]["status"], "failed", "{r}");
+    let failed = r["comparison"]["left_out"]["failed"].as_u64().unwrap();
+    assert_eq!(failed, 1, "{r}");
+    let out = text(&prova(&d, &["exp", "status", "e"]));
+    let head = out
+        .lines()
+        .find(|l| l.starts_with("experiment e  FAILED"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(head.contains(&format!("{failed} failed")), "{out}");
+    let l = text(&prova(&d, &["exp", "list"]));
+    let line = l.lines().find(|l| l.starts_with("e ")).unwrap();
+    assert!(line.contains(&format!("{failed} failed")), "{l}");
+    assert!(
+        line.contains("median change") && line.contains("(descriptive, no verdict)"),
+        "{l}"
+    );
+}
+
+/// #153: an outlier line named neither the metric nor the trial.
+#[test]
+fn an_outlier_names_its_metric_and_trial() {
+    let d = repo("outlier", "0.01");
+    let gate = format!("{}", d.display());
+    std::fs::write(
+        d.join("work.sh"),
+        format!(
+            "#!/bin/sh\necho x >> '{gate}.count'\n\
+             if [ $(wc -l < '{gate}.count') -eq 4 ]; then v=900; else v=$(cat allocs); fi\n\
+             echo \"{{\\\"metric\\\":\\\"ops\\\",\\\"value\\\":$v}}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(d.join("allocs"), "100").unwrap();
+    sh(&d, "git -c user.email=t@t -c user.name=t commit -qam ops");
+    let _ = std::fs::remove_file(format!("{gate}.count"));
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "ops",
+            "--better",
+            "lower",
+            "--trials",
+            "6",
+            "--warmup",
+            "0",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    std::fs::write(d.join("allocs"), "101").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let _ = prova(&d, &["exp", "run", "e"]);
+    let trials = json(&prova(&d, &["exp", "trials", "e", "--json"]));
+    let seq = trials
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| {
+            t["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["value"] == 900.0)
+        })
+        .unwrap_or_else(|| panic!("{trials}"))["seq"]
+        .as_u64()
+        .unwrap();
+    let out = text(&prova(&d, &["exp", "status", "e"]));
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("outliers flagged"))
+        .unwrap_or_else(|| panic!("{out}"));
+    // Named on its own arm, and the other arm has none.
+    let arm = trials
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["seq"].as_u64() == Some(seq))
+        .unwrap()["arm"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (named, other) = if arm == "baseline" {
+        (format!("baseline trial {seq}, c1 none;"), "")
+    } else {
+        (format!("c1 trial {seq};"), "baseline none,")
+    };
+    assert!(line.contains("in ops: "), "{out}");
+    assert!(line.contains(&named), "{named}: {out}");
+    assert!(line.contains(other), "{other}: {out}");
+    assert!(line.contains("prova exp trials e"), "{out}");
 }
