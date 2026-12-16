@@ -73,6 +73,11 @@ Show it to the human before going further when any property or assumption is
 your guess rather than the code's, the docs' or the PR's. A wrong contract
 produces confident, wrong findings; this is where that is cheap to fix.
 
+**No human to ask** (a delegated or unattended review): go on, but mark each
+guessed property, assumption and judgment-call exclusion `unconfirmed`, list
+them first in the report, and turn a guess that decides a finding or an
+exclusion into a gap rather than settling it yourself.
+
 ## 3. Coverage manifest: what the model must cover
 
 Before modelling, write the rows: the **real surface** of the component the
@@ -136,8 +141,18 @@ Also model the fix the contract asks for (in the example, `stepFixed`, an
 allocator that takes a free port) and explore it: no violation shows the contract can be
 met, so a violation of the change is about the change, not the property.
 
+Explore the **base** too (the code before the change, as its own step
+action). A property the base already violates is a pre-existing bug, not a
+finding of this change, and it will also break the fix's exploration: track
+that property in its own invariant, report it as pre-existing, and judge the
+change and the fix on the rest. Moving it to its own invariant is not
+weakening it; dropping it would be.
+
 Run the model through prova so each check has a run id (`prova run --`
-needs no `prova.toml`, so nothing tracked changes):
+needs no `prova.toml`, so nothing tracked changes). A `quint run` shows no
+individual test, so prova judges it by its exit code and notes `no test was
+observed`; that is expected here. The run id records the check, and its
+result is `model-only` evidence (step 6):
 
 ```sh
 cd review/spec
@@ -192,6 +207,22 @@ mismatch either way is a result:
   gap**. Revise the model and the manifest, then replay again. It never
   raises confidence.
 
+Practicalities:
+
+- Generate traces through prova too (`prova run -- quint run ... --mbt
+  --out-itf 'review/traces/t_{seq}.itf.json'`), so the seed and the run id
+  are in the packet.
+- Pass the trace directory to the test by an environment variable
+  (`REVIEW_TRACES=review/traces prova run -- go test -v -run
+  '^TestReviewReplay$' ./pkg/`), one subtest per trace, so `prova history`
+  lists each.
+- `mbt::actionTaken` is the name of the innermost action that fired
+  (`renewFixed`, not `step`): the driver maps every action of every step
+  variant, and fails on a name it does not know.
+- **Give the driver a negative control:** replay the fix model's traces
+  against the head code. They must diverge exactly where the fix behaves
+  differently; a driver that matches them too checks nothing.
+
 Passing model tests plus passing unit tests are not this evidence; keep
 replay results apart from narrower unit or property tests.
 
@@ -201,7 +232,10 @@ prova's summary counts are above zero, and for each expected test,
 `prova history <test>` lists the replay's run id with its result. `go test -run` with a pattern that matches nothing exits 0 (`no tests
 to run`), and prova notes `no test was observed`: that run is not evidence.
 A renamed, missing or unselected test is a tooling failure. Keep test names
-stable between base and head, or map them explicitly in the packet.
+stable between base and head, or map them explicitly in the packet. A test
+that calls what the change adds does not compile on the base: put checks
+meant for both (pre-existing bugs) in their own file, and copy only that
+file to the base worktree.
 
 ## 6. Label the guarantee
 
@@ -265,7 +299,7 @@ at the head you reviewed. An inline comment is short: the broken property,
 the concrete input, expected against actual, the test that shows it and its
 prova run id, the evidence label, one line of fix direction. The full
 report stays in the packet. Write the payloads to `review/comments.json` and
-show a Markdown preview; that is the dry run, and it writes nothing remote.
+the Markdown preview to `review/comments-preview.md`, and show the preview; that is the dry run, and it writes nothing remote.
 Payload shape, anchor checks and the GitHub and GitLab calls:
 [references/comments.md](references/comments.md).
 
