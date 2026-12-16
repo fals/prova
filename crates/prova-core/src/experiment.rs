@@ -355,6 +355,12 @@ pub struct MetricResult {
     pub confidence: f64,
     pub outliers_baseline: Vec<usize>,
     pub outliers_candidate: Vec<usize>,
+    /// The trial numbers (`exp trials`) of the outliers, per arm: set by
+    /// `evaluate`, which knows which trial gave each sample (#153).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outlier_trials_baseline: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outlier_trials_candidate: Vec<u32>,
 }
 
 pub fn measure(
@@ -398,7 +404,34 @@ pub fn measure(
         confidence: hl.confidence,
         outliers_baseline: stats::tukey_outliers(base),
         outliers_candidate: stats::tukey_outliers(cand),
+        outlier_trials_baseline: Vec::new(),
+        outlier_trials_candidate: Vec::new(),
     }
+}
+
+/// `measure` on a comparison's stored samples, with each outlier named by
+/// its trial number.
+fn measure_trials(
+    store: &Store,
+    comparison: &str,
+    metric: &str,
+    better: Better,
+    alpha: f64,
+    p_adjusted: Option<f64>,
+) -> Result<MetricResult> {
+    let (base, cand) = samples_by_trial(store, comparison, metric)?;
+    let values = |v: &[(u32, f64)]| v.iter().map(|(_, x)| *x).collect::<Vec<_>>();
+    let mut r = measure(
+        metric,
+        better,
+        &values(&base),
+        &values(&cand),
+        alpha,
+        p_adjusted,
+    );
+    r.outlier_trials_baseline = r.outliers_baseline.iter().map(|i| base[*i].0).collect();
+    r.outlier_trials_candidate = r.outliers_candidate.iter().map(|i| cand[*i].0).collect();
+    Ok(r)
 }
 
 /// Decision rule (ADR 0007), given the primary result and guardrails.
@@ -2633,20 +2666,37 @@ pub(crate) fn samples(
     comparison: &str,
     metric: &str,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (base, cand) = samples_by_trial(store, comparison, metric)?;
+    let values = |v: Vec<(u32, f64)>| v.into_iter().map(|(_, x)| x).collect();
+    Ok((values(base), values(cand)))
+}
+
+/// Each arm's scored samples of `metric` with the trial that gave them, in
+/// trial order.
+#[allow(clippy::type_complexity)]
+fn samples_by_trial(
+    store: &Store,
+    comparison: &str,
+    metric: &str,
+) -> Result<(Vec<(u32, f64)>, Vec<(u32, f64)>)> {
     let mut stmt = store.conn().prepare(
-        "SELECT t.arm, s.value FROM samples s JOIN trials t ON t.comparison = s.comparison AND t.seq = s.seq
+        "SELECT t.arm, t.seq, s.value FROM samples s JOIN trials t ON t.comparison = s.comparison AND t.seq = s.seq
          WHERE s.comparison = ?1 AND s.metric = ?2 AND t.warmup = 0 AND t.state = 'complete' ORDER BY t.seq",
     )?;
     let mut base = Vec::new();
     let mut cand = Vec::new();
     for row in stmt.query_map(params![comparison, metric], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? as u32,
+            r.get::<_, f64>(2)?,
+        ))
     })? {
-        let (arm, v) = row?;
+        let (arm, seq, v) = row?;
         if arm == "baseline" {
-            base.push(v)
+            base.push((seq, v))
         } else {
-            cand.push(v)
+            cand.push((seq, v))
         }
     }
     Ok((base, cand))
@@ -2677,12 +2727,21 @@ pub fn evaluate(
     let raw = stats::mann_whitney(&base, &cand).p;
     ps.push(raw);
     let adjusted = *stats::holm(&ps).last().unwrap_or(&raw);
-    let primary = measure(&p.metric, p.better, &base, &cand, p.alpha, Some(adjusted));
+    let primary = measure_trials(
+        store,
+        comparison,
+        &p.metric,
+        p.better,
+        p.alpha,
+        Some(adjusted),
+    )?;
     let mut guards = Vec::new();
     for g in &p.guardrails {
         let (gb, gc) = samples(store, comparison, &g.metric)?;
         if gb.len() >= 2 && gc.len() >= 2 {
-            guards.push(measure(&g.metric, g.better, &gb, &gc, p.alpha, None));
+            guards.push(measure_trials(
+                store, comparison, &g.metric, g.better, p.alpha, None,
+            )?);
         }
     }
     let unit: Option<String> = store
@@ -3118,7 +3177,6 @@ pub fn comparison_report(store: &Store, e: &Experiment, id: &str) -> Result<Comp
     let mut c = comparison_summary(store, e, id)?;
     c.metrics =
         crate::exp_view::metric_rows(store, e, id, c.status == "decided", c.result.as_ref())?;
-    c.left_out = crate::exp_view::left_out(store, id)?;
     Ok(c)
 }
 
@@ -3223,7 +3281,7 @@ pub fn comparison_summary(store: &Store, e: &Experiment, id: &str) -> Result<Com
         elapsed_ms: (end - created_ms).max(0) as u64,
         result,
         metrics: Vec::new(),
-        left_out: Default::default(),
+        left_out: crate::exp_view::left_out(store, id)?,
     })
 }
 

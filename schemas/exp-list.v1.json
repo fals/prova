@@ -33,6 +33,20 @@
           ],
           "format": "double"
         },
+        "difference": {
+          "description": "Candidate median minus baseline median: the change when the\nbaseline's is 0 (#153).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "failed_trials": {
+          "description": "Scored trials that failed, which the trial counts include.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
         "id": {
           "type": "string"
         },
@@ -53,7 +67,8 @@
         "baseline",
         "status",
         "baseline_trials",
-        "candidate_trials"
+        "candidate_trials",
+        "failed_trials"
       ]
     },
     "ListRow": {

@@ -459,6 +459,9 @@ fn a_zero_baseline_primary_is_not_accepted_and_stops_at_its_trials() {
     let m = &s["comparison"]["metrics"][0];
     assert_eq!(m["metric"], "allocs", "{s}");
     assert_eq!(m["n_candidate"], 5, "not extended to the maximum: {s}");
+    // #153: `exp list` gave `-` for a change from 0.
+    let l = text(&prova(&d, &["exp", "list"]));
+    assert!(l.contains("allocs median change +3 from 0"), "{l}");
 }
 
 /// RC 0.3.8 candidate 3: a candidate whose workload stopped reporting a
@@ -948,4 +951,116 @@ fn a_metric_that_is_not_a_cost_must_say_which_way_is_better() {
         ],
     );
     assert!(o.status.success(), "{}", text(&o));
+}
+
+/// #153: a failed comparison's header counted its failed trial and the
+/// table did not (`(1 + 2 trials)` beside n=1), and `exp list` gave its
+/// change with no mark that it is descriptive.
+#[test]
+fn a_failed_comparison_names_its_failed_trials_and_its_change_is_descriptive() {
+    let d = repo("failedviews", "0.01");
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--trials",
+            "5",
+            "--warmup",
+            "0",
+            "--change",
+            "**",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    std::fs::write(d.join("work.sh"), "#!/bin/sh\nexit 3\n").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let r = json(&prova(&d, &["exp", "run", "e", "--json"]));
+    assert_eq!(r["comparison"]["status"], "failed", "{r}");
+    let failed = r["comparison"]["left_out"]["failed"].as_u64().unwrap();
+    assert!(failed > 0, "{r}");
+    let out = text(&prova(&d, &["exp", "status", "e"]));
+    let head = out
+        .lines()
+        .find(|l| l.starts_with("experiment e  FAILED"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(head.contains(&format!("{failed} failed")), "{out}");
+    let l = text(&prova(&d, &["exp", "list"]));
+    let line = l.lines().find(|l| l.starts_with("e ")).unwrap();
+    assert!(line.contains(&format!("{failed} failed")), "{l}");
+    assert!(
+        !line.contains("median change") || line.contains("descriptive"),
+        "{l}"
+    );
+}
+
+/// #153: an outlier line named neither the metric nor the trial.
+#[test]
+fn an_outlier_names_its_metric_and_trial() {
+    let d = repo("outlier", "0.01");
+    let gate = format!("{}", d.display());
+    std::fs::write(
+        d.join("work.sh"),
+        format!(
+            "#!/bin/sh\necho x >> '{gate}.count'\n\
+             if [ $(wc -l < '{gate}.count') -eq 4 ]; then v=900; else v=$(cat allocs); fi\n\
+             echo \"{{\\\"metric\\\":\\\"ops\\\",\\\"value\\\":$v}}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(d.join("allocs"), "100").unwrap();
+    sh(&d, "git -c user.email=t@t -c user.name=t commit -qam ops");
+    let _ = std::fs::remove_file(format!("{gate}.count"));
+    let o = prova(
+        &d,
+        &[
+            "exp",
+            "new",
+            "e",
+            "--hypothesis",
+            "h",
+            "--metric",
+            "ops",
+            "--better",
+            "lower",
+            "--trials",
+            "6",
+            "--warmup",
+            "0",
+            "--",
+            "./work.sh",
+        ],
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    std::fs::write(d.join("allocs"), "101").unwrap();
+    assert!(prova(&d, &["exp", "candidate", "e"]).status.success());
+    let _ = prova(&d, &["exp", "run", "e"]);
+    let trials = json(&prova(&d, &["exp", "trials", "e", "--json"]));
+    let seq = trials
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| {
+            t["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["value"] == 900.0)
+        })
+        .unwrap_or_else(|| panic!("{trials}"))["seq"]
+        .as_u64()
+        .unwrap();
+    let out = text(&prova(&d, &["exp", "status", "e"]));
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("outliers flagged"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("in ops"), "{out}");
+    assert!(line.contains(&format!("trial {seq}")), "{out}");
+    assert!(line.contains("prova exp trials e"), "{out}");
 }
